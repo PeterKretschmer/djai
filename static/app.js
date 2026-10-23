@@ -940,6 +940,7 @@ function phase() {
   if (state.timeline.starts_in_s !== null) return "armed";
   return state.timeline.next ? "cued" : "idle";
 }
+const ARM_STEPS = ["idle", "cued", "armed", "mixing"];
 
 const barSeconds = () => 240 / (state.master_bpm || 120);
 const sinceFeed = () => (performance.now() - stateAt) / 1000;
@@ -970,10 +971,46 @@ function renderTimeline() {
   banner.hidden = !held;
   box.classList.toggle("is-held", !!held);
   banner.classList.toggle("panic-held", !!state.panic);
+  // Holding the AI never stops the music; the banner says so.
   $("held-text").textContent = state.panic
     ? "PANIC: held"
-    : "AI held";
+    : "AI held · the decks play on";
   document.body.classList.toggle("panicking", !!state.panic);
+
+  // Who is driving: PANIC, the operator (a takeover), Lock, or the AI.
+  const who = state.panic ? "panic" : state.automation_held ? "manual" : state.frozen ? "locked" : "auto";
+  const lamp = $("ai-lamp");
+  if (lamp.dataset.state !== who) {
+    lamp.dataset.state = who;
+    lamp.textContent = { panic: "PANIC · AI held", manual: "Manual · AI held", locked: "Locked · AI held", auto: "AI driving" }[who];
+    box.dataset.who = who;
+  }
+  // How far the next mix has got: planning, cued, armed, mixing.
+  const steps = $("arm-steps");
+  if (steps.dataset.p !== p) {
+    steps.dataset.p = p;
+    const at = ARM_STEPS.indexOf(p);
+    [...steps.children].forEach((li, i) => {
+      li.className = i === at ? "on" : i < at ? "done" : "";
+      if (i === at) li.setAttribute("aria-current", "step"); else li.removeAttribute("aria-current");
+    });
+  }
+  // The set's phase, from the phases the server offers.
+  const sp = tr.set_phase || "auto", phases = tr.set_phases || [];
+  const rail = $("set-phase");
+  if (rail.dataset.key !== `${phases.join()}|${sp}`) {
+    rail.dataset.key = `${phases.join()}|${sp}`;
+    rail.replaceChildren(...phases.map((name) => {
+      const li = document.createElement("li");
+      li.textContent = name;
+      if (name === sp) { li.className = "on"; li.setAttribute("aria-current", "step"); }
+      return li;
+    }));
+  }
+  // Why the AI is heading where it is.
+  const plan = state.plan;
+  const why = plan ? [plan.persona && plan.persona !== "default" ? plan.persona : "", plan.reason].filter(Boolean).join(" · ") : "";
+  $("ai-why").textContent = why ? `AI plan: ${why}` : "";
   const lock = $("btn-lock");
   lock.setAttribute("aria-pressed", String(lockedByLock()));
   lock.textContent = lockedByLock() ? "Locked" : "Lock track";
@@ -999,6 +1036,12 @@ function drawTimeline() {
     count = state.decks[state.live_deck].remaining_s;
   }
   setNum($("count"), fmt(count));
+  // The unit the plan works in: bars to the mix, then bar n of the blend.
+  const ahead = Math.ceil(startBars), total = Math.round(blendBars);
+  const bt = p === "armed" ? `In ${ahead} bar${ahead === 1 ? "" : "s"}`
+    : p === "mixing" ? `Bar ${Math.min(total, Math.floor(-startBars) + 1)} of ${total}` : "";
+  const barsTo = $("bars-to");
+  if (barsTo.dataset.v !== bt) { barsTo.dataset.v = bt; barsTo.textContent = bt; }
 
   // Bars across the ribbon: at least 32, and enough to show the whole blend.
   const reach = isFinite(startBars) ? Math.max(0, startBars) + blendBars : 0;

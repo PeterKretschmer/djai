@@ -153,6 +153,15 @@
     <!-- ============ the AI's next move ============ -->
     <section id="center">
       <div id="timeline">
+        <!-- At a glance: who is driving, how far the next mix has got, the set's phase. -->
+        <div class="ai-head">
+          <span class="ai-lamp" id="ai-lamp" data-state="auto">AI driving</span>
+          <ol class="steps" id="arm-steps" aria-label="Next mix">
+            <li data-step="idle">Planning</li><li data-step="cued">Cued</li><li data-step="armed">Armed</li><li data-step="mixing">Mixing</li>
+          </ol>
+          <span class="cap">Set</span>
+          <ol class="steps set-phase" id="set-phase" aria-label="Set phase"></ol>
+        </div>
         <div id="held" class="held" hidden>
           <span id="held-text">AI held</span>
           <button class="btn" id="btn-resume-auto">Resume AI</button>
@@ -162,9 +171,11 @@
           <span class="next-title" id="next-title">Picking the next track</span>
           <span class="next-meta" id="next-meta"></span>
         </div>
+        <div class="ai-why" id="ai-why"></div>
         <div class="when">
           <span class="count" id="count">--:--</span>
           <div class="when-side">
+            <span class="bars-to" id="bars-to"></span>
             <span class="technique" id="technique"></span>
             <span class="when-sub" id="when-sub"></span>
           </div>
@@ -190,7 +201,7 @@
       <div class="lib-next">
         <span class="cap">Up next</span>
         <ol id="queue-list" class="rows"></ol>
-        <span class="cap">AI plan</span>
+        <span class="cap ai">AI plan</span>
         <ol id="plan-list" class="plan"></ol>
       </div>
       <input id="lib-filter" type="search" placeholder="Find a track" autocomplete="off" />

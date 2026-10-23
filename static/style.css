@@ -568,6 +568,44 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 .held .btn { background: #000; color: var(--ink); border-color: #000; white-space: nowrap; }
 .held.panic-held { background: var(--danger); color: var(--ink); }
 
+/* The AI's panel carries who is driving down its left edge: violet for the
+ * AI, amber when the operator or Lock holds it, red under PANIC. */
+#timeline { border-left: 4px solid var(--ai); }
+#timeline[data-who="manual"], #timeline[data-who="locked"] { border-left-color: var(--warn); }
+#timeline[data-who="panic"] { border-left-color: var(--danger); }
+.ai-head { display: flex; align-items: center; gap: var(--sp-2) var(--sp-3); flex-wrap: wrap; min-width: 0; }
+.ai-lamp {
+  padding: 2px var(--sp-2);
+  font: 800 13px/1.4 var(--text);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #000;
+  background: var(--ai);
+  border-radius: var(--r-1);
+}
+.ai-lamp[data-state="manual"], .ai-lamp[data-state="locked"] { background: var(--warn); }
+.ai-lamp[data-state="panic"] { background: var(--danger); color: var(--ink); }
+/* Step rails: where the next mix has got, and the set's phase. Past steps
+ * stay readable, the current one is filled. */
+.steps { list-style: none; margin: 0; padding: 0; display: flex; gap: 2px; }
+.steps li {
+  padding: 2px 6px;
+  font: 700 11px/1.4 var(--text);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  background: var(--s2);
+  border-radius: var(--r-1);
+}
+.steps li.done { color: var(--ink-2); }
+.steps li.on { color: #000; background: var(--ai); }
+.set-phase li.on { background: var(--ink); }
+.ai-why { margin-top: -4px; font-size: 14px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ai-why:empty { display: none; }
+.bars-to { font: 700 clamp(18px, 1.6vw, 26px)/1 var(--mono); color: var(--ai); }
+.bars-to:empty { display: none; }
+
 /* One line, always: a wrapped line ran into the countdown under it. The
  * details give way first, then the title takes an ellipsis. */
 .next { display: flex; align-items: baseline; gap: var(--sp-3); min-width: 0; }
@@ -667,10 +705,11 @@ body.panicking .panic { background: var(--danger); animation: hold 1.2s ease-in-
   overflow: hidden;
   text-overflow: ellipsis;
   background: var(--s2);
-  border: 1px solid var(--line-2);
+  border: 1px solid color-mix(in srgb, var(--ai) 55%, var(--line-2));
   border-radius: var(--r-2);
   cursor: grab;
 }
+.cap.ai { color: var(--ai); }
 .plan li.empty { background: none; border: 0; color: var(--ink-2); padding: 0; cursor: default; }
 /* The browser's columns: track (title over artist), BPM, key, Queue. */
 .lib-cols, #lib-rows li { display: grid; grid-template-columns: minmax(0, 1fr) 60px 40px 84px; gap: var(--sp-2); align-items: center; }

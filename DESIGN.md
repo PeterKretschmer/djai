@@ -142,12 +142,15 @@ PANIC is always on screen, never scrolls, and is the largest control.
 - **Material**: knob caps and fader caps are the only places with a
   gradient, a small bevel that makes them read as physical controls.
   Nothing else uses gradients.
-- **AI panel**: a state lamp (AUTO in `--ai`, HELD in `--warn`, PANIC in
-  `--danger`, always with the word); a set-phase rail (WARMUP / BUILD /
-  PEAK / COOLDOWN / AUTO, current one lit and labelled); a three-step arm
-  indicator (PLANNING → CUED → ARMED → MIXING); the next track; the
-  countdown in bars and time; the technique; the crossfade ribbon; the
-  overrides.
+- **AI panel**: a driver lamp (AI DRIVING in `--ai`; MANUAL · AI HELD or
+  LOCKED · AI HELD in `--warn`; PANIC · AI HELD in `--danger`, always in
+  words), repeated as the panel's 4 px left edge; a step rail for the next
+  mix (PLANNING → CUED → ARMED → MIXING, past steps readable, the current
+  one filled); a set-phase rail built from the phases the server offers
+  (the current one filled white); the next track and the AI's reason for it;
+  the countdown in time, with "In N bars" / "Bar n of N" above the
+  technique in the mono face and `--ai`; the crossfade ribbon; the
+  overrides. The held banner says the decks play on.
 - **Queue**: Up next (drop target), AI plan chips (draggable), library
   with filter.
 - **Buttons**: `--s2` fill, 1 px `--line-2` border, 4 px radius, text in
