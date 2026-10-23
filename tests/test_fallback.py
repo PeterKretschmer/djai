@@ -519,3 +519,122 @@ def test_an_engine_that_never_had_a_device_is_never_given_one(monkeypatch):
     dog.take_over("no device was ever opened")
     assert dog.tripped
     assert engine.fallback is not None
+
+
+# --- session_20261020_133342: the stream died, the fallback never sounded -----
+
+
+class _DeadStream:
+    """The engine's stream after its device went away."""
+    active = False
+    channels = CHANNELS
+
+    def close(self):
+        pass
+
+
+def _streams(monkeypatch, refuse=()):
+    """Stub sounddevice: devices in ``refuse`` will not open; returns the
+    devices that did, in order."""
+    opened = []
+
+    class FakeStream:
+        def __init__(self, **kwargs):
+            if kwargs["device"] in refuse:
+                raise RuntimeError(f"device {kwargs['device']} unavailable")
+            self.device = kwargs["device"]
+            self.channels = kwargs["channels"]
+            self.active = False
+
+        def start(self):
+            self.active = True
+            opened.append(self.device)
+
+        def stop(self):
+            self.active = False
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("djai.fallback.sd.OutputStream", FakeStream)
+    return opened
+
+
+def test_a_stream_dying_after_a_stop_is_reopened_not_covered(engine_with_audio, monkeypatch):
+    """After an operator stop the room is meant to be silent: no fallback
+    music. But the next PLAY must be heard, so the stream comes back."""
+    engine = engine_with_audio
+    engine.deck_a.playing = engine.deck_b.playing = False
+    engine.device = 3
+    engine._stream = _DeadStream()
+    opened = _streams(monkeypatch)
+    told = []
+    dog = Watchdog(engine, player(), on_stream=told.append)
+
+    assert dog.check() is None, "nothing is playing: nothing to cover"
+    dog._reopen_idle_stream()
+    assert opened == [3] and engine.running
+    assert told and "reopened on device 3" in told[0]
+    assert not dog.tripped and engine.fallback is None
+
+
+def test_a_dead_stream_reopens_on_the_default_device_when_its_own_is_gone(
+    engine_with_audio, monkeypatch
+):
+    engine = engine_with_audio
+    engine.deck_a.playing = False
+    engine.device = 3
+    engine._stream = _DeadStream()
+    opened = _streams(monkeypatch, refuse={3})
+    told = []
+    dog = Watchdog(engine, player(), on_stream=told.append)
+
+    dog._reopen_idle_stream()
+    assert opened == [None] and engine.running and engine.device is None
+    assert "the system default" in told[0] and "device 3 unavailable" in told[0]
+
+
+def test_the_fallback_sounds_on_the_default_device_when_the_engines_is_gone(
+    engine_with_audio, monkeypatch
+):
+    """The 2026-10-20 silence: the takeover reopened only the device that
+    had just died."""
+    engine = engine_with_audio
+    engine.device = 3
+    engine._stream = _DeadStream()
+    opened = _streams(monkeypatch, refuse={3})
+    dog = Watchdog(engine, player())
+
+    assert dog.check() == "audio stream is no longer running"
+    dog.take_over(dog.check())
+    assert opened == [None]
+    assert "the system default" in dog.output_note
+    assert "device 3 unavailable" in dog.output_note
+
+
+def test_a_takeover_with_no_device_says_so_and_keeps_trying(engine_with_audio, monkeypatch):
+    engine = engine_with_audio
+    engine.device = 3
+    engine._stream = _DeadStream()
+    _streams(monkeypatch, refuse={3, None})
+    told = []
+    dog = Watchdog(engine, player(), on_stream=told.append)
+
+    dog.take_over("audio stream is no longer running")
+    assert dog.output_note.startswith("NO OUTPUT")
+
+    opened = _streams(monkeypatch)          # the monitor woke up
+    dog._retry_own_stream()
+    assert opened == [3]
+    assert told and "fallback output restored" in told[0]
+
+
+def test_running_is_false_for_a_closed_stream():
+    class Closed:
+        @property
+        def active(self):
+            raise RuntimeError("Stream is closed")
+
+    engine = Engine(blocksize=BLOCK)
+    engine._stream = Closed()
+    assert engine.running is False

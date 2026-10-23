@@ -196,13 +196,16 @@ def test_an_imported_grid_turns_a_low_confidence_cut_into_a_blend(library, impor
     ta = an.load_cached(an.track_hash(audio), cache)
     weak = config.TRANSITION_MIN_GRID_CONFIDENCE / 2
 
-    def choose(conf_a, conf_b):
-        a = dataclasses.replace(ta, grid_confidence=conf_a)
-        b = dataclasses.replace(ta, track_id="incoming", grid_confidence=conf_b)
+    def choose(conf_a, conf_b, imported=True):
+        # A detected grid is one no person or import vouched for (Phase 7b:
+        # a corrected or imported grid passes the gate whatever its number).
+        a = dataclasses.replace(ta, grid_confidence=conf_a, grid_manually_corrected=imported)
+        b = dataclasses.replace(ta, track_id="incoming", grid_confidence=conf_b,
+                                grid_manually_corrected=imported)
         deck = SimpleNamespace(track=SimpleNamespace(analysis=a), rate=1.0, position=0.0)
         return tr.choose_transition(deck, b)
 
-    detected = choose(weak, weak)
+    detected = choose(weak, weak, imported=False)
     assert detected.style == "cut" and "grid confidence" in detected.rule
     imported_pair = choose(ta.grid_confidence, ta.grid_confidence)
     assert imported_pair.style != "cut", imported_pair.rule

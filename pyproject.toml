@@ -25,6 +25,8 @@ dependencies = [
     # then fail on --ui.
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
+    # Embedded cover art for the deck strips (ID3 APIC), read by ui_server.
+    "mutagen>=1.47",
 ]
 
 [project.optional-dependencies]
@@ -36,6 +38,10 @@ dev = ["pytest>=7.4", "objgraph>=3.6"]
 # For the GPU, install PyTorch from its CUDA index first, e.g.
 #   pip install torch --index-url https://download.pytorch.org/whl/cu130
 beats = ["beat-this>=1.1", "torch>=2.0"]
+# Rubber Band's real-time engine (pylibrb, GPL-2.0, like the vendored CLI) to
+# render tempo glides and rides at original pitch -- see
+# djai.engine._RampWorker. Without it those ramps resample, as before.
+keylock = ["pylibrb>=0.1.2"]
 
 [tool.setuptools.packages.find]
 include = ["djai*"]

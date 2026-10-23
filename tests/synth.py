@@ -290,12 +290,21 @@ def structured_track(
     seed: int = 0,
     root_midi: int = 45,
     sr: int = 44100,
+    stem_dir: Path | None = None,
+    bleed_db: float = -30.0,
 ) -> tuple[list[str], list[bool]]:
-    """Render a track with a known layout. Returns per-bar labels and vocal flags."""
+    """Render a track with a known layout. Returns per-bar labels and vocal flags.
+
+    With ``stem_dir``, also writes the four stems the way ``djai.stems`` caches
+    them: the sung line alone as ``vocals.flac`` -- plus the instrumental at
+    ``bleed_db``, because a real separator's vocals stem is never clean -- and
+    the instrumental as ``other.flac``, with silent drums and bass.
+    """
     rng = np.random.default_rng(seed)
     spb = 60.0 / bpm
     bars = sum(b for _, b in layout)
     buf = np.zeros(int(bars * BEATS_PER_BAR * spb * sr) + sr)
+    voice = np.zeros_like(buf)
     kick = _kick(sr)
     labels: list[str] = []
     vocals: list[bool] = []
@@ -341,14 +350,34 @@ def structured_track(
                  int(start * sr))
         if index in vocal_sections:
             line = _sung_line(rng, n_bars * BEATS_PER_BAR * spb, _midi_hz(root_midi + 12), sr)
-            _add(buf, line * 0.22, int(start * sr))
+            _add(voice, line * 0.22, int(start * sr))
         labels += [label] * n_bars
         vocals += [index in vocal_sections] * n_bars
         bar += n_bars
-    buf *= 0.89 / np.max(np.abs(buf))
+    scale = 0.89 / np.max(np.abs(buf + voice))
+    instrumental, voice = buf * scale, voice * scale
+    buf = instrumental + voice
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(path), np.stack([buf, buf], axis=1).astype(np.float32), sr, subtype="PCM_16")
+    if stem_dir is not None:
+        import json
+
+        stem_dir = Path(stem_dir)
+        stem_dir.mkdir(parents=True, exist_ok=True)
+        bleed = 10 ** (bleed_db / 20)
+        parts = {
+            "vocals": voice + bleed * instrumental,
+            "other": instrumental,
+            "drums": np.zeros_like(buf),
+            "bass": np.zeros_like(buf),
+        }
+        for name, part in parts.items():
+            sf.write(str(stem_dir / f"{name}.flac"),
+                     np.stack([part, part], axis=1).astype(np.float32), sr, subtype="PCM_16")
+        (stem_dir / "stems.json").write_text(json.dumps(
+            {"model": "HDEMUCS_HIGH_MUSDB_PLUS", "gain": 1.0, "sample_rate": sr, "stems": {}}
+        ), encoding="utf-8")
     return labels, vocals
 
 

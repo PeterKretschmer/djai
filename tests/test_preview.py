@@ -998,3 +998,17 @@ def test_the_scheduler_is_unchanged_without_a_hook():
         assert scheduler.tick(1000) == [cmd]
     finally:
         scheduler.stop()
+
+
+def test_a_louder_peak_under_the_limit_does_not_veto_a_dip_fix():
+    """7a D22 (ear check #2, #2): the preview took a 5.6 dB sag to 3.3 dB,
+    and the fix was reverted because the peak went -5.14 -> -1.25 dBFS --
+    louder, but under the -1 dBFS limit. Over the limit is still unsafe."""
+    from djai import config, revise
+
+    before = {"peak_dbfs": -5.14, "vocal_overlap_bars": 0.0}
+    assert revise._unsafe(before, {"peak_dbfs": -1.25, "vocal_overlap_bars": 0.0}) is None
+    over = config.PREVIEW_MAX_PEAK_DBFS + 0.5
+    assert revise._unsafe(before, {"peak_dbfs": over, "vocal_overlap_bars": 0.0})
+    assert revise._unsafe(before, {"peak_dbfs": -5.0, "vocal_overlap_bars": 2.0}), \
+        "a longer vocal clash is still a fault"

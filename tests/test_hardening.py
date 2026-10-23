@@ -699,6 +699,39 @@ def test_autostart_still_opens_with_a_track(idle_session):
     assert level(drive(session.engine, 20, BLOCK)) > 0.1
 
 
+def test_a_song_asked_for_while_idle_opens_the_set_on_it(idle_session):
+    """The idle banner says `play <track>`: it must play, not sit in a queue
+    no empty deck will ever follow."""
+    from djai.intent import _cue_from_text
+
+    session = idle_session
+    cli.apply_intent(session, _cue_from_text("play mid"))
+    drive(session.engine, 8, BLOCK)
+    live = session.engine.deck(session.live_deck)
+    assert live.transport is TransportState.PLAYING
+    assert live.track.analysis.track_id == "mid"
+    assert level(drive(session.engine, 20, BLOCK)) > 0.1
+    assert not session.cue_queue, "an opened track must not also wait in the queue"
+
+
+def test_a_second_request_before_the_opener_lands_is_queued(idle_session):
+    """The opener's LoadTrack applies on the next callback; until then the
+    decks still read EMPTY, and a second song must not replace the first."""
+    session = idle_session
+    assert cli.handle_override(session, "cue mid").startswith("Now playing: mid")
+    assert cli.handle_override(session, "cue banger").startswith("Queued banger")
+    drive(session.engine, 8, BLOCK)
+    assert session.engine.deck("a").track.analysis.track_id == "mid"
+
+
+def test_cue_after_n_while_idle_still_only_queues(idle_session):
+    session = idle_session
+    assert cli.handle_override(session, "cue mid after 2").startswith("Queued mid")
+    drive(session.engine, 8, BLOCK)
+    for name in ("a", "b"):
+        assert session.engine.deck(name).transport is TransportState.EMPTY
+
+
 def test_the_play_command_accepts_the_hardening_flags():
     args = cli.build_parser().parse_args(
         ["play", "--no-llm", "--no-record", "--no-fallback", "--cue-device", "7"]

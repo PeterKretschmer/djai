@@ -220,7 +220,12 @@ def test_queue_reorder_and_remove(cue_session):
     assert "1. Sexy Bitch" in cli.handle_override(s, "queue")
 
 
-def test_play_now_is_audible_within_8_bars_and_artifact_free(cue_session, capsys):
+def test_play_now_is_audible_within_8_bars_and_artifact_free(cue_session, capsys, monkeypatch):
+    # A riser's white noise saturates the second-difference click check, as
+    # in test_actions and the generation tests; a tone keeps it judging the
+    # seams. (Phase 7b: the energy_lift reason now picks a riser here.)
+    from tests.test_transition_generation import _smooth_riser
+    monkeypatch.setattr("djai.engine.render_riser", _smooth_riser)
     s = cue_session
     _drive(s, int(20 * BAR))                  # well inside the track
     start = s.engine.frames_played

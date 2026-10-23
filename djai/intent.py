@@ -61,9 +61,29 @@ ACTIONS: frozenset[str] = frozenset(
         # operator said into `query`; djai.songs.lookup finds the track. The
         # model never picks one.
         "cue_track",
+        # Club controls the research says a DJ reaches for by voice
+        # (docs/dj_research.md): key rules, the master level, a tempo to head
+        # for, and whose style to play in. Each maps onto one Session method
+        # that validates its own value; the model only names it.
+        "set_harmonic",
+        "set_volume",
+        "set_tempo",
+        "set_persona",
         "none",
     }
 )
+
+#: Harmonic modes the model may name. Mirrors djai.selector.HARMONIC_MODES.
+HARMONIC_KEYS: tuple[str, ...] = ("auto", "strict", "boost", "free")
+#: Transition styles the model may name. Mirrors djai.transition.STYLE_CHOICES
+#: (tests/test_dj_craft.py holds the two equal).
+STYLE_NAMES: tuple[str, ...] = (
+    "bass_swap", "cut", "echo_out", "filter_sweep", "loop_roll_out", "drop_swap",
+    "beat_repeat_in", "backspin", "double_drop", "reverb_out", "brake",
+    "noise_riser", "filter_echo", "auto",
+)
+#: Personas the model may name. Mirrors djai.planner.PERSONAS.
+PERSONA_NAMES: tuple[str, ...] = ("default", "guetta", "hype", "warmup")
 
 #: The set phases the model may name. Mirrors djai.selector.SET_PHASES, which
 #: intent.py does not import so it stays independent of the crate code.
@@ -86,6 +106,17 @@ RESPONSE_SCHEMA: dict[str, Any] = {
                 "query": {"type": "string"},
                 "mode": {"type": "string", "enum": ["next", "now", "after"]},
                 "after": {"type": "integer"},
+                # Declared, or constrained decoding never emits it: a style
+                # request from the model used to arrive with no style at all
+                # (measured 2026-10-21: "let this one trail off into a delay"
+                # came back as set_transition_style with params missing it).
+                "style": {"type": "string", "enum": list(STYLE_NAMES)},
+                "minutes": {"type": "integer"},
+                "key": {"type": "string", "enum": list(HARMONIC_KEYS)},
+                "change_db": {"type": "number"},
+                "db": {"type": "number"},
+                "bpm": {"type": "number"},
+                "persona": {"type": "string", "enum": list(PERSONA_NAMES)},
             },
         },
         "reply": {"type": "string"},
@@ -100,28 +131,29 @@ SYSTEM_PROMPT = """\
 You turn a DJ's request into one JSON action.
 
 Actions and their params:
-next_track - play a different track next. params: {"energy": number -1 to 1}
-set_energy - steer the whole set harder or calmer. params: {"direction": number -1 to 1}
-hold_blend - keep both tracks blended longer. params: {"bars": integer 4 to 64}
-skip_queued - cancel the queued commands. params: {}
-describe_state - say what is playing. params: {}
-set_transition_style - choose how the next blend is done. params: {"style": one of "bass_swap", "cut", "echo_out", "filter_sweep", "loop_roll_out", "drop_swap", "beat_repeat_in", "backspin", "double_drop", "reverb_out", "brake", "noise_riser", "filter_echo", "auto"}
-set_phase - where the set is: params: {"phase": one of "warmup", "build", "peak", "cooldown"}
-cue_track - play a named song. params: {"query": its name, "mode": "next"|"now"|"after", "after": integer}
-none - anything else. params: {}
+next_track - play a different track next. {"energy": -1 calmer to 1 harder}
+set_energy - steer the set harder or calmer. {"direction": -1 to 1}
+hold_blend - keep both tracks blended longer. {"bars": 4 to 64}
+skip_queued - cancel queued commands. {}
+describe_state - say what is playing. {}
+set_transition_style - how the next blend is done. {"style": a style below}
+set_phase - where the set is. {"phase": "warmup"|"build"|"peak"|"cooldown", "minutes": optional}
+set_harmonic - key rules. {"key": "strict" in key, "boost" lift key once, "free" ignore key, "auto" normal}
+set_volume - master level. {"change_db": minus is quieter} or {"db": 0 is full}
+set_tempo - aim the set at a BPM. {"bpm": 60 to 200, 0 to stop}
+set_persona - DJ style. {"persona": "default"|"guetta"|"hype"|"warmup"}
+cue_track - play a named song. {"query": its name, "mode": "next"|"now"|"after", "after": integer}
+none - anything else. {}
 
-Transition styles: bass_swap is the normal blend; cut is a hard switch;
-echo_out fades the outgoing track into a delay; filter_sweep filters it away.
-High-energy styles: loop_roll_out rolls a shrinking loop; drop_swap swaps on
-the drop; beat_repeat_in stutters; backspin spins the record back; double_drop
-plays both drops together.
-Effects: reverb_out washes the track out in reverb; brake stops the record;
-noise_riser builds noise into the next track; filter_echo filters and echoes.
-auto lets the rules decide. You may name a style. You may never choose when a
-transition happens or how long it lasts.
+Styles: "bass_swap" normal blend; "cut" hard switch; "echo_out" fades into a
+delay; "filter_sweep" filters it away; "loop_roll_out" shrinking loop;
+"drop_swap" swaps on the drop; "beat_repeat_in" stutters; "backspin" spins back;
+"double_drop" both drops together; "reverb_out" washes out; "brake" stops the
+record; "noise_riser" noise into the next; "filter_echo" filters and echoes;
+"auto" lets the rules decide. Never
+choose its timing or length.
 
-Negative numbers mean calmer, positive mean harder. reply is one short sentence
-said back to the user. Never choose a track yourself.
+reply: one short sentence to the user. Never choose a track yourself.
 
 Example 1
 State: {"bpm": 124, "key": "8A", "bars_in": 48, "transition": false, "played": 3}
@@ -147,6 +179,10 @@ Example 5
 State: {"bpm": 124, "key": "4A", "bars_in": 90, "transition": false, "played": 9}
 User: let this one trail off into a delay
 {"action": "set_transition_style", "params": {"style": "echo_out"}, "reply": "Echoing this one out."}
+
+Example 6
+User: build the energy for the next 20 minutes
+{"action": "set_phase", "params": {"phase": "build", "minutes": 20}, "reply": "Building for 20 minutes."}
 """
 
 # --- the narrative critic's note (SPEC §6) --------------------------------------
@@ -386,8 +422,20 @@ _KEYWORD_RULES: tuple[tuple[str, str], ...] = (
         r"power down|stop the record|riser|white noise)\b",
         "set_transition_style",
     ),
+    # Before the phase and energy rules: "energy boost" is a key move, and
+    # "stay in key" is not a request to hold the blend.
+    (r"\b(in key|harmonic|harmonically|camelot|energy boost|key boost|"
+     r"boost the key|lift the key|key change|ignore (the )?key|forget (the )?key|"
+     r"key does ?n'?t matter|normal key)\b", "set_harmonic"),
+    (r"\b(volume|louder|quieter|too loud|too quiet|turn it (down|up)|"
+     r"turn (the music |the volume )?(down|up))\b", "set_volume"),
+    (r"\b\d{2,3}(\.\d+)? ?bpm\b|"
+     r"\b(tempo|take it|push it|bring it)( up| down)? to \d{2,3}\b", "set_tempo"),
+    (r"\b(james hype|guetta|big ?room style|default persona|warm ?up persona)\b",
+     "set_persona"),
     (r"\b(warm ?up|warmup|peak time|peak hour|cool ?down|cooldown|"
-     r"wind the set down|build the set|start building)\b", "set_phase"),
+     r"wind the set down|build the set|start building|"
+     r"build (the |up the )?(energy|vibe)|build it up)\b", "set_phase"),
     (r"\b(skip|cancel|forget|nevermind|never mind|drop that|undo)\b", "skip_queued"),
     (r"\b(hold|blend|longer|stay|keep them|keep it going|extend)\b", "hold_blend"),
     (
@@ -425,9 +473,15 @@ _GENERIC_OBJECT = re.compile(
 )
 
 
+#: "play like james hype" asks for a persona, not a song called "like james
+#: hype". Only a query that starts with "like" and names a persona: "play like
+#: a prayer" is still a song.
+_PERSONA_QUERY = re.compile(r"^like (a |the )?(james hype|hype|david guetta|guetta|warm ?up dj)\b")
+
+
 def _cue_from_text(lowered: str) -> "Intent | None":
     m = _CUE_RE.match(lowered)
-    if not m or _GENERIC_OBJECT.match(m.group("query")):
+    if not m or _GENERIC_OBJECT.match(m.group("query")) or _PERSONA_QUERY.match(m.group("query")):
         return None
     mode = "now" if m.group("now") else ("after" if m.group("n") else "next")
     params = {"query": m.group("query").strip(), "mode": mode,
@@ -465,12 +519,40 @@ def keyword_intent(text: str) -> "Intent | None":
                 phase = "cooldown"
             elif re.search(r"\b(peak time|peak hour)\b", lowered):
                 phase = "peak"
-            elif re.search(r"\b(build the set|start building)\b", lowered):
+            elif re.search(r"\b(build|building)\b", lowered):
                 phase = "build"
             else:
                 phase = "warmup"
             params = {"phase": phase}
+            minutes = re.search(r"\b(\d{1,3}) ?(minutes?|mins?)\b", lowered)
+            if minutes:
+                params["minutes"] = int(minutes.group(1))
             reply = f"Set phase: {phase}."
+        elif action == "set_harmonic":
+            if re.search(r"\b(boost|lift the key|key change)\b", lowered):
+                key = "boost"
+            elif re.search(r"\b(ignore|forget|does ?n'?t matter)\b", lowered):
+                key = "free"
+            elif re.search(r"\bnormal key\b", lowered):
+                key = "auto"
+            else:
+                key = "strict"
+            params = {"key": key}
+            reply = f"Harmonic mode: {key}."
+        elif action == "set_volume":
+            down = re.search(r"\b(down|quieter|too loud|lower)\b", lowered)
+            params = {"change_db": -3.0 if down else 3.0}
+            reply = "Turning the master down." if down else "Turning the master up."
+        elif action == "set_tempo":
+            bpm = float(re.search(r"\b(\d{2,3}(?:\.\d+)?)\b", lowered).group(1))
+            params = {"bpm": bpm}
+            reply = f"Heading for {bpm:.0f} BPM."
+        elif action == "set_persona":
+            persona = ("hype" if "hype" in lowered else "guetta" if re.search(
+                r"\b(guetta|big ?room)\b", lowered) else "warmup" if "warm" in lowered
+                else "default")
+            params = {"persona": persona}
+            reply = f"Playing as {persona}."
         elif action == "next_track":
             params = {"energy": _energy_from_text(lowered)}
             reply = "Cueing the next track."
@@ -618,9 +700,9 @@ class IntentEngine:
             ],
             "stream": False,
             "format": RESPONSE_SCHEMA,
-            # Keeps the model resident in VRAM between commands. Without it a
-            # cold reload costs multiple seconds on the next thing typed.
-            "keep_alive": "30m",
+            # Keeps the model resident in VRAM (config.OLLAMA_KEEP_ALIVE; -1,
+            # for good). Without it a cold reload costs ~49 s on the next command.
+            "keep_alive": config.OLLAMA_KEEP_ALIVE,
             "options": {
                 # Six of sixteen hardware threads. The remaining headroom is
                 # what the audio callback lives in; do not raise this.
@@ -629,6 +711,24 @@ class IntentEngine:
                 "num_predict": num_predict,
             },
         }
+
+    def unload(self, timeout_s: float = 3.0) -> tuple[bool, str]:
+        """Take the model out of VRAM now (Ollama's keep_alive 0). Never raises.
+
+        Called when a set ends and before the GPU batch jobs: with the model
+        kept loaded for good during a set (config.OLLAMA_KEEP_ALIVE), this is
+        what gives the VRAM back. An unreachable server has nothing to unload.
+        """
+        try:
+            response = self._client.post(
+                f"{self.base_url}/api/generate",
+                json={"model": self.model, "keep_alive": 0},
+                timeout=timeout_s,
+            )
+            response.raise_for_status()
+            return True, f"{self.model} unloaded"
+        except (httpx.HTTPError, OSError) as exc:
+            return False, f"nothing unloaded ({type(exc).__name__})"
 
     def warmup(self, timeout_s: float | None = None) -> tuple[bool, str]:
         """Load the model into VRAM before the audio stream opens.
@@ -694,7 +794,7 @@ class IntentEngine:
             ],
             "stream": False,
             "format": TRANSITION_SCHEMA,
-            "keep_alive": "30m",
+            "keep_alive": config.OLLAMA_KEEP_ALIVE,
             "options": {
                 "num_thread": 6,
                 # Warmer than the command path on purpose: two transitions in a
@@ -758,7 +858,7 @@ class IntentEngine:
             ],
             "stream": False,
             "format": PLAN_CRITIC_SCHEMA,
-            "keep_alive": "30m",
+            "keep_alive": config.OLLAMA_KEEP_ALIVE,
             "options": {"num_thread": 6, "temperature": 0.3, "num_predict": 80},
         }
         try:
@@ -805,7 +905,7 @@ class IntentEngine:
             ],
             "stream": False,
             "format": TRANSITION_SCHEMA,
-            "keep_alive": "30m",
+            "keep_alive": config.OLLAMA_KEEP_ALIVE,
             "options": {
                 "num_thread": 6,
                 # Cold, unlike the design pass. This is a correction against

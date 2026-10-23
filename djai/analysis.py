@@ -69,7 +69,16 @@ log = logging.getLogger(__name__)
 #: and `structure_manually_corrected`. v5-v8 upgrade in place: all of it is
 #: derived from stored fields except key and vocal uncertainty, which stay
 #: None until `analyze` next reads the audio.
-ANALYSIS_VERSION = 9
+#: 10 added `vocal_source`: where the vocal bars came from ("spectral", "stem",
+#: "manual", or "" when unmeasured). v9 upgrades in place with its vocals
+#: labelled "spectral"; `analyze` then re-measures them from the vocals stem
+#: wherever stems exist, reading only the stem FLACs.
+#: 11 fixed the per-beat features: beat_rms and the beat chroma were synced
+#: with librosa's padding, so each beat held the beat before it, and
+#: everything derived from them (sections, drop cues, mix points) was a beat
+#: late (Phase 7a D20). Re-measured from the audio, so v5-v10 are NOT
+#: upgradable: `analyze --force` re-analyses.
+ANALYSIS_VERSION = 11
 
 #: Hot cue positions are stored in **deck frames** -- seconds * this rate --
 #: because that is the domain a deck's playhead lives in, and a cue that has to
@@ -274,6 +283,20 @@ class TrackAnalysis:
     uncertainty: dict = field(default_factory=dict)
     #: A person set the sections / vocal bars. Analysis never overwrites them.
     structure_manually_corrected: bool = False
+    #: v10: where ``vocal_bars`` came from -- "spectral" (the mix-only
+    #: detector), "stem" (the vocals stem), "manual", or "" when unmeasured.
+    vocal_source: str = ""
+    #: Phase 7b: where the singing starts and ends, and the hook, in seconds:
+    #: ``{"v": 1, "entry", "exit", "hook", "hook_label", "word_s", "text",
+    #: "hook_bars"}`` (``hook_bars``: every return of the hook, on bar lines),
+    #: from :func:`apply_vocal_cues`. ``{"v": 1}`` alone: measured, no vocals.
+    #: Empty: not measured yet (``analyze`` fills it in place, no re-analysis).
+    vocal_cues: dict = field(default_factory=dict)
+    #: Phase 7b D24: the bass stem's level per bar, dB against the track's
+    #: median bar, ``{"bar0": first bar number, "db": [...]}``, from
+    #: :func:`apply_bass_levels`. Where the low end can change hands. Empty:
+    #: no stems, or not measured yet (``analyze`` fills it in place).
+    bass_bars: dict = field(default_factory=dict)
 
     analysis_version: int = ANALYSIS_VERSION
 
@@ -385,12 +408,16 @@ def _beat_index_at(beats: np.ndarray, t: float) -> int:
 
 
 def auto_hot_cues(ta: "TrackAnalysis") -> list[dict]:
-    """Cues 1 and 2 at the mix points, then up to four structural boundaries.
+    """Cues 1 and 2 at the mix points, then the vocal cues from
+    ``vocal_cues`` (first entry, last exit, hook), then up to four structural
+    boundaries in the slots left of :data:`MAX_HOT_CUES`.
 
     A boundary is a downbeat where the mean per-beat RMS over the eight bars
     after it differs from the eight bars before it by at least
     :data:`HOT_CUE_RMS_CHANGE`. Landing on a downbeat is a requirement, not a
-    rounding step: a cue that fires half a bar out is worse than no cue.
+    rounding step: a cue that fires half a bar out is worse than no cue. The
+    one exception is a lyric cue, on the beat its first word is sung (7b Q4):
+    a pickup word starts before the downbeat.
 
     Pure over already-cached fields -- no audio is read -- which is what lets a
     v3 sidecar be upgraded without re-analysing the track.
@@ -399,6 +426,15 @@ def auto_hot_cues(ta: "TrackAnalysis") -> list[dict]:
         make_hot_cue(1, ta.mix_in, "mix in"),
         make_hot_cue(2, ta.mix_out, "mix out"),
     ]
+    # Phase 7b: then the first vocal entry, the last vocal exit and the hook,
+    # each once (a vocal cue on a mix point is that mix point).
+    vc = ta.vocal_cues or {}
+    for key, label in (("entry", "vocal in"), ("exit", "vocal out"),
+                       ("hook", vc.get("hook_label") or "hook")):
+        t = vc.get(key)
+        if t is not None and all(abs(t - cue_seconds(c)) > 0.05 for c in cues):
+            cues.append(make_hot_cue(len(cues) + 1, float(t), label))
+    detected_max = min(4, MAX_HOT_CUES - len(cues))
 
     beats = ta.beats_np
     rms = np.asarray(ta.beat_rms, dtype=np.float64)
@@ -425,15 +461,40 @@ def auto_hot_cues(ta: "TrackAnalysis") -> list[dict]:
 
     candidates.sort(key=lambda c: c[0], reverse=True)
     taken = [ta.mix_in, ta.mix_out]
+    detected = 0
     for _strength, t, label in candidates:
-        if len(cues) >= 6:  # 2 mix points + 4 detected
+        if detected >= detected_max:  # up to 4, in the slots the others leave
             break
         if any(abs(t - other) < spacing_s for other in taken):
             continue
         taken.append(t)
+        detected += 1
         cues.append(make_hot_cue(len(cues) + 1, t, label))
 
     return cues
+
+
+#: Every label :func:`auto_hot_cues` writes. A person's cue is "cue N" or what
+#: they typed; an import keeps its own names.
+AUTO_CUE_LABELS: frozenset[str] = frozenset(
+    {"mix in", "mix out", "drop", "break", "vocal in", "vocal out", "hook", "lyric"})
+
+
+def hot_cues_are_auto(ta: "TrackAnalysis") -> bool:
+    """Did :func:`auto_hot_cues` make this track's cues, so they may be rebuilt?
+
+    Not exact equality: a cache round trip moves a cue by under a millisecond,
+    and older code picked other energy boundaries (Phase 7b dry run: 33 of 105
+    sets differ, none made by a person). A corrected or imported grid, a first
+    two cues that are not the mix points, or any label outside
+    :data:`AUTO_CUE_LABELS` means a person or an import set them.
+    """
+    labels = [c.get("label") for c in sorted(ta.hot_cues, key=lambda c: c.get("index", 0))]
+    return (
+        not ta.grid_manually_corrected
+        and labels[:2] == ["mix in", "mix out"]
+        and all(label in AUTO_CUE_LABELS for label in labels)
+    )
 
 
 def with_hot_cues(ta: "TrackAnalysis") -> "TrackAnalysis":
@@ -481,7 +542,11 @@ ARRAY_FIELDS: tuple[str, ...] = ("beats", "downbeats", "beat_rms")
 #: number that came out of the audio. v7 is upgradable for the same reason as
 #: v6: v8 only added fields that start empty.
 #: v8 is upgradable too: everything v9 adds is derived from stored fields.
-UPGRADABLE_FROM: tuple[int, ...] = (5, 6, 7, 8)
+#: v9 is: v10 only labels where the stored vocal bars came from.
+#: Nothing upgrades to v11: every older sidecar holds per-beat features a beat
+#: late (Phase 7a D20), so it is stale and `analyze` re-measures it. The
+#: in-place machinery below stays for a future change that re-measures nothing.
+UPGRADABLE_FROM: tuple[int, ...] = ()
 
 
 def write_sidecar(ta: "TrackAnalysis", cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
@@ -566,6 +631,12 @@ def upgrade_sidecar(d: dict, path: Path) -> dict | None:
         return None
     d = dict(d)
     d["analysis_version"] = ANALYSIS_VERSION
+    if not d.get("vocal_source"):
+        d["vocal_source"] = (
+            "manual" if d.get("structure_manually_corrected")
+            else "spectral" if d.get("vocal_fraction") is not None
+            else ""
+        )
     try:
         ta = TrackAnalysis.from_dict(d)
     except TypeError:
@@ -993,6 +1064,15 @@ def _estimate_downbeats(
     n = beats.size
     if n < BEATS_PER_BAR * 2:
         return [float(b) for b in beats[:1]]
+
+    # ponytail: scored on each beat's PREDECESSOR, the phase this fallback was
+    # tuned and tested on while the per-beat features were a beat late (Phase
+    # 7a D20). On an off-beat librosa grid that credits a downbeat to the
+    # half-beat after it, which keeps bar numbers right; the fixed features
+    # credit the one before, a bar early. Only the librosa path reads this --
+    # Beat This! and manual grids override it. Upgrade with grid work.
+    beat_chroma = np.concatenate([beat_chroma[:, :1], beat_chroma[:, :-1]], axis=1)
+    beat_rms = np.concatenate([beat_rms[:1], beat_rms[:-1]])
 
     # Harmonic novelty per beat: distance from the previous beat's chroma.
     c = beat_chroma
@@ -1474,6 +1554,250 @@ def _runs(flags: np.ndarray, bar0: int, min_bars: int = 2, bridge: int = 1) -> l
     return out
 
 
+#: A bar is sung when the vocals stem is at least this loud against the sum of
+#: all four stems. HEURISTIC, set from the measured crate (105 tracks,
+#: scratch/phase6a/probe_vocal_ratio.py): sung bars sit at -9 to -3 dB, stem
+#: bleed at -60 to -45 dB. One crate-wide value, because the ratio is already
+#: relative to each track's own mix -- a per-track Otsu split was measured and
+#: cut all-vocal and all-instrumental tracks in half.
+VOCAL_STEM_RATIO_DB: float = -12.0
+#: Bars within this many dB of the threshold count toward the uncertainty.
+VOCAL_STEM_NEAR_DB: float = 3.0
+
+
+def apply_stem_vocals(ta: "TrackAnalysis", cache_dir: Path = DEFAULT_CACHE_DIR) -> bool:
+    """Re-measure ``ta``'s vocal bars from its vocals stem. In place.
+
+    OFFLINE. False, and nothing changed, when the track has no stems or a
+    person set its structure: annotations stay authoritative. On success the
+    mix-in / mix-out regions are re-derived, so they move off the vocals too.
+    """
+    from djai import stems
+
+    if ta.structure_manually_corrected:
+        return False
+    starts, bar0 = _bar_starts(ta)
+    ratio = stems.vocal_ratio_per_bar(ta.track_id, Path(cache_dir), starts)
+    if ratio is None or not ratio.size:
+        return False
+    flags = ratio >= VOCAL_STEM_RATIO_DB
+    live = np.isfinite(ratio)
+    near = np.abs(ratio[live] - VOCAL_STEM_RATIO_DB) < VOCAL_STEM_NEAR_DB
+    ta.vocal_bars = _runs(flags, bar0)
+    ta.vocal_fraction = round(
+        sum(b - a for a, b in ta.vocal_bars) / max(1, flags.size), 4
+    )
+    ta.uncertainty = dict(ta.uncertainty or {})
+    ta.uncertainty["vocals"] = round(float(near.mean()), 4) if near.size else 1.0
+    ta.vocal_source = "stem"
+    understanding.derive(ta)
+    return True
+
+
+# --- vocal cues (Phase 7b) ------------------------------------------------------
+
+#: A track gets vocal cues when at least this many bars are sung.
+VOCAL_CUE_MIN_BARS: int = 8
+#: Two sung phrases this alike -- correlation of their per-bar vocals-stem
+#: chroma -- are the same line coming back. Audio, so a wrong transcript
+#: cannot move the hook; the words only break ties.
+HOOK_SIMILARITY: float = 0.75
+#: Phrase lengths tried for the hook, longest first; they start on 4-bar lines.
+HOOK_BARS: tuple[int, ...] = (8, 4)
+
+
+def _vocal_chroma_bars(ta: "TrackAnalysis", cache_dir: Path, starts: np.ndarray) -> np.ndarray | None:
+    """Mean vocals-stem chroma per bar, ``(bars, 12)``. None without stems."""
+    from djai import stems
+
+    if stems.cached(ta.track_id, Path(cache_dir)) is None:
+        return None
+    y, sr = librosa.load(str(stems.stems_dir(ta.track_id, Path(cache_dir)) / "vocals.flac"),
+                         sr=22050, mono=True)
+    hop = 2048
+    chroma = librosa.feature.chroma_stft(y=y, sr=sr, hop_length=hop)
+    times = librosa.frames_to_time(np.arange(chroma.shape[1]), sr=sr, hop_length=hop)
+    bar = np.searchsorted(starts, times, side="right") - 1
+    n = len(starts) - 1
+    keep = (bar >= 0) & (bar < n)
+    total = np.zeros((n, 12))
+    count = np.zeros(n)
+    np.add.at(total, bar[keep], chroma[:, keep].T)
+    np.add.at(count, bar[keep], 1)
+    return total / np.maximum(count, 1)[:, None]
+
+
+def _hook_bar(ta: "TrackAnalysis", chroma: np.ndarray, bar0: int, text_of) -> int | None:
+    """Bar number where the most repeated sung phrase is first heard, or None."""
+    bars = _hook_bars(ta, chroma, bar0, text_of)
+    return bars[0] if bars else None
+
+
+def _hook_bars(ta: "TrackAnalysis", chroma: np.ndarray, bar0: int, text_of) -> list[int]:
+    """Every bar number where the most repeated sung phrase starts, in order.
+
+    A phrase is :data:`HOOK_BARS` sung bars from a 4-bar line; it repeats where
+    another such phrase, not overlapping it, is at least
+    :data:`HOOK_SIMILARITY` alike. Most repeats wins; then the phrase whose
+    words come back most alike (``text_of(bar, bars) -> str``); then the
+    earliest.
+    """
+    import difflib
+
+    sung = {b for a, e in ta.vocal_bars for b in range(a, e)}
+    n = chroma.shape[0]
+    for length in HOOK_BARS:
+        cands = [i for i in range(n - length + 1)
+                 if (i + bar0) % 4 == 0 and all(i + bar0 + k in sung for k in range(length))]
+        if len(cands) < 2:
+            continue
+        feats = _zrows(np.stack([chroma[i:i + length].ravel() for i in cands]))
+        sim = feats @ feats.T / feats.shape[1]
+        best = None
+        for x, i in enumerate(cands):
+            reps = [cands[y] for y in range(len(cands))
+                    if abs(cands[y] - i) >= length and sim[x, y] >= HOOK_SIMILARITY]
+            if not reps:
+                continue
+            here = text_of(i + bar0, length)
+            echo = (np.mean([difflib.SequenceMatcher(None, here, text_of(j + bar0, length)).ratio()
+                             for j in reps]) if here else 0.0)
+            group = sorted(set(reps + [i]))
+            key = (len(reps), round(float(echo), 3), -(group[0] + bar0))
+            if best is None or key > best[0]:
+                best = (key, [g + bar0 for g in group])
+        if best is not None:
+            return best[1]
+    return []
+
+
+def apply_vocal_cues(ta: "TrackAnalysis", cache_dir: Path = DEFAULT_CACHE_DIR) -> bool:
+    """Measure ``ta.vocal_cues``: first entry, last exit and the hook. In place.
+
+    OFFLINE: decodes the vocals stem for the hook. The field is always set, so
+    a measured track is not measured again (until its words arrive). Hot cues
+    still exactly as :func:`auto_hot_cues` made them are rebuilt with the new
+    vocal cues; a person's or an imported set is never touched. False when the
+    track has too little singing to cue.
+
+    Entry and exit are the sung bars' first and last bar lines; with the sung
+    words (``stems.words``) they move to the bar line at or before the first
+    word and at or after the last. The hook is audio (:func:`_hook_bar`); with
+    words it becomes a lyric cue on the beat nearest its first word.
+    """
+    from djai import stems
+
+    was_auto = hot_cues_are_auto(ta)
+    runs = [r for r in ta.vocal_bars if r[1] > r[0]]
+    words = stems.words(ta.track_id, Path(cache_dir))
+    cues: dict = {"v": 1, "words": words is not None}
+    if sum(e - a for a, e in runs) >= VOCAL_CUE_MIN_BARS:
+        starts, bar0 = _bar_starts(ta)
+        bar_s = float(starts[1] - starts[0])
+
+        def at(bar: float) -> float:
+            return float(starts[0] + (bar - bar0) * bar_s)
+
+        def bar_of(t: float) -> float:
+            return (t - float(starts[0])) / bar_s + bar0
+
+        first, last = runs[0][0], runs[-1][1]
+        # Only words in the sung bars, a bar's grace: Whisper invents text on
+        # a vocal chop (San Frandisco, probe), and a pickup starts early.
+        sung = [w for w in (words or []) if at(first - 1) <= w["s"] < at(last + 1)]
+        cues["entry"], cues["exit"] = at(first), at(last)
+        if sung:
+            cues["entry"] = at(math.floor(bar_of(sung[0]["s"]) + 1e-6))
+            cues["exit"] = at(math.ceil(bar_of(sung[-1]["e"]) - 1e-6))
+        # Singing from the top: the bar line before the first word can sit
+        # before the file starts (Fire Burning, -0.93 s). Cues live in the file.
+        cues["entry"] = max(0.0, cues["entry"])
+        cues["exit"] = min(float(ta.duration_s), cues["exit"])
+
+        def text_of(bar: int, bars: int) -> str:
+            return " ".join(w["w"] for w in sung if at(bar) <= w["s"] < at(bar + bars)).lower()
+
+        chroma = _vocal_chroma_bars(ta, cache_dir, starts)
+        group = _hook_bars(ta, chroma, bar0, text_of) if chroma is not None else []
+        hook = group[0] if group else None
+        if hook is not None:
+            cues["hook"], cues["hook_label"] = at(hook), "hook"
+            # Every time the hook comes back, on its bar line: where a blend
+            # can land it (Phase 7b D27). The first is often too early to.
+            cues["hook_bars"] = [at(g) for g in group]
+            # The hook line's first word, a pickup of up to half a bar included.
+            line = [w for w in sung if at(hook) - bar_s / 2 <= w["s"] < at(hook) + bar_s]
+            beats = ta.beats_np
+            if line and beats.size:
+                w0 = line[0]
+                cues["hook"] = float(beats[int(np.argmin(np.abs(beats - w0["s"])))])
+                cues["hook_label"] = "lyric"
+                cues["word_s"] = float(w0["s"])
+                cues["text"] = " ".join(w["w"] for w in sung if w.get("l") == w0.get("l"))
+    ta.vocal_cues = cues
+    if was_auto:
+        ta.hot_cues = auto_hot_cues(ta)
+    return "entry" in cues
+
+
+#: A bar carries bass when its bass-stem level is no more than this under the
+#: track's median bar (Phase 7b D24).
+BASS_PRESENT_DB: float = -6.0
+
+
+def apply_bass_levels(ta: "TrackAnalysis", cache_dir: Path = DEFAULT_CACHE_DIR) -> bool:
+    """Measure ``ta.bass_bars`` from the bass stem. In place.
+
+    OFFLINE: decodes one stem. Bars as :func:`_bar_starts` numbers them (the
+    numbering ``vocal_bars`` uses). False, and nothing changed, without stems.
+    """
+    import soundfile as sf
+
+    from djai import stems
+
+    if stems.cached(ta.track_id, Path(cache_dir)) is None:
+        return False
+    data, sr = sf.read(str(stems.stems_dir(ta.track_id, Path(cache_dir)) / "bass.flac"),
+                       dtype="float32", always_2d=True)
+    mono = data.mean(axis=1)
+    starts, bar0 = _bar_starts(ta)
+    edges = np.clip(np.round(starts * sr).astype(np.int64), 0, mono.size)
+    power = np.array([float(np.mean(mono[a:b] ** 2)) if b > a else 0.0
+                      for a, b in zip(edges[:-1], edges[1:])])
+    db = 10.0 * np.log10(power + 1e-12)
+    sounding = db[power > 1e-10]
+    median = float(np.median(sounding)) if sounding.size else 0.0
+    ta.bass_bars = {"bar0": int(bar0), "db": [round(float(x - median), 1) for x in db]}
+    return True
+
+
+def bass_present(ta: "TrackAnalysis", first_bar: float, bars: int) -> list[bool] | None:
+    """Does each of ``bars`` bars from ``first_bar`` carry bass? None unmeasured.
+
+    Bar ``k`` is judged by the bar holding its middle. Pure.
+    """
+    bb = getattr(ta, "bass_bars", None) or {}
+    db = bb.get("db") or []
+    if not db:
+        return None
+    bar0 = int(bb.get("bar0", 0))
+    out = []
+    for k in range(max(0, int(bars))):
+        i = int(math.floor(first_bar + k + 0.5)) - bar0
+        out.append(0 <= i < len(db) and db[i] >= BASS_PRESENT_DB)
+    return out
+
+
+def needs_vocal_cues(ta: "TrackAnalysis", cache_dir: Path) -> bool:
+    """Unmeasured, or measured before its sung words were on disk."""
+    from djai import stems
+
+    vc = ta.vocal_cues or {}
+    if not vc:
+        return True
+    return not vc.get("words") and stems.words(ta.track_id, Path(cache_dir)) is not None
+
+
 def measure_structure(ta: "TrackAnalysis", y: np.ndarray, sr: int) -> None:
     """Sections, vocal bars and intensity for one track, from mono audio.
 
@@ -1529,6 +1853,7 @@ def measure_structure(ta: "TrackAnalysis", y: np.ndarray, sr: int) -> None:
     ta.vocal_fraction = round(
         sum(b - a for a, b in ta.vocal_bars) / max(1, flags.size), 4
     )
+    ta.vocal_source = "spectral"
 
     # Intensity, on loudness-normalised audio so mastering level does not count.
     lufs = ta.lufs if ta.lufs is not None and np.isfinite(ta.lufs) else None
@@ -1624,6 +1949,18 @@ def regrid(ta: "TrackAnalysis", bpm: float, first_downbeat: float) -> None:
     ta.grid_manually_corrected = True
     ta.tempo_ambiguous = False
     ta._beats_np = None
+
+
+def _per_beat(features: np.ndarray, grid_frames: np.ndarray) -> np.ndarray:
+    """Mean of ``features`` (rows x frames) over each beat: beat i is the span
+    from beat i's frame to beat i+1's, the last to the end.
+
+    librosa's default ``pad=True`` puts a 0 in front of the boundaries, so
+    column i was the beat BEFORE beat i: every per-beat level and chroma read
+    one beat late (found in Phase 7a, D20).
+    """
+    bounds = np.append(grid_frames, max(features.shape[-1], int(grid_frames[-1]) + 1))
+    return librosa.util.sync(features, bounds, aggregate=np.mean, pad=False)
 
 
 def _detect_beats(y: np.ndarray, sr: int, path: Path) -> tuple[np.ndarray, np.ndarray] | None:
@@ -1749,8 +2086,8 @@ def analyze_file(
     grid_frames = np.clip(grid_frames, 0, max(rms.size - 1, 0))
     grid_frames = np.unique(grid_frames)
     if grid_frames.size:
-        beat_rms = librosa.util.sync(rms[np.newaxis, :], grid_frames, aggregate=np.mean)[0]
-        beat_chroma = librosa.util.sync(chroma, grid_frames, aggregate=np.mean)
+        beat_rms = _per_beat(rms[np.newaxis, :], grid_frames)[0]
+        beat_chroma = _per_beat(chroma, grid_frames)
     else:
         beat_rms = np.zeros(0)
         beat_chroma = np.zeros((12, 0))
@@ -1845,6 +2182,73 @@ def iter_audio_files(folder: Path) -> Iterable[Path]:
             yield p
 
 
+def _stem_vocals(ta: TrackAnalysis, cache_dir: Path) -> bool:
+    """:func:`apply_stem_vocals`, but a bad stem file never aborts the crate."""
+    try:
+        return apply_stem_vocals(ta, cache_dir)
+    except Exception as exc:  # the spectral vocals stand
+        log.error("stem vocals failed for %s: %s", ta.title, exc)
+        return False
+
+
+def _vocal_cues(ta: TrackAnalysis, cache_dir: Path) -> bool:
+    """Phase 7b stem features -- :func:`apply_vocal_cues` and
+    :func:`apply_bass_levels` -- where missing; a bad file never aborts the
+    crate. True when the entry changed and should be written."""
+    changed = False
+    try:
+        if needs_vocal_cues(ta, cache_dir):
+            apply_vocal_cues(ta, cache_dir)
+            changed = True
+        if not ta.bass_bars and apply_bass_levels(ta, cache_dir):
+            changed = True
+    except Exception as exc:  # the track keeps what it has
+        log.error("stem features failed for %s: %s", ta.title, exc)
+    return changed
+
+
+def _previous_for_carry(track_id: str, cache_dir: Path):
+    """The previous analysis of a track, for what re-analysis carries forward.
+
+    A current entry loads as usual. A stale one (any older schema: since v11
+    none upgrades in place) is read raw for just the person-made parts --
+    a manually corrected or imported grid, its hot cues, and a corrected
+    structure -- so re-analysing an old cache never loses them (Phase 7a
+    release audit). None when there is no readable entry.
+    """
+    import types
+
+    current = load_cached(track_id, cache_dir)
+    if current is not None:
+        return current
+    path = Path(cache_dir) / f"{track_id}.json"
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    beats, downbeats = d.get("beats"), d.get("downbeats")
+    if downbeats is None:
+        try:
+            with np.load(path.with_suffix(".npz"), allow_pickle=False) as data:
+                beats = data["beats"].astype(np.float64).tolist()
+                downbeats = data["downbeats"].astype(np.float64).tolist()
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+            beats, downbeats = [], []
+    first = (downbeats or beats or [0.0])[0]
+    return types.SimpleNamespace(
+        bpm=float(d.get("bpm") or 0.0),
+        first_downbeat=float(first),
+        grid_manually_corrected=bool(d.get("grid_manually_corrected")),
+        grid_confidence=float(d.get("grid_confidence") or 0.0),
+        hot_cues=list(d.get("hot_cues") or []),
+        structure_manually_corrected=bool(d.get("structure_manually_corrected")),
+        sections=list(d.get("sections") or []),
+        vocal_bars=list(d.get("vocal_bars") or []),
+    )
+
+
 def analyze_folder(
     folder: Path,
     cache_dir: Path = DEFAULT_CACHE_DIR,
@@ -1897,12 +2301,20 @@ def analyze_folder(
                         print(f"[{i}/{len(files)}] measured {p.name}")
                     except Exception as exc:  # the entry stays usable as it was
                         log.error("could not complete %s: %s", p, exc)
+                if cached.vocal_source != "stem" and _stem_vocals(cached, cache_dir):
+                    write_sidecar(cached, cache_dir)
+                    print(f"[{i}/{len(files)}] vocals   {p.name} from stems "
+                          f"({cached.vocal_fraction:.0%} of bars)")
+                if _vocal_cues(cached, cache_dir):
+                    write_sidecar(cached, cache_dir)
+                    print(f"[{i}/{len(files)}] stems    {p.name} stem features "
+                          f"({cached.vocal_cues.get('hook_label') or 'no hook'})")
                 results.append(cached)
                 skipped += 1
                 print(f"[{i}/{len(files)}] cached   {p.name}")
                 continue
         try:
-            previous = load_cached(tid, cache_dir) if force else None
+            previous = _previous_for_carry(tid, cache_dir)
             if previous is not None and previous.grid_manually_corrected:
                 # A person fixed this grid; re-analysis measures everything
                 # else against it and never replaces it.
@@ -1923,6 +2335,8 @@ def analyze_folder(
             log.error("analysis failed for %s: %s", p, exc)
             print(f"[{i}/{len(files)}] FAILED   {p.name}: {exc}")
             continue
+        _stem_vocals(ta, cache_dir)
+        _vocal_cues(ta, cache_dir)
         write_sidecar(ta, cache_dir)
         results.append(ta)
         analyzed += 1

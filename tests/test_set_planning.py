@@ -81,6 +81,52 @@ def _check_arc(plan, start_bpm=None):
         bpm = slot.track.bpm * (1 + slot.stretch_pct / 100.0)
 
 
+def test_set_state_survives_saves_from_many_threads_at_once(tmp_path):
+    """The autopilot, the REPL and the web UI's workers all save. Two at once
+    raced on the same temporary file, and Windows refused the second rename
+    (WinError 32), which reached the booth as an HTTP 500 and a dead socket."""
+    import threading
+
+    state = SetState(path=tmp_path / "state.json")
+    errors = []
+
+    def writer(i):
+        for j in range(40):
+            state.history.append(f"t{i}-{j}")
+            try:
+                state.save()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors[:3]
+    assert len(SetState.load(tmp_path / "state.json").history) == 8 * 40
+
+
+def test_planning_hands_the_gil_over_between_rankings(tmp_path, monkeypatch):
+    """A plan was one ~220 ms burst of pure Python at every cue, and the audio
+    callback underran waiting behind it. It must pause after every ranking,
+    and the pauses must not change what it plans."""
+    crate = _crate(tmp_path)
+    persona = planner.PERSONAS["default"]
+    unpaused = planner.plan_set(crate, crate[0], [], [], persona)
+
+    rankings, pauses = [], []
+    ranked = selector.rank_candidates
+    monkeypatch.setattr(selector, "rank_candidates",
+                        lambda *a, **k: rankings.append(1) or ranked(*a, **k))
+    monkeypatch.setattr(planner.time, "sleep", pauses.append)
+    plan = planner.plan_set(crate, crate[0], [], [], persona)
+
+    assert rankings and len(pauses) == len(rankings)
+    assert set(pauses) == {planner.PLAN_YIELD_S}
+    assert [s.track.track_id for s in plan.slots] == [s.track.track_id for s in unpaused.slots]
+
+
 def test_a_90_minute_plan_is_critic_scored_and_logged_before_playback(planned, capsys):
     s = planned
     plan = s.replan("planned")

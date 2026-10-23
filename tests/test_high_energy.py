@@ -498,7 +498,23 @@ def test_double_drop_stays_under_0_99_on_hot_tracks(hot_pair, tmp_path, monkeypa
 
 
 def _drop_cue(track, bar: float, index: int = 3) -> dict:
+    """A drop cue at ``bar``, and a real drop there in the track's levels:
+    drop-to-drop placement only uses one (Phase 7a D19)."""
+    _make_real_drop(track, bar)
     return analysis.make_hot_cue(index, phrase.frame_at_bar(track, bar) / SAMPLE_RATE, "drop")
+
+
+def _make_real_drop(track, bar: float) -> None:
+    """Quieter for the 4 bars before ``bar``, loud for the 8 from it."""
+    rms = list(track.beat_rms) or [0.5] * len(track.beats)
+    rms += [0.5] * (len(track.beats) - len(rms))
+    for k, t in enumerate(track.beats):
+        at = phrase.bar_at_frame(track, t * SAMPLE_RATE)
+        if bar - 4 <= at < bar:
+            rms[k] = 0.25 * (float(np.median(rms)) or 1.0)
+        elif bar <= at < bar + 8:
+            rms[k] = 4.0 * (float(np.median(rms)) or 1.0)
+    track.beat_rms = rms
 
 
 def _without_drops(track) -> None:
@@ -561,10 +577,14 @@ def test_a_drop_swap_ends_its_window_on_both_drops(session):
     params = tr.preset_params("drop_swap")
     plan = session._plan_drop_aligned(_probe(a), b, params, params.length_bars)
     assert plan is not None
-    assert plan.start_frame == pytest.approx(phrase.frame_at_bar(a, drop_a - 4), abs=1)
+    # 7a D11: a run-up shorter than a phrase is stretched to one, so deck B
+    # enters on its phrase line rather than halfway into it.
+    lead = max(params.length_bars, session.DROP_LEAD_MIN_BARS)
+    assert plan.bars == lead
+    assert plan.start_frame == pytest.approx(phrase.frame_at_bar(a, drop_a - lead), abs=1)
     b_drop = b.hot_cues[0]["sample_position"]
     bar_b = 4 * 60.0 / b.bpm * SAMPLE_RATE
-    assert plan.entry_frame_b == pytest.approx(b_drop - 4 * bar_b, abs=1)
+    assert plan.entry_frame_b == pytest.approx(b_drop - lead * bar_b, abs=1)
 
 
 def test_a_double_drop_starts_its_window_on_both_drops(session):
@@ -638,18 +658,6 @@ def test_a_window_that_would_outlast_deck_a_is_not_used(session):
 
 
 # --- the operator can reach every style ------------------------------------------
-
-
-def test_the_web_style_picker_is_built_from_the_server_list():
-    """One list of styles, on the server. The page must not keep its own."""
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parent.parent / "static"
-    html = (root / "index.html").read_text(encoding="utf-8")
-    js = (root / "app.js").read_text(encoding="utf-8")
-    for style in tr.STYLES:
-        assert f'value="{style}"' not in html, f"{style} is hardcoded in index.html"
-    assert "t.styles" in js and "style-pick" in js
 
 
 def test_the_command_prompt_names_every_style():

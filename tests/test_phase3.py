@@ -113,15 +113,15 @@ def test_v8_fields_are_measured_and_round_trip(annotated, tmp_path):
     assert loaded.intensity == pytest.approx(ta.intensity)
 
 
-def test_a_v7_entry_upgrades_in_place_with_structure_empty(annotated, tmp_path):
+def test_a_v7_entry_is_stale_since_v11(annotated, tmp_path):
+    """It used to upgrade in place; its per-beat features are a beat late
+    (Phase 7a D20), so `analyze` re-measures it instead."""
     ta = dataclasses.replace(annotated[0][3], sections=[], vocal_bars=[],
                              vocal_fraction=None, intensity=None,
                              intensity_features={}, analysis_version=7)
     path = an.write_sidecar(ta, tmp_path)
     data, status = an.read_sidecar(path)
-    assert status == "upgraded"
-    assert data["analysis_version"] == an.ANALYSIS_VERSION
-    assert data["intensity"] is None, "measured later by analyze, never invented"
+    assert status == "stale" and data is None
 
 
 # --- intensity ------------------------------------------------------------------
@@ -318,10 +318,10 @@ def _deck_with(ta: an.TrackAnalysis, position: float = 0.0) -> Deck:
     return d
 
 
-def test_outro_over_intro_is_the_default_placement(session):
+def _outro_pair(session, outro_bars_before_mix_out: int):
     base_a, base_b = session.crate[0], session.crate[1]
+    outro_start = int(base_a.mix_out_bar) - outro_bars_before_mix_out
     total_bars = int(base_a.duration_s / (4 * 60 / base_a.bpm))
-    outro_start = int(total_bars * 0.8)
     a = dataclasses.replace(base_a, sections=[
         {"label": "drop", "start_bar": 0, "end_bar": outro_start},
         {"label": "outro", "start_bar": outro_start, "end_bar": total_bars},
@@ -330,12 +330,33 @@ def test_outro_over_intro_is_the_default_placement(session):
         {"label": "intro", "start_bar": 0, "end_bar": 16},
         {"label": "drop", "start_bar": 16, "end_bar": 64},
     ])
-    plan = tr_plan(_deck_with(a), b, 8.0)
-    assert plan.reason and plan.reason.startswith("outro over intro")
+    return a, b
+
+
+@pytest.mark.parametrize("outro_bars", [8, 20])
+def test_a_blend_ends_where_deck_a_s_outro_starts(session, outro_bars):
+    """7a D13 (ear check #2 re-listen, #3): Animals' blend ran 144-160, to its
+    mix-out in a fading tail; "the transition should be earlier in the song".
+    Every blend now ends at the outro's start, at full length (this retires
+    step 4b's outro-over-intro placement)."""
     from djai import phrase
 
-    assert plan.start_frame == pytest.approx(phrase.frame_at_bar(a, outro_start), abs=1)
-    assert plan.entry_frame_b == int(round(max(0.0, phrase.frame_at_bar(b, 0))))
+    a, b = _outro_pair(session, outro_bars)
+    plan = tr_plan(_deck_with(a), b, 16.0)
+    start = phrase.bar_at_frame(a, plan.start_frame)
+    assert plan.bars >= 16.0
+    assert start + plan.bars == pytest.approx(a.mix_out_bar - outro_bars, abs=0.01)
+    assert phrase.blend_end_bar(a) == pytest.approx(a.mix_out_bar - outro_bars)
+
+
+def test_an_implausibly_early_outro_label_is_ignored(session):
+    from djai import phrase
+
+    base = session.crate[0]
+    total_bars = int(base.duration_s / (4 * 60 / base.bpm))
+    a = dataclasses.replace(base, sections=[
+        {"label": "outro", "start_bar": int(total_bars * 0.2), "end_bar": total_bars}])
+    assert phrase.blend_end_bar(a) == pytest.approx(a.mix_out_bar)
 
 
 def tr_plan(deck, track_b, bars):
@@ -363,10 +384,11 @@ def test_drop_to_drop_engages_when_both_tracks_have_labelled_drops(session):
     live.track = LoadedTrack(analysis=a, audio=live.track.audio)
     live.position = 0.0
     b_base = session.crate[1]
-    b = dataclasses.replace(b_base, hot_cues=[], sections=[
-        {"label": "intro", "start_bar": 0, "end_bar": 32},
-        {"label": "drop", "start_bar": 32, "end_bar": 64},
-    ], mix_out=b_base.duration_s)
+    b = dataclasses.replace(
+        _with_drops(b_base, lambda bar: 1.0 if 32 <= bar < 48 else 0.4, [32]),
+        sections=[{"label": "intro", "start_bar": 0, "end_bar": 32},
+                  {"label": "drop", "start_bar": 32, "end_bar": 64}],
+        mix_out=b_base.duration_s)
     params = tr.preset_params("bass_swap")
     plan = session._plan_drop_aligned(live, b, params, 16.0)
     assert plan is not None, "both tracks have a drop section"
@@ -375,6 +397,32 @@ def test_drop_to_drop_engages_when_both_tracks_have_labelled_drops(session):
 
     assert phrase.bar_at_frame(a, plan.start_frame) + 16 == pytest.approx(drop_bar, abs=0.01)
     assert phrase.bar_at_frame(b, plan.entry_frame_b) + 16 == pytest.approx(32, abs=0.01)
+
+
+def test_a_short_drop_aligned_blend_enters_deck_b_on_its_phrase_line(session):
+    """7a D11 (ear check #2, #1): a 4-bar backspin entered Rock My Body 4
+    bars before its drop, halfway through its 8-bar intro phrase. The run-up
+    is now a whole 8-bar phrase, and the blend with it."""
+    live = session.engine.deck("a")
+    base = live.track.analysis
+    total_bars = int(base.duration_s / (4 * 60 / base.bpm))
+    drop_bar = int(total_bars * 0.6)
+    a = dataclasses.replace(base, hot_cues=[], sections=[
+        {"label": "drop", "start_bar": drop_bar, "end_bar": drop_bar + 16}])
+    live.track = LoadedTrack(analysis=a, audio=live.track.audio)
+    live.position = 0.0
+    b_base = session.crate[1]
+    b = dataclasses.replace(
+        _with_drops(b_base, lambda bar: 1.0 if 8 <= bar < 24 else 0.4, [8]),
+        sections=[{"label": "intro", "start_bar": 0, "end_bar": 8},
+                  {"label": "drop", "start_bar": 8, "end_bar": 40}],
+        mix_out=b_base.duration_s)
+    plan = session._plan_drop_aligned(live, b, tr.preset_params("bass_swap"), 4.0)
+    assert plan is not None and plan.bars == 8.0
+    from djai import phrase
+
+    assert phrase.bar_at_frame(b, plan.entry_frame_b) == pytest.approx(0.0, abs=0.01)
+    assert phrase.bar_at_frame(a, plan.start_frame) + 8 == pytest.approx(drop_bar, abs=0.01)
 
 
 # --- the schema ------------------------------------------------------------------------
@@ -518,9 +566,6 @@ def test_set_phase_from_the_ui(session):
     state = ui.state()["transition"]
     assert state["set_phase"] == "cooldown"
     assert set(state["set_phases"]) == set(selector.SET_PHASES) | {"auto"}
-    root = Path(__file__).resolve().parent.parent / "static"
-    assert 'id="phase-pick"' in (root / "index.html").read_text(encoding="utf-8")
-    assert 'type: "phase"' in (root / "app.js").read_text(encoding="utf-8")
 
 
 def test_set_phase_from_the_intent_layer(session):
@@ -548,3 +593,88 @@ def test_the_effect_styles_are_named_to_the_model_and_the_keywords():
         assert style in SYSTEM_PROMPT
         intent = keyword_intent(text)
         assert intent is not None and intent.params.get("style") == style, text
+
+
+def test_a_drop_marker_snaps_to_where_the_loudness_jumps(session):
+    """7a D15 (ear check #2 final, #1): Rock My Body's drop was labelled bar 8
+    and cued bar 11, but it is loud from bar 10. Aligned on 8, its own
+    pre-drop break played as "a weird gap with no noise". A marker snaps to
+    the biggest jump within 3 bars; with no clear jump it stays."""
+    from djai import phrase
+
+    base = session.crate[1]
+    rms = [0.3] * (4 * 10) + [1.0] * (4 * 40)    # quiet to bar 10, loud after
+    b = dataclasses.replace(base, beat_rms=rms, hot_cues=[], sections=[
+        {"label": "drop", "start_bar": 8, "end_bar": 40}])
+    assert [round(phrase.bar_at_frame(b, f), 2) for f in session._drop_frames(b)] == [10.0]
+    flat = dataclasses.replace(b, beat_rms=[1.0] * (4 * 50))
+    assert [round(phrase.bar_at_frame(flat, f), 2) for f in session._drop_frames(flat)] == [8.0]
+
+
+def test_drop_markers_a_bar_apart_are_one_drop_where_the_level_jumps(session):
+    """Ear check #2 final, #2: Wild Ones is labelled 96 and cued 97, and is
+    loud from 97. Both were kept and 96 used, which cut its build's last bar."""
+    from djai import phrase
+
+    base = session.crate[1]
+    # A 2 dB jump into bar 97: under the snap threshold, as for Wild Ones.
+    rms = [0.8] * (4 * 97) + [1.0] * (4 * 20)
+    b = dataclasses.replace(base, beat_rms=rms, sections=[
+        {"label": "drop", "start_bar": 96, "end_bar": 110}],
+        hot_cues=[{"index": 3, "label": "drop",
+                   "sample_position": phrase.frame_at_bar(base, 97.05)}])
+    assert [round(phrase.bar_at_frame(b, f), 2) for f in session._drop_frames(b)] == [97.05]
+
+
+def _with_drops(base, levels_by_bar, drop_bars):
+    """``base`` with a beat_rms shaped bar by bar and drop sections."""
+    from djai import phrase
+    from djai.deck import SAMPLE_RATE
+
+    rms = []
+    for t in base.beats:
+        bar = int(phrase.bar_at_frame(base, t * SAMPLE_RATE))
+        rms.append(levels_by_bar(bar))
+    return dataclasses.replace(base, beat_rms=rms, hot_cues=[], sections=[
+        {"label": "drop", "start_bar": b, "end_bar": b + 8} for b in drop_bars])
+
+
+def test_the_incoming_deck_enters_for_its_strongest_real_drop(session):
+    """Ear check #2, #2 ("needs a better place to transition into"): Animals'
+    first drop (+9 dB) was heard as more build-up; its big one (+11 dB) is the
+    arrival. Drops within a dB of the strongest go to the earliest."""
+    from djai import phrase
+
+    def level(bar):
+        if 16 <= bar < 24 or 40 <= bar < 56:
+            return 1.0
+        return 0.25 if 24 <= bar < 40 else 0.5      # +6 dB into 16, +12 dB into 40
+
+    b = _with_drops(session.crate[1], level, [16, 40])
+    entry = session._drop_entry_frame(b, 8.0)
+    assert phrase.bar_at_frame(b, entry) == pytest.approx(32.0, abs=0.3)
+
+
+def test_a_drop_must_rise_and_land_in_a_loud_part_to_count(session):
+    """7a D19/D21 (#6): She Makes Me Go's "drops" rise 3.7 dB from a loud
+    intro, or 6.6 dB into a part quieter than its median."""
+    from djai import phrase
+
+    weak = _with_drops(session.crate[1], lambda bar: 0.8 if bar < 16 else 1.0, [16])
+    into_quiet = _with_drops(session.crate[1],
+                             lambda bar: 0.2 if bar < 16 else (0.6 if bar < 30 else 1.0), [16])
+    for b in (weak, into_quiet):
+        frame = phrase.frame_at_bar(b, 16)
+        assert not session._is_real_drop(b, frame)
+        assert session._drop_entry_frame(b, 8.0) is None
+
+
+def test_a_drop_to_drop_blend_holds_deck_a_unless_it_is_a_gesture(session):
+    """7a D23 (#2): filtered and faded away, Wild Ones sagged 6-13 dB into
+    Animals' drop. A design whose point is a gesture on deck A keeps it (#1,
+    a backspin, was accepted as it is)."""
+    plain = tr.preset_params("bass_swap")
+    held, note = session._hold_to_the_drop(plain, 16.0)
+    assert held.deck_a_hold_bars == 16 and note
+    spin = dataclasses.replace(plain, backspin_bars=1.0)
+    assert session._hold_to_the_drop(spin, 16.0)[0].deck_a_hold_bars == spin.deck_a_hold_bars

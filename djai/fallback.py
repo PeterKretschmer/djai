@@ -59,6 +59,21 @@ RECOVER_AFTER_S: float = 5.0
 #: to, and flapping between two sources in front of a room is its own fault.
 MAX_RECOVERIES: int = 3
 
+#: How often to retry reopening a dead stream while nothing is playing.
+REOPEN_EVERY_S: float = 2.0
+
+
+def _devices(device: int | str | None) -> list[int | str | None]:
+    """The engine's device, then the system default. A stream dies when its
+    device goes away (monitor audio over HDMI/DisplayPort does when the screen
+    sleeps or switches input), and the same device is then often still gone:
+    session_20261020_133342 handed over to a fallback that never sounded."""
+    return [device] if device is None else [device, None]
+
+
+def _name(device: int | str | None) -> str:
+    return "the system default" if device is None else f"device {device}"
+
 
 class FallbackPlayer:
     """One preloaded track, looped. That is the entire feature set."""
@@ -128,9 +143,16 @@ class Watchdog:
         on_release: Callable[[str], None] | None = None,
         recover_after_s: float | None = None,
         max_recoveries: int | None = None,
+        on_stream: Callable[[str], None] | None = None,
     ) -> None:
         self.engine = engine
         self.player = player
+        #: Told, in a sentence, whenever an output stream is (re)opened or
+        #: cannot be: which device, or every error.
+        self.on_stream = on_stream
+        #: What the last own-stream attempt got; None when none was needed.
+        self.output_note: str | None = None
+        self._next_reopen: float = 0.0
         #: Threads whose death means the engine can no longer be steered. The
         #: scheduler is the one that matters: without it nothing is ever queued
         #: again, so the current track plays out and then there is silence.
@@ -210,11 +232,51 @@ class Watchdog:
 
         # Only a stream that existed can have died. An engine driven by
         # something other than PortAudio -- an offline render, a test -- has no
-        # stream and has not failed.
-        if engine._stream is not None and not engine.running:
+        # stream and has not failed. With nothing playing there is no music to
+        # cover: after a stop the room is meant to be silent, and the stream is
+        # reopened instead (_reopen_idle_stream).
+        if engine._stream is not None and not engine.running and self._playing():
             return "audio stream is no longer running"
 
         return None
+
+    def _playing(self) -> bool:
+        engine = self.engine
+        return any(
+            getattr(getattr(engine, name, None), "playing", False)
+            for name in ("deck_a", "deck_b")
+        )
+
+    def _reopen_idle_stream(self) -> None:
+        """The stream died with both decks stopped: reopen it so the next
+        PLAY is heard. No callback runs on a dead stream, so a PLAY queued
+        before this would otherwise wait forever."""
+        engine = self.engine
+        now = time.monotonic()
+        if (engine._stream is None or engine.running or self._playing()
+                or now < self._next_reopen):
+            return
+        self._next_reopen = now + REOPEN_EVERY_S
+        errors = []
+        for device in _devices(engine.device):
+            try:
+                engine.reopen_stream(device)
+            except Exception as exc:
+                errors.append(f"{_name(device)}: {exc}")
+                continue
+            self._tell(f"audio stream died while stopped; reopened on {_name(device)}"
+                       + (f" ({'; '.join(errors)})" if errors else ""))
+            return
+        self._tell("audio stream died while stopped and could not be reopened: "
+                   + "; ".join(errors) + f"; retrying every {REOPEN_EVERY_S:.0f}s")
+
+    def _tell(self, detail: str) -> None:
+        log.error("%s", detail)
+        if self.on_stream is not None:
+            try:
+                self.on_stream(detail)
+            except Exception:
+                pass
 
     def healthy(self) -> bool:
         """Is the engine producing blocks on time again? Pure of effects.
@@ -274,7 +336,10 @@ class Watchdog:
                     reason = self.check()
                     if reason is not None:
                         self.take_over(reason)
+                    else:
+                        self._reopen_idle_stream()
                 else:
+                    self._retry_own_stream()
                     self._consider_recovery()
                 self._last_underruns = self.engine.underruns
                 self._last_callbacks = self.engine.callbacks
@@ -349,20 +414,40 @@ class Watchdog:
     def _start_own_stream(self) -> None:
         if self._own_stream is not None:
             return
-        try:
-            self._own_stream = sd.OutputStream(
-                samplerate=SAMPLE_RATE,
-                blocksize=self.engine.blocksize,
-                device=self.engine.device,
-                channels=CHANNELS,
-                dtype="float32",
-                callback=self._own_callback,
-            )
-            self._own_stream.start()
-            log.error("fallback opened its own stream on device %s", self.engine.device)
-        except Exception as exc:
-            self._own_stream = None
-            log.error("fallback could not open a stream: %s", exc)
+        errors = []
+        for device in _devices(self.engine.device):
+            try:
+                stream = sd.OutputStream(
+                    samplerate=SAMPLE_RATE,
+                    blocksize=self.engine.blocksize,
+                    device=device,
+                    channels=CHANNELS,
+                    dtype="float32",
+                    callback=self._own_callback,
+                )
+                stream.start()
+            except Exception as exc:
+                errors.append(f"{_name(device)}: {exc}")
+                continue
+            self._own_stream = stream
+            self.output_note = f"own stream on {_name(device)}" + (
+                f" ({'; '.join(errors)})" if errors else "")
+            log.error("fallback opened its %s", self.output_note)
+            return
+        self.output_note = "NO OUTPUT, no device would open: " + "; ".join(errors)
+        log.error("fallback: %s", self.output_note)
+
+    def _retry_own_stream(self) -> None:
+        """A takeover that found no device keeps looking: the device that
+        dropped out (a sleeping monitor) is often back within seconds."""
+        now = time.monotonic()
+        if (self._own_stream is not None or now < self._next_reopen
+                or not self._should_open_own_stream()):
+            return
+        self._next_reopen = now + REOPEN_EVERY_S
+        self._start_own_stream()
+        if self._own_stream is not None:
+            self._tell(f"fallback output restored: {self.output_note}")
 
     def _own_callback(
         self, outdata: np.ndarray, frames: int, time_info: Any, status: Any

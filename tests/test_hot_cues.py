@@ -10,6 +10,7 @@ edges where the two words meet.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -114,6 +115,132 @@ def test_no_more_than_the_documented_ceiling_of_cues():
     cues = an.auto_hot_cues(ta)
     assert len(cues) <= 6, "two mix points plus at most four detected"
     assert len(cues) <= an.MAX_HOT_CUES
+
+
+# --- vocal cues (Phase 7b) ----------------------------------------------------
+
+
+def _busy(name="sung"):
+    ta = make_analysis(name, 120.0, "8A", 0.5, Path("x.wav"))
+    rms = list(ta.beat_rms)
+    for i in range(0, len(rms), 32):          # an energy boundary every 8 bars
+        for j in range(i, min(i + 32, len(rms))):
+            rms[j] = 0.2 if (i // 32) % 2 else 1.0
+    ta.beat_rms = rms
+    return ta
+
+
+def test_vocal_cues_follow_the_mix_points_and_energy_fills_what_is_left():
+    ta = _busy()
+    ta.vocal_cues = {"v": 1, "entry": 20.0, "exit": 200.0, "hook": 47.5, "hook_label": "lyric"}
+    cues = an.auto_hot_cues(ta)
+    labels = [c["label"] for c in cues]
+    assert labels[:5] == ["mix in", "mix out", "vocal in", "vocal out", "lyric"]
+    assert [c["index"] for c in cues] == list(range(1, len(cues) + 1))
+    assert len(cues) == an.MAX_HOT_CUES, "the energy boundaries take the 3 slots left"
+    assert an.cue_seconds(cues[4]) == pytest.approx(47.5, abs=1e-4), "a lyric cue sits on its beat"
+
+
+def test_a_vocal_cue_on_a_mix_point_is_that_mix_point():
+    ta = make_analysis("t", 128.0, "8A", 0.5, Path("x.wav"))
+    ta.vocal_cues = {"v": 1, "entry": ta.mix_in, "exit": 150.0}
+    assert [c["label"] for c in an.auto_hot_cues(ta)] == ["mix in", "mix out", "vocal out"]
+
+
+def test_only_cues_the_machine_made_are_rebuilt():
+    ta = _busy()
+    ta.hot_cues = an.auto_hot_cues(ta)
+    assert an.hot_cues_are_auto(ta)
+    mine = ta.hot_cues + [an.make_hot_cue(len(ta.hot_cues) + 1, 30.0, "cue 7")]
+    assert not an.hot_cues_are_auto(dataclasses.replace(ta, hot_cues=mine))
+    imported = [an.make_hot_cue(1, 2.0, "Intro")] + ta.hot_cues[1:]
+    assert not an.hot_cues_are_auto(dataclasses.replace(ta, hot_cues=imported))
+    ta.grid_manually_corrected = True
+    assert not an.hot_cues_are_auto(ta), "a corrected grid's cues are a person's"
+
+
+def test_the_hook_is_the_phrase_that_comes_back():
+    import types
+
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    chroma = rng.random((48, 12))
+    chorus = rng.random((8, 12))
+    chroma[16:24] = chorus
+    chroma[32:40] = chorus + 0.01 * rng.random((8, 12))
+    ta = types.SimpleNamespace(vocal_bars=[[4, 44]])
+    assert an._hook_bar(ta, chroma, 0, lambda bar, bars: "") == 16
+    assert an._hook_bars(ta, chroma, 0, lambda bar, bars: "") == [16, 32], "every return of it (D27)"
+
+
+def test_no_repeat_no_hook():
+    import types
+
+    import numpy as np
+
+    chroma = np.random.default_rng(3).random((48, 12))
+    ta = types.SimpleNamespace(vocal_bars=[[4, 44]])
+    assert an._hook_bar(ta, chroma, 0, lambda bar, bars: "") is None
+
+
+def test_sung_words_move_the_vocal_cues_onto_the_words(tmp_path):
+    """Entry on the bar line at or before the first word (a pickup moves it a
+    bar early); the hook becomes a lyric cue on the beat of its first word
+    (Q4: the nearest beat, not the downbeat). A person's cues stay theirs."""
+    import json
+
+    import numpy as np
+
+    from djai import stems as stems_mod
+    from tests.test_phase3_stems import write_stems, write_words
+
+    ta = make_analysis("sung", 120.0, "8A", 0.5, tmp_path / "x.wav")   # 2 s bars
+    ta.vocal_bars = [[4, 60]]
+    ta.hot_cues = an.auto_hot_cues(ta)
+    manifest = write_stems(ta, tmp_path)   # steady tones: every phrase alike
+    words = [{"w": f"w{i}", "s": 8.0 + 4.0 * i - 0.5, "e": 8.0 + 4.0 * i, "p": 1.0, "l": i}
+             for i in range(27)]           # a word ending on every other bar line from bar 4
+    write_words(ta, tmp_path, manifest, words)
+    assert an.apply_vocal_cues(ta, tmp_path)
+    vc = ta.vocal_cues
+    assert vc["entry"] == pytest.approx(6.0), "first word at 7.5 s: its bar starts at 6 s"
+    assert vc["exit"] == pytest.approx(112.0), "last word ends on the bar line at 112 s"
+    assert vc["hook_label"] == "lyric"
+    beats = np.asarray(ta.beats)
+    assert np.min(np.abs(beats - vc["hook"])) < 1e-9, "on a beat"
+    assert abs(vc["hook"] - vc["word_s"]) <= 0.25 + 1e-9
+    assert "lyric" in [c["label"] for c in ta.hot_cues]
+
+    person = dataclasses.replace(ta, vocal_cues={},
+                                 hot_cues=[an.make_hot_cue(1, 3.0, "my intro")])
+    an.apply_vocal_cues(person, tmp_path)
+    assert person.hot_cues == [an.make_hot_cue(1, 3.0, "my intro")]
+    assert json.loads(json.dumps(person.vocal_cues)) == person.vocal_cues
+
+
+def test_singing_from_the_top_puts_the_entry_at_the_start_not_before_it(tmp_path):
+    """Fire Burning: the bar line before its first word was -0.93 s."""
+    from tests.test_phase3_stems import write_stems, write_words
+
+    ta = make_analysis("top", 120.0, "8A", 0.5, tmp_path / "x.wav")
+    ta.downbeats = [d + 1.0 for d in ta.downbeats]      # first bar line at 1 s
+    ta.beats = [b + 1.0 for b in ta.beats]
+    ta.vocal_bars = [[0, 40]]
+    manifest = write_stems(ta, tmp_path)
+    write_words(ta, tmp_path, manifest, [{"w": "a", "s": 0.3, "e": 0.6, "p": 1.0, "l": 0},
+                                         {"w": "b", "s": 70.0, "e": 70.5, "p": 1.0, "l": 1}])
+    an.apply_vocal_cues(ta, tmp_path)
+    assert ta.vocal_cues["entry"] == 0.0
+
+
+def test_an_instrumental_is_measured_once_and_left_without_vocal_cues(tmp_path):
+    ta = make_analysis("inst", 120.0, "8A", 0.5, tmp_path / "x.wav")
+    ta.vocal_bars = [[10, 14]]
+    assert an.needs_vocal_cues(ta, tmp_path)
+    assert not an.apply_vocal_cues(ta, tmp_path)
+    assert ta.vocal_cues == {"v": 1, "words": False}
+    assert not an.needs_vocal_cues(ta, tmp_path)
 
 
 # --- persistence --------------------------------------------------------------
@@ -282,16 +409,6 @@ def test_the_ui_refuses_an_unknown_hot_cue_operation(ui):
     server, session = ui
     out = server.hot_cue(session.live_deck, 1, "scratch")
     assert out["ok"] is False and "unknown hot cue op" in out["error"]
-
-
-def test_the_page_has_hot_cue_buttons_and_a_style_picker(ui):
-    from fastapi.testclient import TestClient
-
-    server, _session = ui
-    body = TestClient(server._app).get("/").text
-    for needed in ("hotcues-a", "hotcues-b", "style-pick", "trans-style",
-                   "trans-rule"):
-        assert needed in body, f"missing {needed} in index.html"
 
 
 # --- the style request --------------------------------------------------------

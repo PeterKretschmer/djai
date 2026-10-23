@@ -82,6 +82,15 @@ class LoadTrack(Command):
     #: on the command rather than set separately, because the control thread
     #: cannot see the track on the deck until the audio thread has attached it.
     master: bool = False
+    #: Placed against another deck: ``start_frame`` is where this deck should
+    #: be when ``anchor_deck`` is at ``anchor_frame``. The audio thread places
+    #: it from where that deck actually is, so rides, glides and nudges between
+    #: arming and the blend cannot put the entry out of phase.
+    anchor_deck: DeckName | None = None
+    anchor_frame: float = 0.0
+    #: A key-shift planned for this load (7a step 8), as a frequency ratio.
+    #: Played only if its render is ready; otherwise the deck loads unshifted.
+    pitch_scale: float = 1.0
 
     def describe(self) -> str:
         title = self.track.title if self.track else "<none>"
@@ -356,6 +365,18 @@ class SetMasterGain(Command):
 
     def describe(self) -> str:
         return f"SetMasterGain({self.gain:.3f})"
+
+
+@dataclass(frozen=True)
+class SetMasterLevel(Command):
+    """The operator's master level, linear, at most unity. It multiplies
+    :class:`SetMasterGain`, so a dip under the MC or a glue gesture returns to
+    the operator's level rather than to full."""
+
+    level: float = 1.0
+
+    def describe(self) -> str:
+        return f"SetMasterLevel({self.level:.3f})"
 
 
 # --- supervisor-only interventions -------------------------------------------

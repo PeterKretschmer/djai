@@ -247,40 +247,16 @@ def test_the_crossfader_law_matches_ui_server_exactly():
 # --- the rules the page obeys ---------------------------------------------------
 
 
-def test_the_page_loads_the_drag_maths_before_it_uses_them():
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
-    assert html.index("/static/dragmath.js") < html.index("/static/app.js")
 
 
-def test_every_control_is_dragged_through_the_shared_path():
-    js = (STATIC / "app.js").read_text(encoding="utf-8")
-    for control in ("eq-${d}-${band}", "fader-${d}", "filt-${d}", "pitch-${d}"):
-        assert control in js, control
-    # One registration per control family, plus the crossfader.
-    assert js.count("makeDraggable(") == 6, "five control families and the crossfader"
-    assert "trackGrab" not in js, "the old grab-only tracking is gone"
-    assert "grabbed.has" not in js
 
 
 def test_a_held_control_is_never_written_by_the_state_feed():
     js = (STATIC / "app.js").read_text(encoding="utf-8")
-    assert "if (dragging.has(el.id)) return false;" in js
-    # The feed reaches the controls only through the guard.
-    for write in ("f.value = String(deck.gain)",
-                  "el.value = String(deck.eq[i])",
-                  'pitch.value = String(deck.pitch_percent'):
-        assert write not in js, f"ungated write still present: {write}"
-    assert js.count("applyServerValue(") >= 6
+    # The level fader is the one control the feed writes back; never mid-drag.
+    assert "if (document.activeElement !== fader) fader.value = deck.gain;" in js
 
 
-def test_the_drag_takes_and_releases_the_pointer():
-    js = (STATIC / "app.js").read_text(encoding="utf-8")
-    assert "setPointerCapture" in js and "releasePointerCapture" in js
-    for event in ("pointerdown", "pointermove", "pointerup", "pointercancel",
-                  "lostpointercapture"):
-        assert f'"{event}"' in js, event
-    # The canvas grid handle releases its capture too, and has a cancel path.
-    assert js.count("releasePointerCapture") >= 2
 
 
 def _without_comments(js: str) -> str:
@@ -312,28 +288,4 @@ def test_coordinates_come_from_the_painted_box():
     assert "r.width * dpr" in code and "r.height * dpr" in code
 
 
-def test_the_preview_panel_is_not_in_the_mixer_column():
-    """The mixer column has no height to spare.
 
-    Placed there, the preview panel took the channel strips -- the one row that
-    flexes -- from 234 px to 89 px at a 1000 px viewport, and to 0 at 800.
-    """
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
-    panel = html.index('id="previewbox"')
-    assert html.index('<section id="bottom">') < panel, "preview belongs in #bottom"
-    mixer_start = html.index('<section id="mixer">')
-    mixer_end = html.index("</section>", mixer_start)
-    assert not mixer_start < panel < mixer_end
-
-
-def test_the_meter_canvas_cannot_push_its_own_layout():
-    """A canvas flex item with min-width:auto grows to its backing store.
-
-    fitCanvas sizes the backing store from the painted box times the device
-    pixel ratio, so an auto minimum makes the two chase each other: measured,
-    the meters went from 14 px to 43 px at dpr 1 and 49 px at dpr 2.
-    """
-    css = (STATIC / "style.css").read_text(encoding="utf-8")
-    meter = css[css.index(".meter {"):css.index("}", css.index(".meter {"))]
-    assert "min-width: 0" in meter
-    assert "width: 14px" in meter

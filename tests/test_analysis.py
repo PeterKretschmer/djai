@@ -220,3 +220,13 @@ def test_mono_and_resampled_files_are_handled(tmp_path):
     expected = ta.duration_s * SAMPLE_RATE
     assert loaded.n_frames == pytest.approx(expected, rel=0.01), "not resampled to 44.1k"
 
+
+
+def test_per_beat_features_cover_their_own_beat():
+    """7a D20: synced with librosa's default padding, column i was the beat
+    BEFORE beat i, so every per-beat level and chroma read a beat late."""
+    frames = np.arange(40, dtype=float)[np.newaxis, :]   # a ramp: frame index
+    grid = np.array([4, 10, 20, 30])
+    out = analysis._per_beat(frames, grid)[0]
+    assert out.tolist() == [np.mean(range(4, 10)), np.mean(range(10, 20)),
+                            np.mean(range(20, 30)), np.mean(range(30, 40))]

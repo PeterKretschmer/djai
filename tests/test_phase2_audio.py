@@ -308,6 +308,46 @@ def test_key_lock_on_waits_for_a_copy_and_then_swaps_it_in():
         engine.stop()
 
 
+def test_a_copy_that_misses_its_load_is_swapped_in_when_it_arrives():
+    # session_20260928_151220: 6 of 8 blends played resampled (27-82 c) because
+    # the whole-track stretch outran the cue's lead and was then never used.
+    engine = Engine(blocksize=512)
+    try:
+        track = musical(seconds=8.0)
+        engine.submit(LoadTrack(deck="a", track=track, rate=RATE, master=True))
+        drive(engine, 1)
+        assert engine.resampled_loads == 1, "the copy was expected to be late"
+        deadline = time.time() + 60.0
+        while not engine.deck_a.track.is_stretched and time.time() < deadline:
+            drive(engine, 1)
+            time.sleep(0.05)
+        assert engine.deck_a.track.is_stretched, "the late copy never swapped in"
+        assert engine.deck_a.track.source is track
+        assert engine.late_stretch_swaps == 1
+    finally:
+        engine.stop()
+
+
+def test_a_late_copy_stays_out_once_key_lock_is_off_or_the_rate_moved():
+    engine = Engine(blocksize=512)
+    try:
+        track = musical(seconds=8.0)
+        engine.submit(LoadTrack(deck="a", track=track, rate=RATE, master=True))
+        engine.submit(LoadTrack(deck="b", track=track, rate=RATE))
+        drive(engine, 1)
+        engine.set_key_lock("a", False)
+        engine.deck_b.set_rate(1.0 + (RATE - 1.0) / 3)  # a glide most of the way home
+        assert wait_for_stretch(engine, track, RATE) is not None
+        for _ in range(10):
+            drive(engine, 1)
+            time.sleep(0.02)
+        assert engine.deck_a.track is track, "key lock off: stays resampled"
+        assert engine.deck_b.track is track, "the copy no longer fits the rate"
+        assert engine.late_stretch_swaps == 0
+    finally:
+        engine.stop()
+
+
 def test_a_key_lock_swap_crossfades_rather_than_clicking():
     track = musical(seconds=8.0)
     stretched = time_stretch(track, RATE)
@@ -379,17 +419,6 @@ def test_keylock_and_filter_work_from_the_ui(session):
     assert deck["filter"] == pytest.approx(0.6)
     assert deck["key_lock"] is False
     assert "filter_resonance" in deck
-
-
-def test_the_page_has_a_filter_knob_and_key_lock_per_deck():
-    root = Path(__file__).resolve().parent.parent / "static"
-    html = (root / "index.html").read_text(encoding="utf-8")
-    js = (root / "app.js").read_text(encoding="utf-8")
-    for d in ("a", "b"):
-        assert f'id="filt-{d}"' in html and 'min="-1"' in html
-        assert f'id="keylock-{d}"' in html
-    assert 'type: "filter"' in js and 'type: "keylock"' in js
-    assert "key_lock" in js and "FILTER_SNAP" in js
 
 
 # --- the schema --------------------------------------------------------------

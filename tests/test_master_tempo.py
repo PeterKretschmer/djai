@@ -350,3 +350,135 @@ def test_tempo_path_never_offers_a_rate_the_supervisor_refuses():
                     f"counted={counted} playing={counted * mult} "
                     f"rate_b={p.rate_b!r}"
                 )
+
+
+# --- the glide actually plays (Phase 6b) -------------------------------------------
+
+from tests.test_live_robustness import _events, _run, live  # noqa: E402,F401
+
+
+def test_the_glide_scheduled_at_a_hand_over_is_not_cancelled_by_it(live):
+    """Found in Phase 6b: the hand-over scheduled the master glide, then dropped
+    the outgoing deck's ride by the shared token -- cancelling the glide with it.
+    Every glide was logged and none played. Now its steps land."""
+    s = live
+    for _ in range(4):
+        _run(s, 400, until=lambda: _events(s, "master_glide"))
+        if _events(s, "master_glide"):
+            break
+    assert _events(s, "master_glide"), "a hand-over needed a glide"
+    glide = _events(s, "master_glide")[-1]
+    deck = s.engine.deck(glide["deck"])
+    assert deck.rate != pytest.approx(1.0, abs=1e-4), "the glide has somewhere to go"
+    _run(s, 60)  # well past 16 bars at ~124 BPM
+    assert deck.rate == pytest.approx(1.0, abs=1e-6), "every step landed"
+    assert s.engine.master_bpm == pytest.approx(glide["to_bpm"], abs=0.01), "the clock arrived"
+
+
+def test_a_glide_still_moving_when_the_next_blend_starts_is_squeezed_before_it(live):
+    """Found live in /qa (2026-09-25): a short track re-armed right after its
+    hand-over left the glide walking the playing deck through the blend, and
+    the supervisor hard-resynced the incoming deck. The glide must land first,
+    on the rate the incoming deck was matched to."""
+    from djai.deck import SAMPLE_RATE as SR
+
+    s = live
+    for _ in range(4):
+        _run(s, 400, until=lambda: _events(s, "master_glide"))
+        if _events(s, "master_glide"):
+            break
+    assert _events(s, "master_glide")
+    glide = [c for c in s.scheduler.pending() if getattr(c, "origin", "") == "master_glide"]
+    assert glide, "the glide is in flight"
+    final = max(glide, key=lambda c: c.execute_at).rate
+    blend_at = s.engine.frames_played + 4 * SR   # well before the glide would land
+    s._drop_late_ride_steps(blend_at)
+    after = [c for c in s.scheduler.pending() if getattr(c, "origin", "") == "master_glide"]
+    assert after and all(c.execute_at < blend_at for c in after)
+    assert max(after, key=lambda c: c.execute_at).rate == pytest.approx(final)
+    assert all(step[0] < blend_at for step in s._ride_steps)
+
+
+def test_a_squeezed_glide_gets_a_ramp_for_its_new_plan(live, monkeypatch):
+    """7a soak (2026-09-29): the squeeze dropped the glide's ramp, still in
+    flight, and asked for none, so every remaining step played resampled off
+    key lock (up to 22 c sharp for 17 s). It must re-render for the new plan."""
+    from djai.deck import SAMPLE_RATE as SR
+
+    s = live
+    for _ in range(4):
+        _run(s, 400, until=lambda: _events(s, "master_glide"))
+        if _events(s, "master_glide"):
+            break
+    assert _events(s, "master_glide")
+    asked = []
+    monkeypatch.setattr(s.engine, "request_ramp", lambda name, steps: asked.append((name, steps)) or True)
+    s._drop_late_ride_steps(s.engine.frames_played + 4 * SR)
+    pending = sorted(
+        (c for c in s.scheduler.pending() if getattr(c, "origin", "") == "master_glide"),
+        key=lambda c: c.execute_at,
+    )
+    assert asked, "a ramp was asked for the squeezed plan"
+    name, steps = asked[-1]
+    assert name == pending[0].deck
+    assert [r for _f, r in steps] == [c.rate for c in pending]
+    frames = [f for f, _r in steps]
+    assert frames == sorted(frames) and frames[0] >= s.engine.deck(name).position
+
+
+def test_engine_time_walks_the_steps_still_to_land(live):
+    """7b: a deck frame maps to engine time through the pending glide steps."""
+    from types import SimpleNamespace
+
+    s = live
+    now = s.engine.frames_played
+    deck = SimpleNamespace(name="x", position=0.0, rate=2.0)
+    s._ride_deck, s._ride_steps = "x", [(now + 1000, 1.0)]
+    # 1,000 frames at 2.0x reach 2,000; the last 1,000 at 1.0x take 1,000 more.
+    assert s._engine_frame_at(deck, 3000) == now + 2000
+    assert s._engine_frame_at(deck, 1000) == now + 500, "before the step: the current rate"
+    other = SimpleNamespace(name="y", position=0.0, rate=2.0)
+    assert s._engine_frame_at(other, 3000) == now + 1500, "another deck's steps are not its own"
+
+
+def test_a_blend_armed_during_a_glide_starts_where_it_was_planned(live):
+    """Phase 7b soak: armed at 1.045x, the deck glided home after the arm and
+    reached the blend 2.2 s late -- past the incoming deck's one-bar anchor,
+    which entered 317 ms out of phase and was hard-resynced. Engine time for a
+    frame past the glide must be where the deck actually gets there."""
+    from djai.deck import SAMPLE_RATE as SR
+    from tests.test_live_robustness import _drive
+
+    s = live
+    name = s.live_deck
+    deck = s.engine.deck(name)
+    s.engine.submit(SetPitch(deck=name, rate=1.05))
+    _drive(s, s.engine.blocksize)
+    assert deck.rate == pytest.approx(1.05)
+    now = s.engine.frames_played
+    steps = [(now + k * SR, round(1.05 - 0.01 * k, 6)) for k in range(1, 6)]   # 5 s home to 1.0
+    for at, rate in steps:
+        s.scheduler.submit(SetPitch(deck=name, rate=rate, execute_at=at, origin="master_glide"))
+    s._ride_deck, s._ride_steps = name, list(steps)
+    target = deck.position + 12 * SR             # past the last step
+    at = s._engine_frame_at(deck, target)
+    naive = now + (target - deck.position) / 1.05
+    assert at - naive > SR // 10, "the slowing glide makes it later than the start rate says"
+    block = s.engine.blocksize
+    while s.engine.frames_played + block <= at:   # the engine and scheduler, no autopilot
+        _drive(s, block)
+    reached = deck.position + (at - s.engine.frames_played) * deck.rate
+    assert abs(reached - target) <= 2 * block, (reached, target)
+
+
+def test_glide_steps_are_timed_at_the_rate_the_deck_will_be_playing(live):
+    """7a soak: timed at the glide's start rate, a glide down from 1.0155x
+    fired its steps ever earlier (1,516 frames by the seventh), and a step
+    past the deck's grace left its ramp for a whole step (1.58 s off rate)."""
+    from types import SimpleNamespace
+
+    s = live
+    now = s.engine.frames_played
+    deck = SimpleNamespace(position=0.0, rate=1.0)
+    times = s._step_times(deck, [(1000, 0.5), (2000, 1.0), (3000, 1.0)])
+    assert times == [now + 1000, now + 3000, now + 4000]

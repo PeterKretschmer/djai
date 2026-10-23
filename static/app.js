@@ -1,1145 +1,473 @@
-/* djai controller UI. Vanilla JS + Canvas, no build step, no framework.
+/* djai booth screen. Vanilla JS + Canvas, no build step, no framework.
  *
  * Three channels, deliberately separate:
- *   - plain HTTP POSTs for CUT / KILL BASS / STOP
- *   - plain HTTP POSTs for the manual overrides (freeze / go / cue)
- *   - a WebSocket carrying 20 Hz state, chat, and the controller gestures
+ *   - plain HTTP POSTs for PANIC / CUT / STOP
+ *   - plain HTTP POSTs for the overrides (lock, skip, redo, resume, queue)
+ *   - a WebSocket carrying 20 Hz state, chat, and the takeover gestures
  *
  * The panic buttons never touch the socket, so they still work when the model
- * is wedged, the socket is dead, and the numbers on screen are stale. That
- * wiring is unchanged from the previous UI and must stay that way.
+ * is wedged, the socket is dead, and the numbers on screen are stale.
  *
- * This file decides nothing musical. Dropping a track sends a "load" and the
- * server decides whether it lands now or at the next phrase; there is no
- * scheduling, transition or selection logic on this side of the socket.
+ * This file decides nothing musical. Every button names an existing server
+ * command; there is no scheduling, transition or selection logic here.
  */
 "use strict";
 
 const $ = (id) => document.getElementById(id);
 const DECKS = ["a", "b"];
-const COLOUR = { a: "#4fc3f7", b: "#ffb74d" };
+const CSSV = getComputedStyle(document.documentElement);
+const COLOUR = { a: CSSV.getPropertyValue("--a").trim(), b: CSSV.getPropertyValue("--b").trim() };
+const OTHER = { a: "b", b: "a" };
 
 let state = null;
 let ws = null;
+let stateAt = 0;        // when the last state frame arrived, on this page's clock
+let saidAt = 0;         // when the status line last showed a reply
 const waves = { a: null, b: null };   // waveform payload per deck
 const wanted = { a: null, b: null };  // track_id the payload belongs to
+const bands = { a: null, b: null };   // coloured band levels per deck
+const takeover = { a: false, b: false };
+let library = [];
+
+/* ---------------- status line: one line, the latest word ---------------- */
+
+function say(text, kind = "") {
+  const s = $("status");
+  s.textContent = text;
+  s.className = kind;
+  if (kind !== "quiet") saidAt = performance.now();
+}
+
+/* Engine notices are written for the terminal. The booth line keeps the ones a
+ * DJ acts on -- trouble, and what is cued, armed or now playing -- without the
+ * [tag]. Preview maths and design notes stay in the terminal and the log. */
+const NOTICE_ALARM = /^\[(fallback|audio|engine)\]|warning|error|refused|failed|set aside|ran out|running out|no compatible/i;
+// "[fallback] armed" is news, not trouble, and it is what replaces an earlier
+// "safety net NOT armed" warning once that has had its moment.
+const NOTICE_NEWS = /^\[(cue|copilot)\]|^\[fallback\] armed|^\[autopilot\] (now playing|last call|timed phase)|^\[autopilot\] [\w ]+ into .+ in \d+ bars$/i;
+function boothNotice(notice) {
+  const alarm = NOTICE_ALARM.test(notice) && !/^\[fallback\] armed/i.test(notice);
+  if (!alarm && !NOTICE_NEWS.test(notice)) return null;
+  return { text: notice.replace(/^\[[^\]]+\]\s*/, ""), kind: alarm ? "err" : "quiet" };
+}
+
+function flash(btn) {
+  if (!btn) return;
+  btn.classList.add("flash");
+  setTimeout(() => btn.classList.remove("flash"), 250);
+}
 
 /* ---------------- panic: HTTP only, never the socket ---------------- */
 
 async function panic(action, btn) {
-  btn.classList.add("armed");
-  setTimeout(() => btn.classList.remove("armed"), 250);
+  flash(btn);
   try {
-    await fetch(`/panic/${action}`, { method: "POST" });
-    log(`${action} sent`, "sys");
+    const r = await fetch(`/panic/${action}`, { method: "POST" });
+    const data = await r.json();
+    say(data.ok ? { hold: "PANIC: holding this track.", cut: "Cut.", stop: "Stopped." }[action]
+                : data.error, data.ok ? "" : "err");
   } catch (e) {
-    log(`PANIC FAILED: ${e}`, "err");
+    say(`Panic did not reach the server: ${e}`, "err");
   }
 }
 $("btn-cut").onclick = (e) => panic("cut", e.currentTarget);
-$("btn-kill").onclick = (e) => panic("killbass", e.currentTarget);
 $("btn-stop").onclick = (e) => panic("stop", e.currentTarget);
+$("btn-panic").onclick = (e) => panic("hold", e.currentTarget);
 
-/* ---------------- manual override: also HTTP, also not the model ---------- */
+/* ---------------- overrides: also HTTP, also not the model ---------------- */
 
 async function override(action, arg, btn) {
-  if (btn) {
-    btn.classList.add("armed");
-    setTimeout(() => btn.classList.remove("armed"), 250);
-  }
+  flash(btn);
   try {
     const q = arg ? `?arg=${encodeURIComponent(arg)}` : "";
     const r = await fetch(`/override/${action}${q}`, { method: "POST" });
     const data = await r.json();
-    log(data.text || data.error || action, data.ok ? "sys" : "err");
+    say(data.text || data.error || action, data.ok ? "" : "err");
   } catch (e) {
-    log(`override failed: ${e}`, "err");
+    say(`Override failed: ${e}`, "err");
   }
 }
-$("btn-freeze").onclick = (e) =>
-  override(state && state.frozen ? "resume" : "freeze", "", e.currentTarget);
-$("btn-go").onclick = (e) => override("go", "", e.currentTarget);
-$("btn-mode").onclick = (e) =>
-  override("mode", state && state.mode === "assisted" ? "autonomous" : "assisted", e.currentTarget);
-$("btn-mc").onclick = (e) => override("mc", state && state.mc ? "off" : "on", e.currentTarget);
-$("btn-why").onclick = (e) => override("explain", "", e.currentTarget);
-$("btn-cue-a").onclick = (e) =>
-  override("cue", state && state.cue.deck === "a" ? "off" : "a", e.currentTarget);
-$("btn-cue-b").onclick = (e) =>
-  override("cue", state && state.cue.deck === "b" ? "off" : "b", e.currentTarget);
+// Locked means Lock was pressed: frozen, and not by a takeover or PANIC,
+// which hold the AI too and say so in their own banner.
+const lockedByLock = () => !!(state && state.frozen && !state.automation_held);
+$("btn-lock").onclick = (e) => override(lockedByLock() ? "resume" : "freeze", "", e.currentTarget);
+$("btn-skip").onclick = (e) => override("skip", "", e.currentTarget);
+$("btn-redo").onclick = (e) => override("redo", "", e.currentTarget);
+$("btn-resume-auto").onclick = (e) => override("resume", "", e.currentTarget);
 
-/* ---------------- controller gestures: the socket ---------------- */
+/* ---------------- takeover: the socket ---------------- */
 
 function send(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
-  else log("not connected", "err");
+  else say("Not connected to djai", "err");
 }
 
 DECKS.forEach((d) => {
+  $(`take-${d}`).onclick = () => {
+    takeover[d] = !takeover[d];
+    // Taking a deck holds the AI; handing it back leaves the hold to Resume AI.
+    if (takeover[d]) send({ type: "automation", held: true });
+    if (state) render();
+  };
   $(`play-${d}`).onclick = () => {
     const deck = state && state.decks[d];
-    if (!deck || !deck.title) { log(`deck ${d.toUpperCase()} is empty`, "err"); return; }
-    send({ type: "transport", deck: d, playing: !deck.playing });
+    if (deck && deck.title) send({ type: "transport", deck: d, playing: !deck.playing });
   };
   $(`cuept-${d}`).onclick = () => send({ type: "cue_point", deck: d });
+  $(`fader-${d}`).oninput = (e) => send({ type: "level", deck: d, gain: +e.target.value });
 });
 
-$("btn-resume-auto").onclick = () => send({ type: "automation", held: false });
+/* ---------------- command bar ---------------- */
 
-/* Hot cues: stored markers inside the track. Plain click jumps, shift-click
- * stores the playhead, alt-click clears. Eight fixed slots per deck so the
- * buttons never move around under the operator's hand. */
-const HOT_CUE_SLOTS = 8;
-
-function buildHotCues(d) {
-  const box = $(`hotcues-${d}`);
-  for (let i = 1; i <= HOT_CUE_SLOTS; i++) {
-    const btn = document.createElement("button");
-    btn.className = "hc";
-    btn.id = `hc-${d}-${i}`;
-    btn.dataset.index = String(i);
-    const n = document.createElement("span");
-    n.className = "n";
-    n.textContent = String(i);
-    const l = document.createElement("span");
-    l.className = "l";
-    btn.appendChild(n);
-    btn.appendChild(l);
-    btn.onclick = (e) => {
-      const op = e.shiftKey ? "set" : e.altKey ? "clear" : "jump";
-      send({ type: "hotcue", deck: d, index: i, op });
-    };
-    box.appendChild(btn);
-  }
+/* Requests waiting for the model, oldest first. The socket answers them in
+ * order, so each reply is labelled with the request it answers, and news
+ * cannot push "Asking the AI" off the line while the model is still thinking. */
+const asking = [];
+function command(text, label = text) {
+  text = text.trim();
+  if (!text) return;
+  send({ type: "text", text });
+  asking.push(label.trim());
+  say(`Asking the AI: ${label.trim()}…`, "pending");
 }
-DECKS.forEach(buildHotCues);
-
-/* ---------------- performance controls ----------------
- * Loops, rolls, beat jump, pitch fader and sync. Every button is one message
- * to the server, which does the grid maths and holds the automation. Rolls
- * are momentary: held down they roll, released they let go in phase. */
-function perform(d, op, value) {
-  send({ type: "perform", deck: d, op, value });
-}
-
-function perfButton(label, title, onClick) {
-  const b = document.createElement("button");
-  b.className = "btn pf";
-  b.textContent = label;
-  b.title = title;
-  if (onClick) b.onclick = onClick;
-  return b;
-}
-
-function perfRow(name, children) {
-  const row = document.createElement("div");
-  row.className = "pfrow";
-  const l = document.createElement("span");
-  l.className = "lbl";
-  l.textContent = name;
-  row.appendChild(l);
-  children.forEach((c) => row.appendChild(c));
-  return row;
-}
-
-const sendPitch = throttled((d, v) => perform(d, "pitch", v), 60);
-
-function buildPerf(d) {
-  const box = $(`perf-${d}`);
-  const exit = perfButton("EXIT", "Leave the loop, in phase", () => perform(d, "loop_exit"));
-  exit.id = `loopexit-${d}`;
-  box.appendChild(perfRow("LOOP", [
-    perfButton("IN", "Loop in", () => perform(d, "loop_in")),
-    perfButton("OUT", "Loop out", () => perform(d, "loop_out")),
-    exit,
-    perfButton("½", "Halve the loop", () => perform(d, "loop_halve")),
-    perfButton("×2", "Double the loop", () => perform(d, "loop_double")),
-    perfButton("4B", "Four-beat loop", () => perform(d, "auto_loop", 4)),
-  ]));
-
-  const rolls = [["1/8", 0.125], ["1/4", 0.25], ["1/2", 0.5], ["1", 1], ["2", 2], ["4", 4]]
-    .map(([label, bars]) => {
-      const b = perfButton(label, `Roll ${label} bar - hold`);
-      b.addEventListener("pointerdown", () => perform(d, "roll", bars));
-      const release = () => perform(d, "roll_off");
-      b.addEventListener("pointerup", release);
-      b.addEventListener("pointerleave", (e) => { if (e.buttons) release(); });
-      return b;
-    });
-  box.appendChild(perfRow("ROLL", rolls));
-
-  box.appendChild(perfRow("JUMP", [-16, -8, -4, -1, 1, 4, 8, 16].map((n) =>
-    perfButton(n > 0 ? `+${n}` : String(n), `Beat jump ${n} bars`, () => perform(d, "jump", n))
-  )));
-
-  const pitch = document.createElement("input");
-  pitch.type = "range";
-  pitch.min = "-8"; pitch.max = "8"; pitch.step = "0.05"; pitch.value = "0";
-  pitch.id = `pitch-${d}`;
-  pitch.className = "pitch";
-  makeDraggable(pitch);
-  pitch.addEventListener("input", () => {
-    $(`pitchval-${d}`).textContent = `${parseFloat(pitch.value).toFixed(2)}%`;
-    sendPitch(d, parseFloat(pitch.value));
-  });
-  const val = document.createElement("span");
-  val.className = "num";
-  val.id = `pitchval-${d}`;
-  val.textContent = "0.00%";
-  box.appendChild(perfRow("PITCH", [
-    pitch, val,
-    perfButton("RESET", "Pitch to 0%", () => perform(d, "pitch_reset")),
-    perfButton("SYNC", "Match tempo and phase to the master", () => perform(d, "sync")),
-  ]));
-}
-DECKS.forEach(buildPerf);
-
-$("btn-quantize").onclick = () =>
-  perform(state ? state.live_deck : "a", "quantize", !(state && state.quantize));
-
-/* The verdict buttons. The server attaches it to the transition that just
- * played -- the page does not have to know which one that was. */
-for (const [id, verdict] of [["btn-worked", "worked"], ["btn-didnt", "didnt"]]) {
-  $(id).onclick = () => {
-    send({ type: "feedback", verdict });
-    const note = $("feedback-note");
-    if (note) {
-      note.textContent = verdict === "worked" ? "noted: worked" : "noted: didn't";
-      setTimeout(() => { note.textContent = ""; }, 4000);
-    }
-  };
-}
-
-$("style-pick").onchange = (e) => send({ type: "style", style: e.target.value });
-$("phase-pick").onchange = (e) => send({ type: "phase", phase: e.target.value });
-
-/* ---------------- waveform zoom ---------------- */
-
-// Zoom step per deck: 0 is the whole track, the last step is one bar. The
-// steps themselves come from WaveMath.zoomSpans, per track.
-const zoom = { a: 0, b: 0 };
-const zoomMax = { a: 0, b: 0 };
-// The window each deck's waveform was last drawn with, for pointer maths.
-const lastView = { a: null, b: null };
-
-function setZoom(d, step) {
-  zoom[d] = Math.max(0, Math.min(zoomMax[d] || 0, step));
-}
-DECKS.forEach((d) => {
-  $(`wz-in-${d}`).onclick = () => setZoom(d, zoom[d] + 1);
-  $(`wz-out-${d}`).onclick = () => setZoom(d, zoom[d] - 1);
+$("cmd-form").onsubmit = (e) => {
+  e.preventDefault();
+  command($("cmd").value);
+  $("cmd").value = "";
+};
+document.querySelectorAll(".chip").forEach((c) => {
+  c.onclick = () => command(c.dataset.cmd || c.textContent, c.textContent);
 });
 
-/* ---------------- beat grid correction ---------------- */
+/* ---------------- waveform zoom: one zoom for both decks ---------------- */
 
-// The first-downbeat handle's position while it is being dragged, per deck.
-const gridDrag = { a: null, b: null };
-
-function sendGrid(d, op, extra) {
-  send(Object.assign({ type: "grid", deck: d, op }, extra || {}));
-  // The server drops its cached waveform on a correction; fetch the new grid
-  // and the library's review badges once the change has landed.
-  setTimeout(() => { fetchWave(d); loadLibrary(); }, 250);
+const BAR_STEPS = [4, 8, 16, 32, 64];
+let zoomI = 2;
+function setZoom(i) {
+  zoomI = Math.max(0, Math.min(BAR_STEPS.length - 1, i));
+  $("zoom-lbl").textContent = `${BAR_STEPS[zoomI]} bars`;
 }
+$("zoom-in").onclick = () => setZoom(zoomI - 1);
+$("zoom-out").onclick = () => setZoom(zoomI + 1);
 
-function buildGridControls(d) {
-  const box = $(`gridctl-${d}`);
-  if (!box) return;
-  const controls = [
-    ["½", "halve the tempo", () => sendGrid(d, "halve")],
-    ["×2", "double the tempo", () => sendGrid(d, "double")],
-    ["◀ 10ms", "nudge the grid 10 ms earlier", () => sendGrid(d, "nudge", { ms: -10 })],
-    ["10ms ▶", "nudge the grid 10 ms later", () => sendGrid(d, "nudge", { ms: 10 })],
-    ["TAP", "tap the tempo: 8 or more steady taps on the beat", () => sendGrid(d, "tap")],
-  ];
-  for (const [label, title, fn] of controls) {
-    const b = document.createElement("button");
-    b.className = "btn small grid";
-    b.textContent = label;
-    b.title = title;
-    b.onclick = fn;
-    box.appendChild(b);
-  }
-}
+/* ---------------- library: always on screen ---------------- */
 
-DECKS.forEach((d) => {
-  buildGridControls(d);
-  const c = $(`wave-${d}`);
-  // Pointer maths go through the view the last frame drew, so dragging bar 1
-  // works the same at any zoom.
-  const secondsAt = (clientX) => {
-    const view = lastView[d];
-    if (!view) return null;
-    const r = c.getBoundingClientRect();
-    return WaveMath.t(clientX - r.left, view, r.width);
-  };
-  c.addEventListener("wheel", (e) => {
+/* Drag a queue row to reorder it, or a plan / library row onto the queue to
+ * pin it next. Native drag and drop: mouse and trackpad. */
+function dropOn(el, to) {
+  el.ondragover = (e) => { e.preventDefault(); el.classList.add("over"); };
+  el.ondragleave = () => el.classList.remove("over");
+  el.ondrop = (e) => {
     e.preventDefault();
-    setZoom(d, zoom[d] + (e.deltaY < 0 ? 1 : -1));
-  }, { passive: false });
-  // Where the handle was when it was grabbed, and how far the pointer was
-  // from it. The handle moves by the pointer's delta, never to the pointer's
-  // absolute position: the grab tolerance is 8 px, so an absolute reading
-  // teleports the handle by up to 8 px -- nearly 4 s of track at full zoom --
-  // before the hand has moved.
-  const grab = { seconds: 0, pointer: null, clientX: 0 };
-
-  c.addEventListener("pointerdown", (e) => {
-    const wave = waves[d];
-    const view = lastView[d];
-    if (!wave || !view || !isFinite(wave.first_downbeat)) return;
-    const r = c.getBoundingClientRect();
-    const handleX = WaveMath.x(wave.first_downbeat, view, r.width);
-    if (Math.abs(e.clientX - r.left - handleX) > 8) return;
-    gridDrag[d] = wave.first_downbeat;
-    grab.seconds = wave.first_downbeat;
-    grab.clientX = e.clientX;
-    grab.pointer = e.pointerId;
-    c.setPointerCapture(e.pointerId);
-    e.preventDefault();
-  });
-  c.addEventListener("pointermove", (e) => {
-    if (gridDrag[d] === null || e.pointerId !== grab.pointer) return;
-    const view = lastView[d];
-    if (!view) return;
-    const r = c.getBoundingClientRect();
-    // Seconds per CSS pixel, from the window the last frame actually drew.
-    const perPixel = (view[1] - view[0]) / r.width;
-    gridDrag[d] = Math.max(0, grab.seconds + (e.clientX - grab.clientX) * perPixel);
-  });
-
-  // pointerup commits; pointercancel -- the gesture taken away mid-drag --
-  // abandons it and puts the handle back where it was.
-  const endGrid = (commit) => (e) => {
-    if (gridDrag[d] === null || (e && e.pointerId !== grab.pointer)) return;
-    const seconds = gridDrag[d];
-    gridDrag[d] = null;
-    if (grab.pointer !== null) {
-      try { c.releasePointerCapture(grab.pointer); } catch (err) { /* gone */ }
-    }
-    grab.pointer = null;
-    if (commit) sendGrid(d, "downbeat", { seconds });
-  };
-  c.addEventListener("pointerup", endGrid(true));
-  c.addEventListener("pointercancel", endGrid(false));
-});
-
-/* Mixer. Throttled: a drag fires `input` per pixel, and every send becomes a
- * command on the engine queue. 20 Hz matches the state feed and is far finer
- * than a hand can move a fader. */
-function throttled(fn, ms) {
-  let last = 0, pendingArgs = null, timer = null;
-  return (...args) => {
-    const now = performance.now();
-    if (now - last >= ms) { last = now; fn(...args); return; }
-    pendingArgs = args;
-    if (!timer) {
-      timer = setTimeout(() => {
-        timer = null; last = performance.now();
-        if (pendingArgs) { fn(...pendingArgs); pendingArgs = null; }
-      }, ms - (now - last));
-    }
+    e.stopPropagation();
+    el.classList.remove("over");
+    const what = JSON.parse(e.dataTransfer.getData("text/plain") || "{}");
+    const n = (state && state.cue_queue.length) || 0;
+    if (what.from) override("queue", `move ${what.from} ${Math.min(to || n, n)}`);
+    else if (what.track) override("cue", `${what.track} next`);
   };
 }
+dropOn($("queue-list"), 0);
 
-const sendEq = throttled((deck, band, v) => {
-  const msg = { type: "eq", deck: deck };
-  msg[band] = v;
-  send(msg);
-}, 50);
-const sendLevel = throttled((deck, v) => send({ type: "level", deck, gain: v }), 50);
-const sendXf = throttled((v) => send({ type: "crossfader", x: v }), 50);
-const sendFilter = throttled((deck, v) => send({ type: "filter", deck, position: v }), 50);
-
-/* Filter knob. The slider snaps to exactly 0 near the middle -- the detent --
- * and the label shows where the cutoff is. Readout only: the coefficients
- * that matter come from the deck's own table on the server. */
-const FILTER_SNAP = 0.04;
-function filterLabel(v) {
-  if (Math.abs(v) <= 0.02) return "OFF";
-  const m = Math.min(1, Math.abs(v));
-  const hz = v < 0 ? 20000 * Math.pow(60 / 20000, m) : 20 * Math.pow(12000 / 20, m);
-  const txt = hz >= 1000 ? `${(hz / 1000).toFixed(1)}k` : `${Math.round(hz)}`;
-  return `${v < 0 ? "LP" : "HP"} ${txt}`;
-}
-function showFilter(d, v) { $(`filt-${d}-val`).textContent = filterLabel(v); }
-
-/* Dragging a mixer control.
- *
- * A control the operator is holding must not be yanked around by the state
- * feed -- and must not be yanked around by it on release either. The engine's
- * echo of the last gesture is still in flight at that moment, so lifting the
- * guard the instant the pointer comes up writes a stale value straight into
- * the control: measured on this page, letting go of a fader swung the handle
- * 11% of its travel back up with 60 ms of echo latency, and 58% with 400 ms,
- * before crawling down again. So each control carries a `dragging` flag while
- * it is held, and a reconciliation window afterwards, during which the value
- * the operator set stands until the engine agrees with it -- or until the
- * window expires, after which the engine wins. The server is still the truth;
- * it is just not allowed to overwrite a fresh gesture with a stale echo.
- *
- * The drag itself is handled here rather than left to the native range input,
- * so the value can be computed as the grab value plus the pointer delta. A
- * native range jumps its thumb to the cursor on the first move after a press
- * anywhere on the track: measured here, a press 27% of the travel away from
- * the thumb moved it 27% of the travel before the hand had moved at all.
- */
-const dragging = new Set();
-const reconciling = new Map();   // control id -> {value, until}
-
-/* Long enough to cover the 50 ms send throttle, the command queue and a
- * couple of 20 Hz state frames; short enough that a control never lies about
- * the engine for long. */
-const RECONCILE_MS = 900;
-
-function beginReconcile(el) {
-  reconciling.set(el.id, {
-    value: parseFloat(el.value),
-    until: performance.now() + RECONCILE_MS,
-  });
-}
-
-function makeDraggable(el) {
-  // `orient` is what index.html declares and what style.css selects on, so it
-  // decides the axis rather than the measured shape of the box.
-  const vertical = el.getAttribute("orient") === "vertical";
-  // The browser must not start a gesture of its own -- scroll, text
-  // selection, or the native thumb drag -- underneath this one.
-  el.style.touchAction = "none";
-  let pointer = null, grabValue = 0, originX = 0, originY = 0, rect = null;
-
-  const emit = (v) => {
-    if (String(v) === el.value) return;
-    el.value = String(v);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  };
-
-  el.addEventListener("pointerdown", (e) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    pointer = e.pointerId;
-    grabValue = parseFloat(el.value);
-    originX = e.clientX;
-    originY = e.clientY;
-    // getBoundingClientRect, not offsetWidth: CSS pixels, borders included,
-    // and the same coordinate space clientX/clientY are measured in.
-    rect = el.getBoundingClientRect();
-    dragging.add(el.id);
-    reconciling.delete(el.id);
-    // Without capture, a drag that wanders outside the box stops being
-    // delivered and the value freezes until the pointer comes back.
-    try { el.setPointerCapture(e.pointerId); } catch (err) { /* no capture */ }
-    e.preventDefault();   // suppress the native range drag
-    el.focus({ preventScroll: true });
-  });
-
-  el.addEventListener("pointermove", (e) => {
-    if (pointer === null || e.pointerId !== pointer) return;
-    e.preventDefault();
-    emit(DragMath.valueFromDrag({
-      rect, vertical,
-      min: parseFloat(el.min), max: parseFloat(el.max), step: parseFloat(el.step),
-      grabValue, originX, originY, clientX: e.clientX, clientY: e.clientY,
-    }));
-  });
-
-  // pointerup, pointercancel (the gesture taken away mid-drag) and
-  // lostpointercapture all end the drag; whichever arrives first wins and the
-  // rest are no-ops.
-  const end = (e) => {
-    if (pointer === null || (e && e.pointerId !== undefined && e.pointerId !== pointer)) return;
-    try { el.releasePointerCapture(pointer); } catch (err) { /* already gone */ }
-    pointer = null;
-    dragging.delete(el.id);
-    beginReconcile(el);
-  };
-  el.addEventListener("pointerup", end);
-  el.addEventListener("pointercancel", end);
-  el.addEventListener("lostpointercapture", end);
-
-  // Arrow keys on a focused control produce a value the feed would otherwise
-  // overwrite before the engine had echoed it.
-  el.addEventListener("input", () => {
-    if (!dragging.has(el.id)) beginReconcile(el);
-  });
-}
-
-/* Write an engine value into a control, unless the operator owns it. Returns
- * whether the write happened. `apply` is for controls that carry a readout
- * alongside the value. */
-function applyServerValue(el, value, apply) {
-  if (dragging.has(el.id)) return false;
-  const pending = reconciling.get(el.id);
-  if (pending) {
-    const step = parseFloat(el.step) || 0.001;
-    if (Math.abs(value - pending.value) <= step * 1.5) {
-      reconciling.delete(el.id);            // the engine caught up
-    } else if (performance.now() < pending.until) {
-      return false;                         // still in flight: hold the gesture
-    } else {
-      reconciling.delete(el.id);            // waited long enough: engine wins
-    }
+function row(list, title, meta, drag) {
+  const li = document.createElement("li");
+  li.draggable = true;
+  li.ondragstart = (e) => e.dataTransfer.setData("text/plain", JSON.stringify(drag));
+  const t = document.createElement("span");
+  t.className = "t";
+  t.textContent = title;
+  li.appendChild(t);
+  if (meta) {
+    const m = document.createElement("span");
+    m.className = "m";
+    m.textContent = meta;
+    li.appendChild(m);
   }
-  if (apply) apply(value); else el.value = String(value);
-  return true;
+  list.appendChild(li);
+  return li;
 }
 
-DECKS.forEach((d) => {
-  ["low", "mid", "high"].forEach((band) => {
-    const el = $(`eq-${d}-${band}`);
-    makeDraggable(el);
-    el.addEventListener("input", () => sendEq(d, band, parseFloat(el.value)));
-  });
-  const f = $(`fader-${d}`);
-  makeDraggable(f);
-  f.addEventListener("input", () => sendLevel(d, parseFloat(f.value)));
-
-  const flt = $(`filt-${d}`);
-  makeDraggable(flt);
-  flt.addEventListener("input", () => {
-    let v = parseFloat(flt.value);
-    if (Math.abs(v) < FILTER_SNAP) { v = 0; flt.value = "0"; }
-    showFilter(d, v);
-    sendFilter(d, v);
-  });
-  flt.addEventListener("dblclick", () => {
-    flt.value = "0";
-    showFilter(d, 0);
-    sendFilter(d, 0);
-  });
-
-  $(`keylock-${d}`).onclick = () => {
-    const deck = state && state.decks ? state.decks[d] : null;
-    send({ type: "keylock", deck: d, on: !(deck && deck.key_lock) });
-  };
-});
-const xf = $("xfader");
-makeDraggable(xf);
-xf.addEventListener("input", () => sendXf(parseFloat(xf.value)));
-
-/* Keyboard. Escape cuts; the rest mirror the on-screen controls. All ignored
- * while typing, so a chat message never fires the transport. */
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { panic("cut", $("btn-cut")); return; }
-  const el = document.activeElement;
-  if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) return;
-  if (e.ctrlKey || e.altKey || e.metaKey) return;
-  switch (e.key.toLowerCase()) {
-    case "f": $("btn-freeze").click(); break;
-    case "g": $("btn-go").click(); break;
-    case "1": $("btn-cue-a").click(); break;
-    case "2": $("btn-cue-b").click(); break;
-    case "q": $("play-a").click(); break;
-    case "p": $("play-b").click(); break;
-  }
-});
-
-/* ---------------- library ---------------- */
-
-let library = [];
-let sortKey = "title";
-let sortDesc = false;
-
-async function loadLibrary() {
-  try {
-    const r = await fetch("/api/library");
-    library = (await r.json()).tracks || [];
-    renderLibrary();
-  } catch (e) {
-    log(`library failed: ${e}`, "err");
-  }
+function empty(list, text) {
+  const li = document.createElement("li");
+  li.className = "empty";
+  li.textContent = text;
+  list.appendChild(li);
 }
 
-function mmss(s) {
-  if (!isFinite(s) || s < 0) s = 0;
-  const m = Math.floor(s / 60);
-  return `${m}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+let queueKey = "";
+function renderQueue() {
+  const q = state.cue_queue || [];
+  // The next few of the AI's plan: enough to see where it is heading.
+  const plan = state.plan ? [...new Set(state.plan.near.concat(state.plan.mid))].slice(0, 4) : [];
+  // Rebuilt only when it changed, so a 20 Hz feed never yanks a row mid-drag.
+  const key = JSON.stringify([q.map((e) => [e.title, e.status]), plan]);
+  if (key === queueKey) return;
+  queueKey = key;
+
+  const ql = $("queue-list");
+  ql.replaceChildren();
+  q.forEach((e, i) => {
+    const li = row(ql, e.title, e.status === "needs_bridge" ? "Needs a bridge" : "", { from: i + 1 });
+    dropOn(li, i + 1);
+  });
+  if (!q.length) empty(ql, "Drag a track here to play it next");
+
+  const pl = $("plan-list");
+  pl.replaceChildren();
+  plan.forEach((title) => row(pl, title, "", { track: title }));
+  if (!plan.length) empty(pl, "The AI has no plan yet");
 }
 
 function renderLibrary() {
-  const q = $("lib-filter").value.trim().toLowerCase();
-  const rows = library.filter(
-    (t) => !q || t.title.toLowerCase().includes(q) ||
-           (t.camelot || "").toLowerCase().includes(q)
-  );
-  rows.sort((x, y) => {
-    const a = x[sortKey], b = y[sortKey];
-    const c = typeof a === "number" ? a - b : String(a).localeCompare(String(b));
-    return sortDesc ? -c : c;
+  const needle = $("lib-filter").value.trim().toLowerCase();
+  const list = $("lib-rows");
+  list.replaceChildren();
+  const hits = library
+    .filter((t) => !needle || `${t.title} ${t.artist || ""}`.toLowerCase().includes(needle))
+    .slice(0, 80);
+  hits.forEach((t) => {
+    // Track (title over artist), BPM, key, Queue: the browser's columns.
+    const li = row(list, t.title, "", { track: t.track_id });
+    if (t.artist) {
+      const a = document.createElement("span");
+      a.className = "a";
+      a.textContent = t.artist;
+      li.querySelector(".t").appendChild(a);
+    }
+    for (const [cls, text] of [["c bpm", t.bpm.toFixed(1)], ["c key", t.camelot || "--"]]) {
+      const c = document.createElement("span");
+      c.className = cls;
+      c.textContent = text;
+      li.appendChild(c);
+    }
+    const b = document.createElement("button");
+    b.className = "btn small";
+    b.textContent = "Queue";
+    b.onclick = () => override("cue", `${t.track_id} next`, b);
+    li.appendChild(b);
   });
-
-  const box = $("lib-rows");
-  box.textContent = "";
-  for (const t of rows) {
-    const el = document.createElement("div");
-    el.className = "trk";
-    el.draggable = true;
-    el.dataset.trackId = t.track_id;
-    el.title = t.warn
-      ? `grid confidence ${t.grid_confidence}` +
-        (t.estimated ? ", mix points estimated" : "")
-      : t.title;
-
-    const parts = [
-      ["t", t.title],
-      ["n", t.bpm.toFixed(1)],
-      ["n", t.camelot || "--"],
-      ["n", mmss(t.duration_s)],
-      ["w", t.warn ? "⚠" : ""],
-    ];
-    for (const [cls, text] of parts) {
-      const s = document.createElement("span");
-      s.className = cls;
-      s.textContent = text;
-      el.appendChild(s);
-    }
-    if (t.review) {
-      // Inside the title cell, so the row's column layout is unchanged.
-      const badge = document.createElement("span");
-      badge.className = "rv";
-      badge.textContent = "REVIEW";
-      badge.title = t.tempo_ambiguous
-        ? "tempo may be half-time: check the grid"
-        : "weak beat grid: check it before a set";
-      el.firstChild.prepend(badge);
-    }
-    el.addEventListener("dragstart", (e) => {
-      e.dataTransfer.setData("text/plain", t.track_id);
-      e.dataTransfer.effectAllowed = "copy";
-    });
-    box.appendChild(el);
-  }
-  $("lib-count").textContent = `${rows.length} / ${library.length}`;
+  if (!hits.length) empty(list, needle ? "No track matches" : "The library is empty");
 }
+$("lib-filter").oninput = renderLibrary;
 
-$("lib-filter").addEventListener("input", renderLibrary);
-document.querySelectorAll(".btn.sort").forEach((btn) => {
-  btn.onclick = () => {
-    const key = btn.dataset.key;
-    sortDesc = sortKey === key ? !sortDesc : false;
-    sortKey = key;
-    document.querySelectorAll(".btn.sort").forEach((b) =>
-      b.classList.toggle("on", b === btn)
-    );
+async function loadLibrary() {
+  try {
+    library = (await (await fetch("/api/library")).json()).tracks || [];
     renderLibrary();
-  };
-});
-$("lib-toggle").onclick = () => $("bottom").classList.toggle("collapsed");
-
-/* Drop targets: the whole deck panel. */
-DECKS.forEach((d) => {
-  const panel = $(`deck-${d}`);
-  panel.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "copy";
-    panel.classList.add("dragover");
-  });
-  panel.addEventListener("dragleave", () => panel.classList.remove("dragover"));
-  panel.addEventListener("drop", (e) => {
-    e.preventDefault();
-    panel.classList.remove("dragover");
-    const id = e.dataTransfer.getData("text/plain");
-    if (id) send({ type: "load", deck: d, track_id: id });
-  });
-});
-
-/* ---------------- chat ---------------- */
-
-function log(text, cls) {
-  const el = document.createElement("div");
-  el.className = "msg " + (cls || "dj");
-  el.textContent = text;
-  const box = $("log");
-  box.appendChild(el);
-  while (box.childNodes.length > 200) box.removeChild(box.firstChild);
-  box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    say(`Library failed to load: ${e}`, "err");
+  }
 }
-
-$("entry").onsubmit = (e) => {
-  e.preventDefault();
-  const input = $("input");
-  const text = input.value.trim();
-  if (!text) return;
-  log(text, "you");
-  send({ type: "text", text });
-  input.value = "";
-};
 
 /* ---------------- socket ---------------- */
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onopen = () => log("connected", "sys");
+  ws.onopen = () => say("Connected", "quiet");
   ws.onclose = () => {
-    log("disconnected - retrying", "err");
+    asking.length = 0;  // their replies went with the socket
+    say("Lost the connection to djai. Retrying. PANIC still works.", "err");
     setTimeout(connect, 1000);
   };
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === "reply") {
-      if (msg.text) log(msg.text);
-      if (msg.parse_failure) log(`not understood: ${msg.parse_failure}`, "err");
+      const asked = asking.shift();
+      const to = asked ? `${asked}: ` : "";
+      if (msg.parse_failure) say(`${to}not understood (${msg.parse_failure})`, "err");
+      else say(`${to}${msg.text || "Done"}`);
+      if (asking.length) say(`Asking the AI: ${asking[0]}…`, "pending");
       return;
     }
     if (msg.type === "ack") {
-      if (!msg.ok) log(msg.error || "rejected", "err");
+      if (!msg.ok) say(msg.error || msg.text || "Refused", "err");
       return;
     }
-    if (msg.type === "library") { library = msg.tracks || []; renderLibrary(); return; }
+    if (msg.type === "library") return;
     state = msg;
-    (msg.notices || []).forEach((n) => log(n, "sys"));
+    stateAt = performance.now();
+    // Trouble takes the line at once; news only when no reply is fresh on it
+    // and nothing is waiting on the model. While the AI is held, its "nothing
+    // will be cued" warnings repeat the banner, so they stay off the line.
+    const held = msg.automation_held || msg.frozen;
+    const notes = (msg.notices || []).map(boothNotice)
+      .filter((n) => n && !(held && /automation is held|until .?resume/i.test(n.text)));
+    const alarm = notes.filter((n) => n.kind === "err").pop();
+    const news = notes.pop();
+    if (alarm) say(alarm.text, "err");
+    else if (news && !asking.length && performance.now() - saidAt > 6000) say(news.text, "quiet");
     render();
   };
 }
 
-/* ---------------- render ---------------- */
+/* ---------------- render: numbers, at the 20 Hz feed ---------------- */
 
-function fmtDrift(ms) {
-  if (ms === null || ms === undefined) return ["--", ""];
-  const a = Math.abs(ms);
-  return [`${ms.toFixed(1)} ms`, a < 10 ? "ok" : a < 30 ? "warn" : "bad"];
+function fmt(s) {
+  if (s === null || s === undefined || !isFinite(s)) return "-:--";
+  s = Math.max(0, Math.round(s));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-/* Camelot compatibility: same key, neighbour number, or the relative
- * major/minor. Display only -- it changes nothing about what gets played. */
-function keyCompat(x, y) {
-  if (!x || !y) return ["--", ""];
-  const px = /^(\d+)([AB])$/.exec(x.toUpperCase());
-  const py = /^(\d+)([AB])$/.exec(y.toUpperCase());
-  if (!px || !py) return [`${x} / ${y}`, ""];
-  const nx = +px[1], ny = +py[1];
-  const step = Math.min((nx - ny + 12) % 12, (ny - nx + 12) % 12);
-  const good = (step === 0 && px[2] === py[2]) ||
-               (step === 0 && px[2] !== py[2]) ||
-               (step === 1 && px[2] === py[2]);
-  return [`${x} ${good ? "✓" : "✗"} ${y}`, good ? "ok" : "warn"];
+/* A number in fixed-width digit cells, rebuilt only when it changes. The text
+ * is always our own formatting (digits, ":", ".", "-"), never track data. */
+function setNum(el, text) {
+  if (el.dataset.v === text) return;
+  el.dataset.v = text;
+  el.innerHTML = text.replace(/\d/g, (d) => `<span class="dg">${d}</span>`);
 }
 
-/* The transition preview: what the pre-roll render measured, and what the
- * revision changed. Read-only -- nothing on this panel steers anything, and
- * the transition has already been committed by the time it appears. */
-const PREVIEW_LABEL = {
-  running: "previewing...",
-  committed: "committed",
-  revised: "revised",
-  reverted: "reverted",
-  budget: "over budget - committed",
-  failed: "preview failed - original",
-  cut: "grid clash - forced cut",
-  skipped: "skipped",
+const STYLE_NAME = { bass_swap: "EQ swap", lp_blend: "Low-pass blend", auto: "" };
+// Engine names carry build tags ("gen_filter_blend+preview"); the booth gets the move.
+const styleName = (raw) => {
+  const s = (raw || "").replace(/^gen_/, "").replace(/\+.*$/, "");
+  return s in STYLE_NAME ? STYLE_NAME[s] : s ? s[0].toUpperCase() + s.slice(1).replace(/_/g, " ") : "";
 };
 
-/* Which measurements to show, in the order an operator would want them, with
- * the number of decimals each deserves. */
-const PREVIEW_ROWS = [
-  ["peak_dbfs", "peak", 1, "dB"],
-  ["integrated_lufs", "lufs", 1, ""],
-  ["loudness_dip_db", "dip", 1, "dB"],
-  ["low_end_overlap_bars", "low overlap", 0, "b"],
-  ["vocal_overlap_bars", "vocals", 0, "b"],
-  ["spectral_clash", "clash", 2, ""],
-  ["transient_density_ratio", "transients", 2, ""],
-  ["phase_coherence", "phase", 2, ""],
-];
+function initials(title) {
+  return (title || "").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+}
 
-function renderPreview(p) {
-  const box = $("previewbox");
-  if (!box) return;
-  const status = $("prev-status");
-  if (!p) {
-    // The panel stays in place, so nothing moves when the first one arrives.
-    status.textContent = "no preview yet";
-    status.className = "pstate";
-    return;
+function renderDeck(d) {
+  const deck = state.decks[d];
+  $(`deck-${d}`).classList.toggle("live", !!deck.live && deck.playing);
+  $(`title-${d}`).textContent = deck.title || "Empty";
+  $(`artist-${d}`).textContent = deck.artist || "";
+  setNum($(`bpm-${d}`), deck.title ? deck.bpm.toFixed(1) : "--");
+  $(`key-${d}`).textContent = deck.camelot || deck.key || "--";
+  // Tempo against the track's own BPM, and the deck's clock and key-lock state.
+  const pct = deck.title ? deck.pitch_percent || 0 : null;
+  $(`tempo-${d}`).textContent = pct === null ? "" : `${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(1)}%`;
+  $(`master-${d}`).classList.toggle("on", !!deck.title && !!deck.master);
+  $(`keylock-${d}`).classList.toggle("on", !!deck.title && !!deck.key_lock);
+  const left = $(`left-${d}`);
+  setNum(left, deck.title ? fmt(deck.remaining_s) : "-:--");
+  left.classList.toggle("low", deck.playing && deck.remaining_s < 30);
+
+  const e = $(`energy-${d}`);
+  const lvl = deck.energy_level || 0;
+  if (e.dataset.lvl !== String(lvl)) {
+    e.dataset.lvl = String(lvl);
+    e.innerHTML = `<span class="lbl">Energy ${lvl || "--"}</span>` +
+      Array.from({ length: 10 }, (_, i) => `<i class="${i < lvl ? "on" : ""}"></i>`).join("");
   }
 
-  status.textContent = PREVIEW_LABEL[p.status] || p.status || "-";
-  status.className = "pstate " + (p.status || "");
-  $("prev-time").textContent = p.elapsed_ms
-    ? `${Math.round(p.elapsed_ms)}/${Math.round(p.budget_ms || 0)} ms` +
-      (p.rounds ? `, ${p.rounds} rnd` : "")
-    : "";
-  $("prev-time").title = p.elapsed_ms
-    ? `${Math.round(p.elapsed_ms)} ms of a ${Math.round(p.budget_ms || 0)} ms budget, ` +
-      `${p.rounds} measured round${p.rounds === 1 ? "" : "s"}`
-    : "";
-
-  // The measurements, with the first round's value alongside the last when
-  // they differ: the point of the panel is what the revision moved.
-  const meas = $("prev-meas");
-  meas.textContent = "";
-  const first = p.first || {};
-  const final = p.final || {};
-  for (const [key, label, places, unit] of PREVIEW_ROWS) {
-    const now = final[key] !== undefined ? final[key] : first[key];
-    if (now === undefined || now === null) continue;
-    const was = first[key];
-    const row = document.createElement("div");
-    row.className = "mrow";
-    const l = document.createElement("span");
-    l.className = "ml";
-    l.textContent = label;
-    const v = document.createElement("span");
-    v.className = "mv";
-    const moved = was !== undefined && was !== null && was !== now;
-    v.textContent = moved
-      ? `${was.toFixed(places)} -> ${now.toFixed(places)}${unit}`
-      : `${now.toFixed(places)}${unit}`;
-    if (moved) v.classList.add("moved");
-    row.appendChild(l);
-    row.appendChild(v);
-    meas.appendChild(row);
+  // Artwork once per track; a track without any keeps the tile.
+  const art = $(`art-${d}`);
+  if (art.dataset.track !== String(deck.track_id)) {
+    art.dataset.track = String(deck.track_id);
+    art.querySelector(".art-tile").textContent = initials(deck.title) || d.toUpperCase();
+    const img = art.querySelector("img");
+    img.hidden = true;
+    if (deck.track_id) {
+      img.onload = () => { img.hidden = false; };
+      img.onerror = () => { img.hidden = true; };
+      img.src = `/api/artwork/${encodeURIComponent(deck.track_id)}`;
+    }
   }
 
-  // What changed, and which rule changed it.
-  const diff = $("prev-diff");
-  diff.textContent = "";
-  for (const r of p.revisions || []) {
-    const el = document.createElement("div");
-    el.className = "drow";
-    el.textContent =
-      `${r.field}: ${JSON.stringify(r.before)} -> ${JSON.stringify(r.after)}`;
-    el.title = `${r.rule}: ${r.because}`;
-    diff.appendChild(el);
-  }
-  for (const note of p.events || []) {
-    const el = document.createElement("div");
-    el.className = "drow dim";
-    el.textContent = note;
-    diff.appendChild(el);
+  $(`ctl-${d}`).hidden = !takeover[d];
+  $(`take-${d}`).setAttribute("aria-pressed", String(takeover[d]));
+  $(`play-${d}`).textContent = deck.playing ? "Pause" : "Play";
+  // CUE stops the deck and parks it at its mix-in. On the deck the room is
+  // hearing that is one tap from silence, so it is off until the deck is not.
+  const cue = $(`cuept-${d}`);
+  cue.disabled = !!(deck.live && deck.playing);
+  cue.title = cue.disabled ? "Cue is off on the live deck while it plays" : "";
+  const fader = $(`fader-${d}`);
+  if (document.activeElement !== fader) fader.value = deck.gain;
+
+  if (deck.track_id !== wanted[d]) {
+    wanted[d] = deck.track_id;
+    waves[d] = null;
+    bands[d] = null;
+    if (deck.track_id) fetchWave(d);
   }
 }
 
+/* Where the AI is with the next mix: idle, cued, armed (counting down) or
+ * mixing. Everything here is read from the feed. */
+function phase() {
+  if (state.transition.active) return "mixing";
+  if (state.timeline.starts_in_s !== null) return "armed";
+  return state.timeline.next ? "cued" : "idle";
+}
+
+const barSeconds = () => 240 / (state.master_bpm || 120);
+const sinceFeed = () => (performance.now() - stateAt) / 1000;
+
+function renderTimeline() {
+  const t = state.timeline, tr = state.transition, p = phase();
+  const live = state.live_deck, other = OTHER[live];
+  const box = $("timeline");
+  box.classList.toggle("mixing", p === "mixing");
+  box.style.setProperty("--next-c", COLOUR[other]);
+
+  const nxt = p === "mixing" ? state.decks[tr.to_deck || other] : t.next;
+  $("next-title").textContent = nxt && nxt.title ? nxt.title : "Picking the next track";
+  $("next-meta").textContent = nxt && nxt.title
+    ? [nxt.artist, `${(+nxt.bpm).toFixed(1)} BPM`, nxt.camelot, nxt.energy_level ? `energy ${nxt.energy_level}` : ""]
+        .filter(Boolean).join(", ")
+    : "";
+  $("technique").textContent = p === "armed" || p === "mixing"
+    ? styleName(t.technique || (p === "armed" ? tr.planned_style : tr.style)) : "";
+  const held = state.automation_held || state.frozen;
+  $("when-sub").textContent = held ? "AI held: no new mix until you resume"
+    : p === "armed" ? `Mix starts in ${Math.ceil(t.starts_in_s / barSeconds())} bars, blends over ${t.bars} bars`
+    : p === "mixing" ? `Mixing into deck ${(tr.to_deck || other).toUpperCase()}`
+    : p === "cued" ? "Waiting for the right phrase"
+    : "Time left on the live track";
+
+  const banner = $("held");
+  banner.hidden = !held;
+  box.classList.toggle("is-held", !!held);
+  banner.classList.toggle("panic-held", !!state.panic);
+  $("held-text").textContent = state.panic
+    ? "PANIC: held"
+    : "AI held";
+  document.body.classList.toggle("panicking", !!state.panic);
+  const lock = $("btn-lock");
+  lock.setAttribute("aria-pressed", String(lockedByLock()));
+  lock.textContent = lockedByLock() ? "Locked" : "Lock track";
+}
+
+let wasHeld = false;
 function render() {
-  if (!state) return;
-
-  // held banner
-  const held = !!state.automation_held;
-  $("held").hidden = !held;
-  $("held-text").textContent = state.forced_next
-    ? `AUTOMATION HELD - manual control (next when you say go: ${state.forced_next})`
-    : "AUTOMATION HELD - you have manual control";
-  $("btn-freeze").textContent = state.frozen ? "RESUME" : "FREEZE";
-  $("btn-freeze").classList.toggle("on", !!state.frozen);
-  $("btn-quantize").classList.toggle("on", !!state.quantize);
-
-  // master bar
-  $("master-bpm").textContent = state.master_bpm.toFixed(1);
-  const [kc, kcls] = keyCompat(state.decks.a.camelot, state.decks.b.camelot);
-  const kEl = $("key-compat");
-  kEl.textContent = kc;
-  kEl.className = "num " + kcls;
-
-  // Master peak, in dBFS. Red when the mix is hot enough that the limiter is
-  // pulling it down: that is the moment an operator wants to reach for a
-  // fader, and it is invisible from the output level alone because the
-  // limiter is busy hiding it.
-  const eng = state.engine || {};
-  const peakIn = eng.peak_in || 0;
-  const db = peakIn > 1e-5 ? 20 * Math.log10(peakIn) : -99;
-  const pk = $("s-peak");
-  pk.textContent = db <= -99 ? "--" : `${db > 0 ? "+" : ""}${db.toFixed(1)} dB`;
-  const reducing = (eng.limiter_gain !== undefined && eng.limiter_gain < 0.999);
-  pk.className =
-    "num " + (peakIn > (eng.ceiling || 0.98) ? "bad" : reducing ? "warn" : "ok");
-  pk.title =
-    `output ${(eng.peak || 0).toFixed(3)}, limiter gain ` +
-    `${(eng.limiter_gain !== undefined ? eng.limiter_gain : 1).toFixed(3)}` +
-    (eng.limiter_clips ? `, backstop fired ${eng.limiter_clips}x` : "");
-
-  const live = state.live_deck;
-  const [dtext, dcls] = fmtDrift(state.drift_ms ? state.drift_ms[live] : null);
-  const dEl = $("s-drift");
-  dEl.textContent = dtext;
-  dEl.className = "num " + dcls;
+  // Resuming the AI hands every deck back. Only on the change: a takeover
+  // pressed a moment ago is waiting for the feed to say the AI is held.
+  const held = state.automation_held || state.frozen;
+  if (wasHeld && !held) takeover.a = takeover.b = false;
+  wasHeld = held;
+  DECKS.forEach(renderDeck);
+  renderTimeline();
+  renderQueue();
 
   const llm = $("s-llm");
-  llm.textContent = "";
-  const dot = document.createElement("i");
-  dot.className = "dot" + (state.llm.available ? " ok" : "");
-  llm.appendChild(dot);
-  llm.appendChild(
-    document.createTextNode(state.llm.available ? "online" : "offline")
-  );
+  llm.textContent = state.llm.available ? `Model ${state.llm.model}` : "Model offline";
+  llm.classList.toggle("down", !state.llm.available);
 
-  const cueOff = state.cue.mode === "none";
-  DECKS.forEach((k) => {
-    const btn = $(`btn-cue-${k}`);
-    btn.classList.toggle("on", state.cue.deck === k);
-    btn.disabled = cueOff;
-    btn.title = cueOff
-      ? "No cue output configured (--cue-device / --cue-channels)"
-      : `Pre-listen deck ${k.toUpperCase()} on ${state.cue.mode}`;
-  });
-
-  DECKS.forEach((d) => {
-    const deck = state.decks[d];
-
-    $(`title-${d}`).textContent = deck.title || "no track loaded";
-    const badge = $(`badge-${d}`);
-    badge.textContent = deck.live ? "LIVE" : deck.title ? "CUED" : "-";
-    badge.className = "badge " + (deck.live ? "live" : deck.title ? "cued" : "");
-
-    $(`bpm-${d}`).textContent = deck.bpm ? deck.bpm.toFixed(1) : "---.-";
-    const pct = (deck.rate - 1) * 100;
-    $(`stretch-${d}`).textContent =
-      Math.abs(pct) < 0.05 ? "0.0%" : `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`;
-    $(`key-${d}`).textContent = deck.camelot || "--";
-    $(`elapsed-${d}`).textContent = mmss(deck.position_s);
-    const rem = $(`remain-${d}`);
-    rem.textContent = mmss(deck.remaining_s);
-    rem.classList.toggle("hot", deck.playing && deck.remaining_s < 30);
-
-    const play = $(`play-${d}`);
-    play.textContent = deck.playing ? "PAUSE" : "PLAY";
-    play.classList.toggle("playing", !!deck.playing);
-    play.classList.toggle("paused", !deck.playing && !!deck.title);
-
-    const sync = $(`sync-${d}`);
-    sync.classList.toggle("on", !!deck.stretched);
-    sync.textContent = deck.stretched ? "SYNC" : "OFF";
-
-    const pend = state.pending_loads && state.pending_loads[d];
-    const pel = $(`pending-${d}`);
-    pel.hidden = !pend;
-    if (pend) {
-      pel.textContent =
-        `loads at next phrase: ${pend.title} (${pend.bars_until} bars)`;
-    }
-
-    // Sliders follow the engine unless the operator is holding them, or has
-    // just let go and the engine has not caught up yet.
-    applyServerValue($(`fader-${d}`), deck.gain);
-    ["low", "mid", "high"].forEach((band, i) => {
-      applyServerValue($(`eq-${d}-${band}`), deck.eq[i]);
-    });
-    const flt = $(`filt-${d}`);
-    applyServerValue(flt, deck.filter || 0, (v) => {
-      flt.value = String(v);
-      showFilter(d, v);
-    });
-    $(`keylock-${d}`).classList.toggle("on", !!deck.key_lock);
-
-    // Performance panel follows the deck.
-    $(`loopexit-${d}`).classList.toggle("on", !!deck.loop_active);
-    $(`loopexit-${d}`).textContent = deck.loop_active ? `EXIT ${deck.loop_beats}B` : "EXIT";
-    const pitch = $(`pitch-${d}`);
-    applyServerValue(pitch, deck.pitch_percent || 0, (v) => {
-      pitch.value = String(v);
-      $(`pitchval-${d}`).textContent = `${v.toFixed(2)}%`;
-    });
-
-    // Hot cue slots follow the loaded track.
-    const cues = {};
-    for (const c of deck.hot_cues || []) cues[c.index] = c;
-    for (let i = 1; i <= HOT_CUE_SLOTS; i++) {
-      const btn = $(`hc-${d}-${i}`);
-      const cue = cues[i];
-      btn.classList.toggle("set", !!cue);
-      btn.disabled = !deck.title;
-      btn.querySelector(".l").textContent = cue ? cue.label : "";
-      btn.title = cue
-        ? `${cue.label} at ${mmss(cue.sample_position / 44100)} - ` +
-          "click to jump, shift-click to move here, alt-click to clear"
-        : "empty - shift-click to store the playhead here";
-    }
-
-    if (deck.track_id !== wanted[d]) {
-      wanted[d] = deck.track_id;
-      waves[d] = null;
-      if (deck.track_id) fetchWave(d);
-    }
-  });
-
-  renderPreview((state.transition || {}).preview);
-
-  // Transition indicator: what is planned, and which rule chose it.
-  const t = state.transition || {};
-  const running = t.active;
-  $("trans-style").textContent = running
-    ? `${(t.style || "").replace(/_/g, " ")} (running)`
-    : (t.planned_style || t.requested_style || "auto").replace(/_/g, " ");
-  $("trans-rule").textContent = t.planned_rule || "";
-
-  // Per-session diversity. A silent fallback and a dull model look identical
-  // from the outside, so both numbers are shown.
-  const sources = t.sources || {};
-  const total = Object.values(sources).reduce((a, b) => a + b, 0);
-  const fromModel = sources.llm || 0;
-  const styleBits = Object.entries(t.style_counts || {})
-    .sort((a, b) => b[1] - a[1])
-    .map(([k, v]) => `${k.replace(/_/g, " ")} ${v}`)
-    .join(", ");
-  $("trans-diversity").textContent = total
-    ? `${fromModel}/${total} designed (${Math.round((100 * fromModel) / total)}%)` +
-      (styleBits ? ` - ${styleBits}` : "")
-    : "no transitions yet";
-  // Set phase: options from the server, selection follows the session unless
-  // the operator is using the control.
-  const phasePick = $("phase-pick");
-  const phases = t.set_phases || [];
-  if (phases.length && phasePick.options.length !== phases.length) {
-    phasePick.replaceChildren(...phases.map((p) => {
-      const opt = document.createElement("option");
-      opt.value = p;
-      opt.textContent = `phase: ${p}`;
-      return opt;
-    }));
-  }
-  if (t.set_phase && document.activeElement !== phasePick) phasePick.value = t.set_phase;
-
-  const pick = $("style-pick");
-  // The server's list is the only list. Rebuilt when its length changes,
-  // which in practice is once, on the first update.
-  const styles = t.styles || [];
-  if (styles.length && pick.options.length !== styles.length) {
-    const ordered = ["auto", ...styles.filter((s) => s !== "auto")];
-    pick.replaceChildren(...ordered.map((s) => {
-      const opt = document.createElement("option");
-      opt.value = s;
-      opt.textContent = s === "auto" ? "auto (rules decide)" : s.replace(/_/g, " ");
-      return opt;
-    }));
-  }
-  if (document.activeElement !== pick && t.requested_style) {
-    pick.value = t.requested_style;
-  }
-
-  // Crossfader follows the balance of the two gains unless it is being held.
-  // Read back through the same equal-power law the server sets them with: a
-  // linear gb / (ga + gb) is wrong by up to 4% of the travel, which the
-  // handle then jumps by as soon as it is released.
-  applyServerValue(
-    $("xfader"),
-    DragMath.crossfaderFromGains(state.decks.a.gain, state.decks.b.gain)
-  );
-
-  // Up next: what the scheduler is holding, with a bars countdown.
-  const q = $("queue-list");
-  q.textContent = "";
-  const items = (state.queue || []).slice(0, 4);
-  if (!items.length) {
-    const el = document.createElement("div");
-    el.className = "qrow dim";
-    el.textContent = state.cued ? `cued: ${state.cued}` : "nothing queued";
-    q.appendChild(el);
-  } else {
-    for (const it of items) {
-      const el = document.createElement("div");
-      el.className = "qrow";
-      el.textContent = `${it.bars_until} bars - ${it.command}`;
-      q.appendChild(el);
-    }
-  }
-
-  renderCues();
-  renderSet();
-  draw();
+  const drift = state.drift_ms[OTHER[state.live_deck]];
+  const el = $("s-drift");
+  el.textContent = drift === null || drift === undefined ? "Drift --" : `Drift ${drift.toFixed(1)} ms`;
+  el.className = "drift" + (drift === null || drift === undefined ? "" : Math.abs(drift) < 10 ? "" : Math.abs(drift) < 30 ? " warn" : " bad");
 }
 
-/* ---------------- set panel (Phase 5.2) ------------------- */
-
-const SPARK = "▁▂▃▄▅▆▇█";
-function sparkline(values) {
-  if (!values || !values.length) return "-";
-  const lo = Math.min(...values), hi = Math.max(...values);
-  const span = Math.max(hi - lo, 1e-6);
-  return values.map((v) => SPARK[Math.min(7, Math.floor((v - lo) / span * 8))]).join("");
-}
-function renderSet() {
-  const e = state.energy_history || [];
-  $("energy-spark").textContent = sparkline(e.slice(-48));
-  $("energy-spark").title = e.length ? `last ${e.length} bars, ${Math.min(...e).toFixed(1)} to ${Math.max(...e).toFixed(1)} dB (proxy)` : "";
-  const p = state.plan;
-  $("plan-list").textContent = p ? [...p.near, ...p.mid].join(" > ") || "-" : "no plan";
-  if (p) $("plan-list").title = `${p.persona}, critic ${p.score}: ${p.reason}`;
-  const q = state.quarantined || [];
-  $("quarantine-list").textContent = q.length ? q.map((t) => `${t.title} (${t.why})`).join(", ") : "none";
-  const f = state.last_parse_failure;
-  $("parse-fail").textContent = f ? `not understood: "${f.text}" - ${f.why}` : "";
-  const mode = $("btn-mode");
-  mode.textContent = state.mode === "assisted" ? "CO-PILOT" : "AUTO";
-  mode.classList.toggle("on", state.mode === "assisted");
-  $("btn-mc").classList.toggle("on", !!state.mc);
-}
-
-/* ---------------- cue queue and suggestions (Phase 3.2) ------------------- */
-
-let lastCueKey = "";
-function cueButton(label, title, fn) {
-  const b = document.createElement("button");
-  b.className = "qbtn";
-  b.textContent = label;
-  b.title = title;
-  b.onclick = (e) => fn(e.currentTarget);
-  return b;
-}
-function renderCues() {
-  // Rebuilt only when the data changed, so a button is never replaced under
-  // the pointer between mousedown and click.
-  const key = JSON.stringify([state.cue_queue, state.suggestions]);
-  if (key === lastCueKey) return;
-  lastCueKey = key;
-  const cl = $("cue-list");
-  cl.textContent = "";
-  const cues = state.cue_queue || [];
-  if (!cues.length) {
-    const el = document.createElement("div");
-    el.className = "qrow dim";
-    el.textContent = "no cues";
-    cl.appendChild(el);
-  }
-  cues.forEach((c, i) => {
-    const el = document.createElement("div");
-    el.className = "qrow" + (c.status === "needs_bridge" ? " warn" : "");
-    const mode = c.mode === "after" ? `after ${c.after}` : c.mode;
-    let text = `${i + 1}. ${c.title} - ${mode}`;
-    if (c.status === "needs_bridge") text += " - NEEDS BRIDGE";
-    if (c.warning) text += ` - ${c.warning}`;
-    el.appendChild(document.createTextNode(text + " "));
-    if (c.status === "needs_bridge") {
-      el.appendChild(cueButton("TEMPO", "echo out, own tempo", (b) => override("bridge", "tempo", b)));
-      el.appendChild(cueButton("TRACK", "insert a bridge track", (b) => override("bridge", "track", b)));
-    }
-    if (i > 0) el.appendChild(cueButton("UP", "move up", (b) => override("queue", `move ${i + 1} ${i}`, b)));
-    el.appendChild(cueButton("X", "remove", (b) => override("queue", `remove ${i + 1}`, b)));
-    cl.appendChild(el);
-  });
-  const sl = $("suggest-list");
-  sl.textContent = "";
-  for (const s of state.suggestions || []) {
-    const el = document.createElement("div");
-    el.className = "qrow";
-    if (s.error) { el.textContent = `suggestions unavailable: ${s.error}`; sl.appendChild(el); continue; }
-    const mq = s.mix_quality == null ? "?" : s.mix_quality.toFixed(2);
-    el.title = `score ${s.score} | stretch ${s.stretch_pct}% (${s.tempo_match}) | similarity ${s.similarity} | plan fit ${s.plan_fit}`;
-    el.appendChild(document.createTextNode(
-      `${s.rank}. ${s.title} ${s.bpm} (${s.bpm_gap_pct > 0 ? "+" : ""}${s.bpm_gap_pct}%, ${s.tempo_match}) ` +
-      `${s.camelot} ${s.key_relation} E${s.energy_delta > 0 ? "+" : ""}${s.energy_delta.toFixed(2)} mix ${mq} `));
-    el.appendChild(cueButton("CUE", "play next", (b) => override("cue", `${s.track_id} next`, b)));
-    el.appendChild(cueButton("NOW", "play now", (b) => override("cue", `${s.track_id} now`, b)));
-    sl.appendChild(el);
-  }
-}
+/* ---------------- waveform data ---------------- */
 
 async function fetchWave(d) {
   try {
-    const r = await fetch(`/api/waveform/${d}`);
-    const data = await r.json();
+    const data = await (await fetch(`/api/waveform/${d}`)).json();
     if (data.track_id !== wanted[d]) return;
     waves[d] = data;
-    bands[d] = { trackId: data.track_id, loaded: {}, pending: {} };
-    zoom[d] = Math.min(zoom[d], WaveMath.zoomSpans(data.duration_s || 1, data.bpm).length - 1);
+    bands[d] = { loaded: {}, pending: {} };
     fetchBands(d, "overview");
   } catch (e) {
-    log(`waveform ${d} failed: ${e}`, "err");
+    say(`Waveform ${d.toUpperCase()} failed to load: ${e}`, "err");
   }
 }
 
 /* Coloured bands: one fetch per detail level, on demand. Each is three rows of
  * uint8 peaks -- low, mid, high -- `points` long. */
-const bands = { a: null, b: null };
-
 async function fetchBands(d, key) {
   const b = bands[d];
   if (!b || b.loaded[key] || b.pending[key]) return;
@@ -1152,18 +480,16 @@ async function fetchBands(d, key) {
     const n = parseInt(r.headers.get("X-Points"), 10);
     if (bands[d] === b) b.loaded[key] = { data, pps, n };
   } catch (e) {
-    log(`waveform bands ${d}/${key} failed: ${e}`, "err");
+    say(`Waveform ${d.toUpperCase()} detail failed: ${e}`, "err");
   } finally {
     b.pending[key] = false;
   }
 }
 
-/* The band data to draw at this many pixels per second: the coarsest level
- * that still has a point per pixel. A finer level is fetched the first time a
- * zoom needs it; until it arrives the best loaded one is drawn. */
+/* The coarsest level with a point per pixel; fetched the first time a zoom
+ * needs it, and the closest loaded one drawn until then. */
 function pickBands(d, pixelsPerSecond) {
-  const b = bands[d];
-  const wave = waves[d];
+  const b = bands[d], wave = waves[d];
   if (!b || !wave || !wave.bands) return null;
   const options = [{ key: "overview", points_per_second: (wave.bands.overview_points || 1) / (wave.duration_s || 1) }]
     .concat((wave.bands.levels || []).map((lv) => ({ key: String(lv.level), points_per_second: lv.points_per_second })));
@@ -1178,16 +504,8 @@ function pickBands(d, pixelsPerSecond) {
   return best;
 }
 
-/* ---------------- canvas ---------------- */
+/* ---------------- drawing: every frame ---------------- */
 
-/* Match the backing store to the box the browser actually painted, times the
- * device pixel ratio.
- *
- * getBoundingClientRect, not clientWidth: clientWidth is the content box,
- * rounded to whole pixels and excluding the border. The meters are 14 CSS
- * pixels wide including a 1 px border each side, so clientWidth sized their
- * backing store to 12 -- a 14 % scale error between the pixels drawn and the
- * box they were drawn into, at every device pixel ratio. */
 function fitCanvas(c) {
   const dpr = window.devicePixelRatio || 1;
   const r = c.getBoundingClientRect();
@@ -1197,291 +515,323 @@ function fitCanvas(c) {
   return dpr;
 }
 
-/* Low, mid, high: the deck EQ's own three bands. */
-const BAND_COLOUR = ["#1e88e5", "#ffa726", "#f5f5f5"];
-const BAND_SCALE = [1.0, 0.8, 0.6];
-const SECTION_COLOUR = {
-  intro: "#5c6bc0", build: "#fdd835", drop: "#e53935", breakdown: "#26a69a", outro: "#8d6e63",
-};
-
-// When the last state frame arrived, on this page's clock: the playhead is
-// interpolated from there so a 20 Hz feed still scrolls smoothly at 60 fps.
-let stateAt = 0;
-
+/* The playhead, interpolated from the last feed frame so a 20 Hz feed still
+ * scrolls smoothly at 60 fps. */
 function playheadNow(d) {
-  const deck = state && state.decks[d];
-  const wave = waves[d];
-  if (!deck) return 0;
+  const deck = state.decks[d], wave = waves[d];
   let t = deck.position_s;
-  if (deck.playing && stateAt) t += ((performance.now() - stateAt) / 1000) * (deck.rate || 1);
+  if (deck.playing && stateAt) t += sinceFeed() * (deck.rate || 1);
   return wave ? Math.min(t, wave.duration_s || t) : t;
 }
+
+const PLAYHEAD_AT = 0.3;  // of the width: more of what is coming than what has gone
 
 function drawWave(d) {
   const c = $(`wave-${d}`);
   const dpr = fitCanvas(c);
   const g = c.getContext("2d");
   const W = c.width, H = c.height;
-  g.fillStyle = "#0a0d11";
-  g.fillRect(0, 0, W, H);
-
+  g.clearRect(0, 0, W, H);
   const wave = waves[d];
-  const deck = state && state.decks[d];
-  if (!wave || !deck) { lastView[d] = null; return; }
-  const dur = wave.duration_s || 1;
+  if (!wave) return;
 
-  // The view: whole track at step 0, down to exactly one bar, centred on the
-  // playhead once zoomed so the waveform scrolls under a fixed marker.
-  const spans = WaveMath.zoomSpans(dur, wave.bpm);
-  zoomMax[d] = spans.length - 1;
-  const step = Math.min(zoom[d], zoomMax[d]);
-  const playhead = playheadNow(d);
-  const view = WaveMath.view(dur, spans[step], playhead);
-  lastView[d] = [view[0], view[1]];
+  // The same number of beats on both decks, so a matched pair's grids line up.
+  const span = BAR_STEPS[zoomI] * WaveMath.barSeconds(wave.bpm);
+  const ph = playheadNow(d);
+  const view = [ph - span * PLAYHEAD_AT, ph + span * (1 - PLAYHEAD_AT)];
   const X = (t) => WaveMath.x(t, view, W);
-  const bar = WaveMath.barSeconds(wave.bpm);
-  const label = $(`wz-lbl-${d}`);
-  if (label) {
-    label.textContent = step === 0 ? "full"
-      : spans[step] <= bar + 1e-9 ? "1 bar" : `${Math.round(spans[step] / bar)} bars`;
-  }
+  const mid = H / 2, half = H * 0.46;
 
-  // mix-in / mix-out shading: the region the automation actually uses.
-  g.fillStyle = "rgba(255,255,255,0.05)";
-  const mi = X(wave.mix_in), mo = X(wave.mix_out);
-  if (mi > 0) g.fillRect(0, 0, Math.min(W, mi), H);
-  if (mo < W) g.fillRect(Math.max(0, mo), 0, W - Math.max(0, mo), H);
-
-  // section strip along the top, labelled where there is room
-  const strip = 12 * dpr;
-  g.font = `${9 * dpr}px sans-serif`;
-  for (const s of wave.sections || []) {
-    const x0 = Math.max(0, X(s.start_s)), x1 = Math.min(W, X(s.end_s));
-    if (x1 <= 0 || x0 >= W || x1 <= x0) continue;
-    g.fillStyle = SECTION_COLOUR[s.label] || "#555";
-    g.fillRect(x0, 0, x1 - x0, strip);
-    if (x1 - x0 > 44 * dpr) {
-      g.fillStyle = "#0a0d11";
-      g.fillText(s.label.toUpperCase(), x0 + 3 * dpr, strip - 3 * dpr);
-    }
-  }
-
-  // bands: one filled path per band, one column per pixel
-  const mid = strip + (H - strip) / 2;
-  const half = (H - strip) * 0.46;
-  const src = pickBands(d, W / (view[1] - view[0]));
+  // Bands: low in the deck's colour, mid and high in white over it.
+  const src = pickBands(d, W / span);
   if (src) {
+    const fills = [COLOUR[d], "rgba(255,255,255,0.45)", "rgba(255,255,255,0.9)"];
+    const scale = [1.0, 0.7, 0.4];
     for (let band = 0; band < 3; band++) {
-      const row = src.n * band;
-      const scale = (half * BAND_SCALE[band]) / 255;
-      g.fillStyle = BAND_COLOUR[band];
+      const rowAt = src.n * band, k = (half * scale[band]) / 255;
+      g.fillStyle = fills[band];
       g.beginPath();
       for (let col = 0; col < W; col++) {
         const [p0, p1] = WaveMath.bucket(col, view, W, src.pps);
         const lo = Math.max(0, p0), hi = Math.min(src.n, p1);
         let peak = 0;
-        for (let p = lo; p < hi; p++) { const v = src.data[row + p]; if (v > peak) peak = v; }
-        if (peak) { const h = peak * scale; g.rect(col, mid - h, 1, 2 * h); }
+        for (let p = lo; p < hi; p++) { const v = src.data[rowAt + p]; if (v > peak) peak = v; }
+        if (peak) { const h = peak * k; g.rect(col, mid - h, 1, 2 * h); }
       }
       g.fill();
     }
   }
 
-  // the grid: every beat when there is room, downbeats, 8-bar phrase lines
-  const beats = wave.beats || [];
-  const [b0, b1] = WaveMath.inView(beats, view);
-  const beatPx = beats.length > 1 ? W / ((view[1] - view[0]) / (60 / wave.bpm)) : 0;
-  if (beatPx >= 4 * dpr) {
-    g.strokeStyle = "rgba(255,255,255,0.12)";
-    g.lineWidth = 1 * dpr;
+  // Grid: beats when there is room, downbeats, then 8-bar phrases on top.
+  const lines = (times, style, width, y0) => {
+    const [i0, i1] = WaveMath.inView(times, view);
+    g.strokeStyle = style;
+    g.lineWidth = width * dpr;
     g.beginPath();
-    for (let i = b0; i < b1; i++) { const px = X(beats[i]); g.moveTo(px, strip); g.lineTo(px, H); }
+    for (let i = i0; i < i1; i++) { const x = X(times[i]); g.moveTo(x, y0); g.lineTo(x, H); }
     g.stroke();
-  }
-  const downs = wave.downbeats || [];
-  const [d0, d1] = WaveMath.inView(downs, view);
-  g.strokeStyle = "rgba(255,255,255,0.28)";
-  g.lineWidth = 1 * dpr;
-  g.beginPath();
-  for (let i = d0; i < d1; i++) { const px = X(downs[i]); g.moveTo(px, H * 0.8); g.lineTo(px, H); }
-  g.stroke();
+    return [i0, i1];
+  };
+  if (W / (span / (60 / wave.bpm)) >= 6 * dpr) lines(wave.beats || [], "rgba(255,255,255,0.2)", 1, H * 0.75);
+  lines(wave.downbeats || [], "rgba(255,255,255,0.5)", 1, 0);
   const phrases = wave.phrases || [];
-  const [q0, q1] = WaveMath.inView(phrases, view);
-  g.strokeStyle = "rgba(255,255,255,0.55)";
-  g.beginPath();
-  for (let i = q0; i < q1; i++) { const px = X(phrases[i]); g.moveTo(px, strip); g.lineTo(px, H); }
-  g.stroke();
-
-  // hot cues, from the live state so a cue set a moment ago shows at once
-  g.font = `${9 * dpr}px sans-serif`;
-  for (const cue of deck.hot_cues || []) {
-    const px = X(cue.sample_position / 44100);
-    if (px < -8 * dpr || px > W + 8 * dpr) continue;
-    g.fillStyle = cue.label === "drop" ? "#e53935" : "#ab47bc";
-    g.fillRect(px - 0.5 * dpr, strip, 1 * dpr, H - strip);
-    g.beginPath();
-    g.moveTo(px, strip); g.lineTo(px + 9 * dpr, strip + 6 * dpr); g.lineTo(px, strip + 12 * dpr);
-    g.closePath(); g.fill();
-    g.fillStyle = "#fff";
-    g.fillText(String(cue.index), px + 2 * dpr, strip + 9 * dpr);
+  const [q0, q1] = lines(phrases, "#fff", 2, 0);
+  g.fillStyle = "#fff";
+  for (let i = q0; i < q1; i++) {
+    const x = X(phrases[i]);
+    g.beginPath(); g.moveTo(x - 7 * dpr, 0); g.lineTo(x + 7 * dpr, 0); g.lineTo(x, 10 * dpr); g.fill();
   }
 
-  // bar 1: a draggable handle. Blue once a person has corrected the grid.
-  const barOne = gridDrag[d] !== null ? gridDrag[d] : wave.first_downbeat;
-  if (isFinite(barOne)) {
-    const px = X(barOne);
-    if (px >= -6 * dpr && px <= W + 6 * dpr) {
-      g.fillStyle = wave.grid_corrected ? "#4fc3f7" : "#ffd54f";
-      g.fillRect(px - 0.5 * dpr, 0, 1 * dpr, H);
-      g.beginPath();
-      g.moveTo(px - 6 * dpr, 0); g.lineTo(px + 6 * dpr, 0); g.lineTo(px, 10 * dpr);
-      g.closePath();
-      g.fill();
+  // Where the armed mix starts, drawn on the live deck in the incoming colour.
+  const at = mixStartAt(d, ph);
+  if (at !== null) {
+    const x = X(at);
+    if (x >= 0 && x <= W) {
+      g.strokeStyle = COLOUR[OTHER[d]];
+      g.lineWidth = 4 * dpr;
+      g.setLineDash([10 * dpr, 6 * dpr]);
+      g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke();
+      g.setLineDash([]);
+      g.font = `800 ${20 * dpr}px "Big Shoulders", sans-serif`;
+      g.fillStyle = COLOUR[OTHER[d]];
+      g.fillText("Mix", x + 6 * dpr, H - 8 * dpr);
     }
   }
 
-  // mix points
-  for (const [t, col] of [[wave.mix_in, "#4caf50"], [wave.mix_out, "#e53935"]]) {
-    const px = X(t);
-    if (px < 0 || px > W) continue;
-    g.strokeStyle = col;
-    g.lineWidth = 2 * dpr;
-    g.beginPath(); g.moveTo(px, 0); g.lineTo(px, H); g.stroke();
-  }
-
-  // playhead
-  const ph = X(playhead);
-  g.strokeStyle = "#fff";
-  g.lineWidth = 2 * dpr;
-  g.beginPath();
-  g.moveTo(ph, 0); g.lineTo(ph, H);
-  g.stroke();
+  // Playhead.
+  const x = X(ph);
+  g.fillStyle = "#fff";
+  g.fillRect(x - 1.5 * dpr, 0, 3 * dpr, H);
 }
 
-/* A turntable at 33 1/3 rpm turns once every 1.8 s. Driving the angle from the
- * deck's own playhead means a paused deck stops dead and a stretched deck
- * turns at its actual rate, with no animation loop of its own. */
-function drawPlatter(d) {
-  const c = $(`platter-${d}`);
-  fitCanvas(c);              // CSS decides the size; match the backing store
-  const g = c.getContext("2d");
-  const W = c.width, H = c.height;
-  const cx = W / 2, cy = H / 2, r = Math.min(cx, cy) - 6;
-  g.clearRect(0, 0, W, H);
-
-  const deck = state && state.decks[d];
-  g.fillStyle = "#14181e";
-  g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.fill();
-  g.strokeStyle = deck && deck.playing ? COLOUR[d] : "#39424f";
-  g.lineWidth = 3;
-  g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.stroke();
-
-  g.strokeStyle = "#2a313b";
-  g.lineWidth = 1;
-  for (const rr of [r * 0.75, r * 0.5, r * 0.25]) {
-    g.beginPath(); g.arc(cx, cy, rr, 0, Math.PI * 2); g.stroke();
-  }
-
-  if (!deck || !deck.title) return;
-  const angle = ((deck.position_s % 1.8) / 1.8) * Math.PI * 2;
-  g.strokeStyle = COLOUR[d];
-  g.lineWidth = 4;
-  g.beginPath();
-  g.moveTo(cx, cy);
-  g.lineTo(cx + Math.sin(angle) * r * 0.92, cy - Math.cos(angle) * r * 0.92);
-  g.stroke();
-
-  g.fillStyle = "#0a0d11";
-  g.beginPath(); g.arc(cx, cy, r * 0.16, 0, Math.PI * 2); g.fill();
-  g.strokeStyle = "#39424f";
-  g.lineWidth = 2;
-  g.beginPath(); g.arc(cx, cy, r * 0.16, 0, Math.PI * 2); g.stroke();
+/* Where the AI's armed mix starts, in the live track's own seconds. */
+function mixStartAt(d, ph) {
+  if (state.timeline.starts_in_s === null || d !== state.live_deck) return null;
+  return ph + Math.max(0, state.timeline.starts_in_s - sinceFeed()) * (state.decks[d].rate || 1);
 }
 
-/* Level meter. Derived from the cached peak envelope at the playhead times the
- * deck's gain -- a view-side estimate. Nothing here reads the audio path. */
-function drawMeter(d) {
-  const c = $(`meter-${d}`);
-  fitCanvas(c);
+/* The whole track under the zoomed view: sections on top, a quiet outline of
+ * the track, the AI's mix-in and mix-out points, and what has already played. */
+const SECTION_FILL = { drop: 1, build: 0.55 };  // of the deck colour; the rest stay grey
+function drawOverview(d) {
+  const c = $(`ov-${d}`);
+  const dpr = fitCanvas(c);
   const g = c.getContext("2d");
   const W = c.width, H = c.height;
   g.clearRect(0, 0, W, H);
-  g.fillStyle = "#0a0d11";
-  g.fillRect(0, 0, W, H);
+  const wave = waves[d];
+  if (!wave || !wave.duration_s) return;
+  const view = [0, wave.duration_s];
+  const X = (t) => WaveMath.x(t, view, W);
+  const lane = Math.round(14 * dpr);
 
-  const wave = waves[d], deck = state && state.decks[d];
-  if (!wave || !wave.peaks || !wave.peaks.length || !deck || !deck.playing) return;
-  const i = Math.max(0, Math.min(
-    wave.peaks.length - 1,
-    Math.floor((deck.position_s / (wave.duration_s || 1)) * wave.peaks.length)
-  ));
-  const level = Math.max(0, Math.min(1, wave.peaks[i] * deck.gain));
-  const h = level * H;
-  const grad = g.createLinearGradient(0, H, 0, 0);
-  grad.addColorStop(0, "#4caf50");
-  grad.addColorStop(0.75, "#ffb300");
-  grad.addColorStop(1, "#e53935");
-  g.fillStyle = grad;
-  g.fillRect(0, H - h, W, h);
+  // Sections, labelled where the block is wide enough to read.
+  g.font = `700 ${12 * dpr}px "Atkinson Next", sans-serif`;
+  g.textBaseline = "middle";
+  for (const s of wave.sections || []) {
+    const x0 = X(s.start_s), x1 = X(s.end_s);
+    const k = SECTION_FILL[s.label];
+    g.globalAlpha = k || 1;
+    g.fillStyle = k ? COLOUR[d] : "#2b333c";
+    g.fillRect(x0, 0, Math.max(1, x1 - x0 - dpr), lane);
+    g.globalAlpha = 1;
+    const name = s.label[0].toUpperCase() + s.label.slice(1);
+    if (x1 - x0 > g.measureText(name).width + 8 * dpr) {
+      g.fillStyle = k ? "#000" : "#c8d0d8";
+      g.fillText(name, x0 + 4 * dpr, lane / 2 + dpr);
+    }
+  }
+
+  // The track's outline, from the overview band level.
+  const src = bands[d] && bands[d].loaded.overview;
+  if (src) {
+    const mid = lane + (H - lane) / 2, half = (H - lane) / 2 - dpr;
+    g.fillStyle = "rgba(200,208,216,0.55)";
+    g.beginPath();
+    for (let col = 0; col < W; col++) {
+      const [p0, p1] = WaveMath.bucket(col, view, W, src.pps);
+      let peak = 0;
+      for (let band = 0; band < 3; band++) {
+        const row = src.n * band;
+        for (let p = Math.max(0, p0); p < Math.min(src.n, p1); p++) peak = Math.max(peak, src.data[row + p]);
+      }
+      if (peak) { const h = (peak / 255) * half; g.rect(col, mid - h, 1, 2 * h); }
+    }
+    g.fill();
+  }
+
+  // Already played: dimmed, so the time left reads as the bright part.
+  const ph = playheadNow(d), xp = X(ph);
+  g.fillStyle = "rgba(0,0,0,0.6)";
+  g.fillRect(0, 0, xp, H);
+
+  // The AI's mix points: in and out in white, an armed start in the incoming colour.
+  const mark = (t, colour, label) => {
+    if (t === null || t === undefined) return;
+    const x = X(t);
+    g.fillStyle = colour;
+    g.fillRect(x - dpr, lane, 2 * dpr, H - lane);
+    g.font = `800 ${13 * dpr}px "Big Shoulders", sans-serif`;
+    g.textBaseline = "bottom";
+    const w = g.measureText(label).width;
+    // Right of the line, or left of it near the end, never across it.
+    g.fillText(label, x + 3 * dpr + w <= W ? x + 3 * dpr : x - 3 * dpr - w, H - dpr);
+  };
+  mark(wave.mix_in, "#fff", "In");
+  mark(wave.mix_out, "#fff", "Out");
+  mark(mixStartAt(d, ph), COLOUR[OTHER[d]], "Mix");
+
+  g.fillStyle = "#fff";
+  g.fillRect(xp - dpr, 0, 2 * dpr, H);
 }
 
-/* Drawing runs on requestAnimationFrame, not on the state feed: the feed only
- * updates the numbers, and every frame both decks' canvases are drawn with the
- * playhead interpolated between feed frames. draw() just notes when fresh
- * state arrived. */
-function draw() {
-  stateAt = performance.now();
+/* Bar 1-8 of the phrase, in the number and the row of cells. */
+function drawPhrase(d) {
+  const wave = waves[d];
+  const bar = wave && state.decks[d].title
+    ? WaveMath.phraseBar(wave.downbeats || [], wave.first_downbeat, playheadNow(d)) : 0;
+  const box = $(`phrase-${d}`);
+  if (box.dataset.bar === String(bar)) return;
+  box.dataset.bar = String(bar);
+  setNum($(`bar-${d}`), `${bar || "-"}/8`);
+  box.querySelectorAll(".cells i").forEach((cell, i) => {
+    cell.className = i + 1 === bar ? "on" : i + 1 < bar ? "past" : "";
+  });
 }
 
-/* Frame timing, measured by the page itself: the interval between frames and
- * how long drawing both decks took. Reported to the server every five seconds
- * and readable here as window.djaiFrameStats(). */
-const frameTimes = { intervals: [], draws: [], last: 0, sentAt: 0 };
-
-function percentile(values, q) {
-  if (!values.length) return 0;
-  const sorted = values.slice().sort((a, b) => a - b);
-  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+/* The mixer, as the AI is moving it: EQ and filter knobs, the channel fader,
+ * and level meters. Peaks arrive at 20 Hz; the meters fall back at a steady
+ * rate between them and hold the highest peak for a moment, like hardware. */
+const METER_FLOOR_DB = -36;   // the bottom of the meter
+const METER_FALL_DB_S = 24;   // fall-back speed
+const METER_HOLD_S = 1.5;     // how long the peak-hold line waits
+const meters = {};
+/* A CSS variable, written only when it changed: most knobs sit still for
+ * minutes, and a style write each frame would still cost a style pass. */
+function setVar(el, name, value) {
+  if (el[name] === value) return;
+  el[name] = value;
+  el.style.setProperty(name, value);
+}
+const toFrac = (peak) => {
+  const db = peak > 0 ? 20 * Math.log10(peak) : -Infinity;
+  return Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER_FLOOR_DB));
+};
+function drawMeter(id, peak, now) {
+  const m = meters[id] || (meters[id] = { shown: 0, hold: 0, holdAt: 0, at: now });
+  const target = toFrac(peak);
+  const fallen = m.shown - (METER_FALL_DB_S / -METER_FLOOR_DB) * ((now - m.at) / 1000);
+  m.shown = Math.max(target, fallen, 0);
+  m.at = now;
+  if (m.shown >= m.hold || now - m.holdAt > METER_HOLD_S * 1000) { m.hold = m.shown; m.holdAt = now; }
+  const el = $(id);
+  setVar(el, "--lvl", m.shown.toFixed(3));
+  setVar(el, "--hold", m.hold.toFixed(3));
 }
 
+/* A knob's pointer angle: -135 deg is fully left, 0 is the centre detent. EQ
+ * gains are linear (1 flat, 0 kill, a little over 1 a boost); the filter runs
+ * -1 (low-pass) to 1 (high-pass). */
+const EQ_FULL_BOOST = 2;  // +6 dB at the right stop
+const eqAngle = (g) => (g <= 1 ? -135 * (1 - Math.max(0, g)) : 135 * Math.min(1, (g - 1) / (EQ_FULL_BOOST - 1)));
+function setKnob(id, angle, active) {
+  const k = $(id);
+  setVar(k, "--ang", `${angle.toFixed(1)}deg`);
+  k.classList.toggle("moved", active);
+}
+
+function drawMixer(now) {
+  for (const d of DECKS) {
+    const deck = state.decks[d];
+    const [low, mid, high] = deck.eq || [1, 1, 1];
+    for (const [band, g] of [["low", low], ["mid", mid], ["high", high]]) {
+      setKnob(`k-${band}-${d}`, eqAngle(g), Math.abs(g - 1) > 0.02);
+    }
+    const f = Math.max(-1, Math.min(1, deck.filter || 0));
+    setKnob(`k-filter-${d}`, 135 * f, Math.abs(f) > 0.02);
+    setVar($(`vf-${d}`), "--g", Math.max(0, Math.min(1, deck.gain)).toFixed(3));
+    drawMeter(`meter-${d}`, deck.level || 0, now);
+  }
+  drawMeter("meter-m", state.engine.peak || 0, now);
+  $("limit").classList.toggle("on", (state.engine.limiter_gain ?? 1) < 0.995);
+}
+
+/* The crossfade ribbon and the countdown, interpolated between feed frames so
+ * the countdown never sticks and the blend window slides in smoothly. */
+function drawTimeline() {
+  const t = state.timeline, tr = state.transition, p = phase();
+  const bar = barSeconds();
+  let startBars = Infinity, blendBars = 0, count = null;
+  if (p === "armed") {
+    const s = Math.max(0, t.starts_in_s - sinceFeed());
+    startBars = s / bar;
+    blendBars = t.bars || 16;
+    count = s;
+  } else if (p === "mixing") {
+    const elapsed = Math.min(tr.total_s, tr.elapsed_s + sinceFeed());
+    startBars = -elapsed / bar;
+    blendBars = tr.total_s / bar;
+    count = tr.total_s - elapsed;
+  } else {
+    count = state.decks[state.live_deck].remaining_s;
+  }
+  setNum($("count"), fmt(count));
+
+  // Bars across the ribbon: at least 32, and enough to show the whole blend.
+  const reach = isFinite(startBars) ? Math.max(0, startBars) + blendBars : 0;
+  const W = Math.max(32, Math.ceil(reach / 8) * 8 + 8);
+  const ribbon = $("ribbon");
+  ribbon.style.setProperty("--out-c", COLOUR[state.live_deck]);
+  ribbon.style.setProperty("--in-c", COLOUR[OTHER[state.live_deck]]);
+  ribbon.style.setProperty("--bar-w", `${100 / W}%`);
+  ribbon.style.setProperty("--phrase-w", `${800 / W}%`);
+  if (!isFinite(startBars)) {
+    $("lane-out").style.clipPath = "none";
+    $("lane-in").style.clipPath = "inset(0 0 0 100%)";
+    return;
+  }
+  const S = (100 * startBars) / W, E = (100 * (startBars + blendBars)) / W;
+  $("lane-out").style.clipPath = `polygon(0% 0%, ${S}% 0%, ${E}% 100%, 0% 100%)`;
+  $("lane-in").style.clipPath = `polygon(${S}% 100%, ${E}% 0%, 100% 0%, 100% 100%)`;
+}
+
+/* Frame timing, measured by the page and reported every five seconds; the
+ * server logs it, which is how "smooth at 60 fps" is checked on the night. */
+const frames = { intervals: [], draws: [], last: 0, sentAt: 0 };
+const pct = (v, q) => (v.length ? v.slice().sort((a, b) => a - b)[Math.min(v.length - 1, Math.floor(q * v.length))] : 0);
 window.djaiFrameStats = () => {
-  const iv = frameTimes.intervals;
-  const p50 = percentile(iv, 0.5);
+  const iv = frames.intervals, p50 = pct(iv, 0.5);
   return {
-    fps: p50 ? 1000 / p50 : 0,
-    p50_ms: p50,
-    p95_ms: percentile(iv, 0.95),
-    p99_ms: percentile(iv, 0.99),
-    max_ms: iv.length ? Math.max(...iv) : 0,
-    draw_p95_ms: percentile(frameTimes.draws, 0.95),
-    frames: iv.length,
-    decks_playing: state ? DECKS.filter((d) => state.decks[d] && state.decks[d].playing).length : 0,
+    fps: p50 ? 1000 / p50 : 0, p50_ms: p50, p95_ms: pct(iv, 0.95), p99_ms: pct(iv, 0.99),
+    max_ms: iv.length ? Math.max(...iv) : 0, draw_p95_ms: pct(frames.draws, 0.95), frames: iv.length,
+    decks_playing: state ? DECKS.filter((d) => state.decks[d].playing).length : 0,
   };
 };
 
 function frameLoop(now) {
+  // Booked first: one bad frame must not end the loop for the rest of the set.
+  requestAnimationFrame(frameLoop);
   if (state) {
     const t0 = performance.now();
-    DECKS.forEach((d) => { drawWave(d); drawPlatter(d); drawMeter(d); });
-    frameTimes.draws.push(performance.now() - t0);
-    if (frameTimes.draws.length > 600) frameTimes.draws.shift();
+    for (const fn of [() => drawWave("a"), () => drawWave("b"), () => drawOverview("a"),
+                      () => drawOverview("b"), () => drawPhrase("a"), () => drawPhrase("b"), drawTimeline,
+                      () => drawMixer(now)]) {
+      try { fn(); } catch (e) { console.error(e); }
+    }
+    frames.draws.push(performance.now() - t0);
+    if (frames.draws.length > 600) frames.draws.shift();
   }
-  if (frameTimes.last) {
-    frameTimes.intervals.push(now - frameTimes.last);
-    if (frameTimes.intervals.length > 600) frameTimes.intervals.shift();
+  if (frames.last) {
+    frames.intervals.push(now - frames.last);
+    if (frames.intervals.length > 600) frames.intervals.shift();
   }
-  frameTimes.last = now;
-  if (now - frameTimes.sentAt > 5000 && frameTimes.intervals.length >= 60
-      && ws && ws.readyState === WebSocket.OPEN) {
-    frameTimes.sentAt = now;
+  frames.last = now;
+  if (now - frames.sentAt > 5000 && frames.intervals.length >= 60 && ws && ws.readyState === WebSocket.OPEN) {
+    frames.sentAt = now;
     ws.send(JSON.stringify(Object.assign({ type: "frame_stats" }, window.djaiFrameStats())));
   }
-  requestAnimationFrame(frameLoop);
 }
 requestAnimationFrame(frameLoop);
 
-window.addEventListener("resize", () => { if (state) draw(); });
-
 connect();
 loadLibrary();
-document.querySelector('.btn.sort[data-key="title"]').classList.add("on");

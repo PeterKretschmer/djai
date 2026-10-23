@@ -238,3 +238,65 @@ def test_intent_never_carries_a_track_choice():
     # `title` survives in params but nothing in the pipeline reads it.
     assert "title" in intent.params
 
+
+
+# --- Phase 7a step 9: tiered picks ------------------------------------------------------
+
+from djai import selector as sel  # noqa: E402
+
+
+@pytest.mark.parametrize("key,tier", [
+    ("8A", 1),   # same
+    ("8B", 1),   # one letter: relative
+    ("9A", 1),   # one number: adjacent
+    ("7A", 1),
+    ("9B", 3),   # both at once: a diagonal is not in the rule (D8)
+    ("3A", 3),   # a clash, and no key-shift offered
+])
+def test_the_rule_is_one_letter_or_one_number_within_5_percent(key, tier):
+    ranked = sel.rank_candidates([track("x", 124.0, key)], track("cur", 124.0, "8A"))
+    assert ranked[0].tier == tier
+
+
+def test_a_clash_a_semitone_fixes_is_tier_2_when_the_deck_can_shift():
+    cand = [track("x", 124.0, "3A")]  # 3A down a semitone is 8A
+    assert sel.rank_candidates(cand, track("cur", 124.0, "8A"), key_shift=True)[0].tier == 2
+    assert sel.rank_candidates(cand, track("cur", 124.0, "8A"), key_shift=False)[0].tier == 3
+
+
+def test_beyond_5_percent_is_never_top_tier():
+    cand = [track("x", 124.0 * 1.07, "8A")]  # same key, but a 7% stretch
+    assert sel.rank_candidates(cand, track("cur", 124.0, "8A"))[0].tier == 3
+
+
+def test_tier_outranks_score():
+    """A clashing track with the better energy fit still comes after any
+    compatible one: tiers are lexicographic, the score only ranks within."""
+    cur = track("cur", 124.0, "8A", energy=0.5)
+    clash = track("clash", 124.0, "3A", energy=0.5)  # the energy fit, a clashing key
+    compatible = track("compatible", 124.0, "9A", energy=1.0, confidence=0.3)
+    other = track("other", 200.0, "1A", energy=0.0)  # widens the energy range only
+    ranked = sel.rank_candidates([clash, compatible, other], cur)
+    assert [c.track.track_id for c in ranked] == ["compatible", "clash"]
+    assert ranked[1].score > ranked[0].score, "the clash scores higher and still ranks second"
+
+
+def test_within_a_tier_the_score_still_decides():
+    cur = track("cur", 124.0, "8A", energy=0.5)
+    near = track("near", 124.0, "9A", energy=0.5)
+    far = track("far", 124.0, "8B", energy=0.95)
+    assert sel.rank_candidates([far, near], cur)[0].track.track_id == "near"
+
+
+def test_the_journey_starts_on_the_best_tier_on_offer():
+    cur = track("cur", 124.0, "8A", energy=0.5)
+    crate = [track("clash", 124.0, "3A", energy=0.5), track("ok", 124.0, "9A", energy=0.9),
+             track("after", 124.0, "10A", energy=0.5)]
+    assert sel.plan_journey(crate, cur).first.track.track_id == "ok"
+
+
+def test_nothing_is_filtered_and_the_last_resort_stays():
+    cur = track("cur", 124.0, "8A")
+    ranked = sel.rank_candidates([track("clash", 124.0, "3A")], cur)
+    assert ranked and ranked[0].tier == 3
+    assert sel.nearest_tempo([track("far", 200.0)], cur) is not None

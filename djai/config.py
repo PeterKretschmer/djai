@@ -16,6 +16,7 @@ __all__ = [
     "OLLAMA_MODEL",
     "OLLAMA_TIMEOUT_S",
     "OLLAMA_WARMUP_TIMEOUT_S",
+    "OLLAMA_KEEP_ALIVE",
     "AUDIO_BLOCKSIZE",
     "TRANSITION_BARS",
     "ECHO_MAX_SECONDS",
@@ -31,6 +32,7 @@ __all__ = [
     "TIME_STRETCH_ENABLED",
     "MAX_STRETCH_RATIO",
     "STRETCH_DEADBAND",
+    "WINDOW_RATE_TOLERANCE",
     "STRETCH_CACHE_SIZE",
     "FEATURE_BUS_CAPACITY",
     "MASTER_GLIDE_BARS",
@@ -107,6 +109,24 @@ OLLAMA_TIMEOUT_S: float = _env_float("OLLAMA_TIMEOUT_S", 8.0)
 #: The startup warmup gets far longer: a cold load of an 8B model off disk into
 #: VRAM is a multi-second stall, and it happens once.
 OLLAMA_WARMUP_TIMEOUT_S: float = _env_float("OLLAMA_WARMUP_TIMEOUT_S", 60.0)
+
+
+def _keep_alive(raw: str) -> int | str:
+    """Ollama's keep_alive: a number of seconds (-1 forever, 0 unload now) or
+    a duration string such as "30m"."""
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
+#: How long Ollama keeps the model in VRAM after a request (Phase 7a step 10).
+#: -1 is for good: a cold load of the 8B model costs about 49 s, and with a
+#: 30-minute timeout a quiet half hour mid-set paid it on the next command. Every
+#: request sends this; the model is unloaded explicitly instead -- when `play`
+#: ends and before the GPU batch jobs (`stems`, `analyze`). Override with
+#: OLLAMA_KEEP_ALIVE (e.g. "30m").
+OLLAMA_KEEP_ALIVE: int | str = _keep_alive(_env_str("OLLAMA_KEEP_ALIVE", "-1"))
 
 #: Frames per audio callback. 2048 at 44.1 kHz is ~46 ms of headroom per block,
 #: which is what lets the stream ride out the CPU and GPU spikes that local
@@ -222,6 +242,12 @@ MAX_STRETCH_RATIO: float = _env_float("MAX_STRETCH_RATIO", 0.08)
 #: Below this much tempo difference, stretching is not worth the CPU: 0.2% is
 #: under 4 cents, which is inaudible.
 STRETCH_DEADBAND: float = _env_float("STRETCH_DEADBAND", 0.002)
+
+#: How far a deck's rate may sit from a one-rate window render (a stem mix
+#: rendered at the deck's tempo) before it leaves it. The supervisor bends the
+#: rate up to 0.5% to correct drift; the deck steps at rate/stretch, so a nudge
+#: plays as a nudge -- which a glide ramp cannot allow, but a flat window can.
+WINDOW_RATE_TOLERANCE: float = _env_float("WINDOW_RATE_TOLERANCE", 0.006)
 
 #: How many stretched copies to keep. Each is a full decoded track -- measured
 #: at 72 MB for 3.6 minutes and 81 MB for four, at 44.1 kHz stereo float32 --

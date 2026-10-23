@@ -1,287 +1,218 @@
-<!-- djai controller UI. Vanilla JS + Canvas, no build step, no framework. -->
+<!doctype html>
+<!-- djai booth screen. Vanilla JS + Canvas, no build step.
+
+     Read at arm's length in a dark booth: the two waveforms run full width so
+     the beat grids line up by eye; below them, the decks sit either side of
+     a mixer that shows what the AI is doing to each channel; the AI's next
+     move and the controls that overrule it sit beside the library. PANIC is
+     the biggest thing on the screen and never scrolls away. -->
+<html lang="en">
 <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>djai</title>
+<link rel="icon" href="data:," />
+<link rel="preload" href="/static/fonts/big-shoulders-latin.woff2" as="font" type="font/woff2" crossorigin />
 <link rel="stylesheet" href="/static/style.css" />
 
-<div id="held" class="banner" hidden>
-  <span id="held-text">AUTOMATION HELD - you have manual control</span>
-  <button id="btn-resume-auto" class="btn small">RESUME AUTOMATION</button>
+<body>
+<div id="app">
+
+  <!-- Waveforms: same number of beats across both, so a matched pair lines up. -->
+  <section id="waves">
+    <div class="wave" data-deck="a">
+      <span class="wave-id">A</span>
+      <div class="wave-wrap"><canvas id="wave-a"></canvas></div>
+      <div class="ov-wrap"><canvas id="ov-a"></canvas></div>
+    </div>
+    <div class="wave" data-deck="b">
+      <span class="wave-id">B</span>
+      <div class="wave-wrap"><canvas id="wave-b"></canvas></div>
+      <div class="ov-wrap"><canvas id="ov-b"></canvas></div>
+    </div>
+    <div id="wave-tools">
+      <span id="s-drift" class="drift">Drift --</span>
+      <button class="btn small" id="zoom-out" aria-label="Show more bars">−</button>
+      <span id="zoom-lbl">16 bars</span>
+      <button class="btn small" id="zoom-in" aria-label="Show fewer bars">+</button>
+    </div>
+  </section>
+
+  <main id="main">
+
+    <!-- ============ deck A ============ -->
+    <section class="deck" id="deck-a" data-deck="a">
+      <div class="deck-head">
+        <div class="art" id="art-a"><img alt="" hidden /><span class="art-tile">A</span></div>
+        <div class="names">
+          <div class="title" id="title-a">Empty</div>
+          <div class="artist" id="artist-a"></div>
+          <div class="badges">
+            <span class="badge" id="master-a">Master</span>
+            <span class="badge" id="keylock-a">Key lock</span>
+          </div>
+        </div>
+      </div>
+      <div class="nums">
+        <div><span class="num" id="bpm-a">--</span><span class="cap">BPM <b class="tempo" id="tempo-a"></b></span></div>
+        <div><span class="num" id="key-a">--</span><span class="cap">Key</span></div>
+        <div><span class="num" id="left-a">-:--</span><span class="cap">Left</span></div>
+      </div>
+      <div class="deck-foot">
+        <div class="phrase" id="phrase-a" aria-label="Bar in the 8-bar phrase">
+          <span class="num" id="bar-a">-/8</span>
+          <div class="cells"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="energy" id="energy-a" aria-label="Energy"></div>
+      </div>
+      <div class="takeover-ctl" id="ctl-a" hidden>
+        <button class="btn" id="play-a">Play</button>
+        <button class="btn" id="cuept-a">Cue</button>
+        <label class="fader">Level <input type="range" id="fader-a" min="0" max="1" step="0.01" value="1" /></label>
+      </div>
+    </section>
+
+    <!-- ============ the mixer, as the AI is moving it ============ -->
+    <section id="mixer" aria-label="Mixer">
+      <div class="strip" data-deck="a" aria-label="Channel A">
+        <span class="strip-id">A</span>
+        <div class="knobs">
+        <div class="knob" id="k-high-a"><i></i><span>Hi</span></div>
+        <div class="knob" id="k-mid-a"><i></i><span>Mid</span></div>
+        <div class="knob" id="k-low-a"><i></i><span>Low</span></div>
+        <div class="knob filter" id="k-filter-a"><i></i><span>Filter</span></div>
+        </div>
+        <div class="vfader" id="vf-a" aria-label="Channel A fader"><i></i></div>
+        <div class="meter" id="meter-a" aria-label="Channel A level"><i class="fill"></i><i class="hold"></i></div>
+      </div>
+      <div class="master-strip">
+        <div class="meter" id="meter-m" aria-label="Master level"><i class="fill"></i><i class="hold"></i></div>
+        <span class="badge" id="limit">Limit</span>
+        <span class="cap">Master</span>
+      </div>
+      <div class="strip" data-deck="b" aria-label="Channel B">
+        <span class="strip-id">B</span>
+        <div class="knobs">
+        <div class="knob" id="k-high-b"><i></i><span>Hi</span></div>
+        <div class="knob" id="k-mid-b"><i></i><span>Mid</span></div>
+        <div class="knob" id="k-low-b"><i></i><span>Low</span></div>
+        <div class="knob filter" id="k-filter-b"><i></i><span>Filter</span></div>
+        </div>
+        <div class="vfader" id="vf-b" aria-label="Channel B fader"><i></i></div>
+        <div class="meter" id="meter-b" aria-label="Channel B level"><i class="fill"></i><i class="hold"></i></div>
+      </div>
+    </section>
+
+    <!-- ============ deck B ============ -->
+    <section class="deck" id="deck-b" data-deck="b">
+      <div class="deck-head">
+        <div class="art" id="art-b"><img alt="" hidden /><span class="art-tile">B</span></div>
+        <div class="names">
+          <div class="title" id="title-b">Empty</div>
+          <div class="artist" id="artist-b"></div>
+          <div class="badges">
+            <span class="badge" id="master-b">Master</span>
+            <span class="badge" id="keylock-b">Key lock</span>
+          </div>
+        </div>
+      </div>
+      <div class="nums">
+        <div><span class="num" id="bpm-b">--</span><span class="cap">BPM <b class="tempo" id="tempo-b"></b></span></div>
+        <div><span class="num" id="key-b">--</span><span class="cap">Key</span></div>
+        <div><span class="num" id="left-b">-:--</span><span class="cap">Left</span></div>
+      </div>
+      <div class="deck-foot">
+        <div class="phrase" id="phrase-b" aria-label="Bar in the 8-bar phrase">
+          <span class="num" id="bar-b">-/8</span>
+          <div class="cells"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="energy" id="energy-b" aria-label="Energy"></div>
+      </div>
+      <div class="takeover-ctl" id="ctl-b" hidden>
+        <button class="btn" id="play-b">Play</button>
+        <button class="btn" id="cuept-b">Cue</button>
+        <label class="fader">Level <input type="range" id="fader-b" min="0" max="1" step="0.01" value="1" /></label>
+      </div>
+    </section>
+
+    <!-- ============ PANIC: the biggest thing on the screen ============ -->
+    <div id="panic-col">
+      <button class="panic" id="btn-panic">PANIC<small>Hold this track</small></button>
+      <div class="panic-small">
+        <button class="btn small" id="btn-cut">Cut</button>
+        <button class="btn small" id="btn-stop">Stop</button>
+      </div>
+    </div>
+
+    <!-- ============ the AI's next move ============ -->
+    <section id="center">
+      <div id="timeline">
+        <div id="held" class="held" hidden>
+          <span id="held-text">AI held</span>
+          <button class="btn" id="btn-resume-auto">Resume AI</button>
+        </div>
+        <div class="next">
+          <span class="next-cap">Next</span>
+          <span class="next-title" id="next-title">Picking the next track</span>
+          <span class="next-meta" id="next-meta"></span>
+        </div>
+        <div class="when">
+          <span class="count" id="count">--:--</span>
+          <div class="when-side">
+            <span class="technique" id="technique"></span>
+            <span class="when-sub" id="when-sub"></span>
+          </div>
+        </div>
+        <div class="ribbon" id="ribbon">
+          <div class="lane out" id="lane-out"></div>
+          <div class="lane in" id="lane-in"></div>
+          <div class="ticks" id="ticks"></div>
+        </div>
+      </div>
+
+      <div id="overrides">
+        <button class="btn big" id="btn-lock" aria-pressed="false">Lock track</button>
+        <button class="btn big" id="btn-skip">Skip next</button>
+        <button class="btn big" id="btn-redo">Redo mix</button>
+        <button class="btn big deck-a" id="take-a" aria-pressed="false">Take over A</button>
+        <button class="btn big deck-b" id="take-b" aria-pressed="false">Take over B</button>
+      </div>
+    </section>
+
+    <!-- ============ the library, always on screen ============ -->
+    <aside id="library">
+      <div class="lib-next">
+        <span class="cap">Up next</span>
+        <ol id="queue-list" class="rows"></ol>
+        <span class="cap">AI plan</span>
+        <ol id="plan-list" class="plan"></ol>
+      </div>
+      <input id="lib-filter" type="search" placeholder="Find a track" autocomplete="off" />
+      <div class="lib-cols" aria-hidden="true"><span>Track</span><span>BPM</span><span>Key</span><span></span></div>
+      <ol id="lib-rows" class="rows"></ol>
+    </aside>
+  </main>
+
+  <!-- Talk to the AI. Its reply is one line of status, not a chat log. -->
+  <footer id="command">
+    <div class="chips">
+      <!-- Answered without the model (ui_server._quick and the `go` override). -->
+      <button class="chip">Raise energy</button>
+      <button class="chip">Bring it down</button>
+      <button class="chip">Vocal next</button>
+      <button class="chip" data-cmd="go">Mix now</button>
+    </div>
+    <form id="cmd-form">
+      <input id="cmd" autocomplete="off" placeholder="Tell the AI what you want" />
+      <button class="btn" type="submit">Send</button>
+    </form>
+    <div class="statusline">
+      <span id="s-llm" class="llm">Model --</span>
+      <span id="status" aria-live="polite">Connecting</span>
+    </div>
+  </footer>
 </div>
 
-<main id="board">
-
-  <!-- ============================ DECK A ============================ -->
-  <section class="deck" id="deck-a" data-deck="a">
-    <div class="deck-head">
-      <span class="badge" id="badge-a">-</span>
-      <span class="title" id="title-a">no track loaded</span>
-    </div>
-
-    <div class="wave-wrap"><canvas class="wave" id="wave-a"
-      title="Drag the triangle at bar 1 to move the grid"></canvas></div>
-    <div class="wzoom" title="Zoom: whole track down to one bar (or scroll on the waveform)">
-      <button class="btn pf" id="wz-out-a">&minus;</button>
-      <span class="num" id="wz-lbl-a">full</span>
-      <button class="btn pf" id="wz-in-a">+</button>
-    </div>
-    <div class="gridctl" id="gridctl-a"></div>
-
-    <div class="deck-body">
-      <canvas class="platter" id="platter-a" width="200" height="200"></canvas>
-      <div class="readout">
-        <div class="row"><span class="lbl">BPM</span
-          ><span class="num big" id="bpm-a">---.-</span></div>
-        <div class="row"><span class="lbl">STRETCH</span
-          ><span class="num" id="stretch-a">--</span></div>
-        <div class="row"><span class="lbl">KEY</span
-          ><span class="num" id="key-a">--</span></div>
-        <div class="row"><span class="lbl">ELAPSED</span
-          ><span class="num" id="elapsed-a">-:--</span></div>
-        <div class="row"><span class="lbl">REMAIN</span
-          ><span class="num warnable" id="remain-a">-:--</span></div>
-      </div>
-    </div>
-
-    <div class="pending" id="pending-a" hidden></div>
-
-    <div class="hotcues" id="hotcues-a"></div>
-    <!-- Loops, rolls, beat jump, pitch fader and sync. Built by app.js. -->
-    <div class="perf" id="perf-a"></div>
-
-    <div class="transport">
-      <button class="btn play" id="play-a">PLAY</button>
-      <button class="btn cue" id="cuept-a">CUE</button>
-      <button class="btn keylock on" id="keylock-a"
-              title="Key lock: original pitch at any tempo">KEY</button>
-      <span class="sync" id="sync-a">SYNC</span>
-    </div>
-    <div class="droplight"></div>
-  </section>
-
-  <!-- ============================ MIXER ============================= -->
-  <section id="mixer">
-    <div id="masterbar">
-      <div class="row"><span class="lbl">MASTER</span
-        ><span class="num big" id="master-bpm">---.-</span></div>
-      <div class="row"><span class="lbl">KEYS</span
-        ><span class="num" id="key-compat">--</span></div>
-      <div class="row"><span class="lbl">PEAK</span
-        ><span class="num" id="s-peak">--</span></div>
-      <div class="row"><span class="lbl">DRIFT</span
-        ><span class="num" id="s-drift">--</span></div>
-      <div class="row"><span class="lbl">MODEL</span
-        ><span class="num" id="s-llm"><i class="dot"></i>--</span></div>
-    </div>
-
-    <div id="upnext">
-      <span class="lbl">Up next</span>
-      <div id="queue-list"></div>
-    </div>
-
-    <div id="cuebox">
-      <span class="lbl">Cue queue</span>
-      <div id="cue-list"></div>
-      <span class="lbl">Suggestions</span>
-      <div id="suggest-list"></div>
-    </div>
-
-    <div id="transbox">
-      <span class="lbl">Transition</span>
-      <div class="tstyle" id="trans-style">-</div>
-      <div class="trule" id="trans-rule"></div>
-      <div class="tdiv" id="trans-diversity"></div>
-      <!-- Filled from the server's style list on the first state update, so a
-           new style never needs a second copy of its name here. -->
-      <select id="style-pick" title="Transition style for the next blend">
-        <option value="auto">auto (rules decide)</option>
-      </select>
-      <!-- The operator's verdict on the transition that just played. It is
-           the only signal in the program about how a mix actually sounded;
-           everything else is measured. -->
-      <button id="btn-worked" class="btn small" title="That transition worked">
-        THAT WORKED
-      </button>
-      <button id="btn-didnt" class="btn small" title="That transition did not work">
-        THAT DIDN'T
-      </button>
-      <span id="feedback-note" class="tdiv"></span>
-      <!-- Set arc. Also filled from the server's list. -->
-      <select id="phase-pick" title="Set phase: what intensity the next picks aim for">
-        <option value="auto">phase: auto</option>
-      </select>
-
-    </div>
-
-    <div id="strips">
-      <div class="strip" data-deck="a">
-        <div class="striphead" id="striphead-a">A</div>
-        <div class="eqs">
-          <label class="eq"><span>HI</span
-            ><input type="range" id="eq-a-high" min="0" max="2" step="0.01" value="1" orient="vertical" /></label>
-          <label class="eq"><span>MID</span
-            ><input type="range" id="eq-a-mid" min="0" max="2" step="0.01" value="1" orient="vertical" /></label>
-          <label class="eq"><span>LOW</span
-            ><input type="range" id="eq-a-low" min="0" max="2" step="0.01" value="1" orient="vertical" /></label>
-        </div>
-        <label class="filt" title="Filter: left low-pass, right high-pass, centre off. Double-click to reset."
-          ><span>FILTER <b id="filt-a-val">OFF</b></span
-          ><input type="range" id="filt-a" min="-1" max="1" step="0.01" value="0" /></label>
-        <div class="faderbox">
-          <canvas class="meter" id="meter-a" width="14" height="150"></canvas>
-          <input type="range" class="fader" id="fader-a" min="0" max="1" step="0.01" value="1" orient="vertical"
-                 title="Deck A channel level" />
-        </div>
-      </div>
-
-      <div class="strip" data-deck="b">
-        <div class="striphead" id="striphead-b">B</div>
-        <div class="eqs">
-          <label class="eq"><span>HI</span
-            ><input type="range" id="eq-b-high" min="0" max="2" step="0.01" value="1" orient="vertical" /></label>
-          <label class="eq"><span>MID</span
-            ><input type="range" id="eq-b-mid" min="0" max="2" step="0.01" value="1" orient="vertical" /></label>
-          <label class="eq"><span>LOW</span
-            ><input type="range" id="eq-b-low" min="0" max="2" step="0.01" value="1" orient="vertical" /></label>
-        </div>
-        <label class="filt" title="Filter: left low-pass, right high-pass, centre off. Double-click to reset."
-          ><span>FILTER <b id="filt-b-val">OFF</b></span
-          ><input type="range" id="filt-b" min="-1" max="1" step="0.01" value="0" /></label>
-        <div class="faderbox">
-          <canvas class="meter" id="meter-b" width="14" height="150"></canvas>
-          <input type="range" class="fader" id="fader-b" min="0" max="1" step="0.01" value="1" orient="vertical"
-                 title="Deck B channel level" />
-        </div>
-      </div>
-    </div>
-
-    <div id="xfbox">
-      <div class="xflabels"><span>A</span><span>B</span></div>
-      <input type="range" id="xfader" min="0" max="1" step="0.01" value="0"
-             title="Crossfader (equal power)" />
-    </div>
-
-    <div id="overrides">
-      <button class="btn small" id="btn-freeze">FREEZE</button>
-      <button class="btn small" id="btn-go">GO</button>
-      <button class="btn small" id="btn-cue-a">CUE A</button>
-      <button class="btn small" id="btn-cue-b">CUE B</button>
-      <button class="btn small on" id="btn-quantize"
-              title="Quantize: snap loops and jumps to the beat grid">QUANT</button>
-    </div>
-
-
-    <div id="panics">
-      <button class="btn panic cut" id="btn-cut">CUT</button>
-      <button class="btn panic kill" id="btn-kill">KILL BASS</button>
-      <button class="btn panic stop" id="btn-stop">STOP</button>
-    </div>
-  </section>
-
-  <!-- ============================ DECK B ============================ -->
-  <section class="deck" id="deck-b" data-deck="b">
-    <div class="deck-head">
-      <span class="badge" id="badge-b">-</span>
-      <span class="title" id="title-b">no track loaded</span>
-    </div>
-
-    <div class="wave-wrap"><canvas class="wave" id="wave-b"
-      title="Drag the triangle at bar 1 to move the grid"></canvas></div>
-    <div class="wzoom" title="Zoom: whole track down to one bar (or scroll on the waveform)">
-      <button class="btn pf" id="wz-out-b">&minus;</button>
-      <span class="num" id="wz-lbl-b">full</span>
-      <button class="btn pf" id="wz-in-b">+</button>
-    </div>
-    <div class="gridctl" id="gridctl-b"></div>
-
-    <div class="deck-body">
-      <canvas class="platter" id="platter-b" width="200" height="200"></canvas>
-      <div class="readout">
-        <div class="row"><span class="lbl">BPM</span
-          ><span class="num big" id="bpm-b">---.-</span></div>
-        <div class="row"><span class="lbl">STRETCH</span
-          ><span class="num" id="stretch-b">--</span></div>
-        <div class="row"><span class="lbl">KEY</span
-          ><span class="num" id="key-b">--</span></div>
-        <div class="row"><span class="lbl">ELAPSED</span
-          ><span class="num" id="elapsed-b">-:--</span></div>
-        <div class="row"><span class="lbl">REMAIN</span
-          ><span class="num warnable" id="remain-b">-:--</span></div>
-      </div>
-    </div>
-
-    <div class="pending" id="pending-b" hidden></div>
-
-    <div class="hotcues" id="hotcues-b"></div>
-    <div class="perf" id="perf-b"></div>
-
-    <div class="transport">
-      <button class="btn play" id="play-b">PLAY</button>
-      <button class="btn cue" id="cuept-b">CUE</button>
-      <button class="btn keylock on" id="keylock-b"
-              title="Key lock: original pitch at any tempo">KEY</button>
-      <span class="sync" id="sync-b">SYNC</span>
-    </div>
-    <div class="droplight"></div>
-  </section>
-</main>
-
-<!-- ============================ BOTTOM ============================== -->
-<section id="bottom">
-  <div id="library" class="panel">
-    <div class="panelhead">
-      <button class="btn small" id="lib-toggle">LIBRARY</button>
-      <input id="lib-filter" type="text" placeholder="filter..." autocomplete="off" />
-      <button class="btn small sort" id="sort-title" data-key="title">TITLE</button>
-      <button class="btn small sort" id="sort-bpm" data-key="bpm">BPM</button>
-      <button class="btn small sort" id="sort-key" data-key="camelot">KEY</button>
-      <span class="count" id="lib-count"></span>
-    </div>
-    <div id="lib-rows"></div>
-  </div>
-
-  <!-- The preview: what the next transition measured when it was rendered in
-       the pre-roll, and what that changed. Down here rather than in the mixer
-       column, which has no height to spare: there it took 145 px out of the
-       channel strips, the one row that flexes. -->
-  <div id="previewbox" class="panel">
-    <div class="panelhead">
-      <span class="lbl">PREVIEW</span>
-      <span class="pstate" id="prev-status">-</span>
-      <span class="num" id="prev-time"></span>
-    </div>
-    <div id="prev-body">
-      <div class="pmeas" id="prev-meas"></div>
-      <div class="pdiff" id="prev-diff"></div>
-    </div>
-    <!-- The set at a glance: what the room got bar by bar, where the plan is
-         going, what autonomous selection will not touch, and the last line
-         the chat could not understand. -->
-    <div id="set-body">
-      <div id="overrides2">
-        <button class="btn small" id="btn-mode"
-                title="Autonomous, or co-pilot: the AI proposes and you say GO">AUTO</button>
-        <button class="btn small" id="btn-mc"
-                title="MC on the mic: dip the music 12 dB and hold the blend">MC</button>
-        <button class="btn small" id="btn-why"
-                title="Why: the last decisions, read back from the log">WHY</button>
-      </div>
-      <div class="srow"><span class="lbl">ENERGY</span><span class="spark" id="energy-spark">-</span></div>
-      <div class="srow"><span class="lbl">PLAN</span><span id="plan-list">-</span></div>
-      <div class="srow"><span class="lbl">QUARANTINE</span><span id="quarantine-list">-</span></div>
-      <div class="srow warn" id="parse-fail"></div>
-    </div>
-  </div>
-
-  <div id="chat" class="panel">
-    <div class="panelhead"><span class="lbl">CHAT</span></div>
-    <div id="log"></div>
-    <form id="entry" autocomplete="off">
-      <input id="input" type="text" placeholder="give me something harder" />
-      <button class="btn small" type="submit">Send</button>
-    </form>
-  </div>
-</section>
-
 <script src="/static/wavemath.js"></script>
-<script src="/static/dragmath.js"></script>
 <script src="/static/app.js"></script>
+</body>
+</html>

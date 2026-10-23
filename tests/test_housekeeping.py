@@ -312,21 +312,19 @@ def test_the_array_cache_is_at_least_60_percent_smaller_than_v5_json(tmp_path):
     assert after <= before * 0.40, f"v5 {before} bytes, v6 {after} bytes"
 
 
-def test_a_v5_sidecar_is_upgraded_in_place_without_audio(tmp_path, monkeypatch):
+def test_a_v5_sidecar_is_stale_since_v11_and_never_rewritten(tmp_path, monkeypatch):
+    """It used to be upgraded in place; its per-beat features are a beat late
+    (Phase 7a D20), so loading leaves it alone and `analyze` re-measures it."""
     ta = _realistic_analysis(tmp_path)
     cache = tmp_path / "cache"
     cache.mkdir()
-    (cache / f"{ta.track_id}.json").write_text(_v5_text(ta), encoding="utf-8")
+    text = _v5_text(ta)
+    (cache / f"{ta.track_id}.json").write_text(text, encoding="utf-8")
     monkeypatch.setattr(an, "analyze_file", lambda *a, **k: pytest.fail("audio was read"))
 
-    crate = an.load_crate(cache)
-    assert len(crate) == 1
-    assert (cache / f"{ta.track_id}.npz").exists()
-    rewritten = json.loads((cache / f"{ta.track_id}.json").read_text(encoding="utf-8"))
-    assert rewritten["analysis_version"] == an.ANALYSIS_VERSION
-    assert "beats" not in rewritten
-    assert crate[0].bpm == ta.bpm
-    assert np.allclose(crate[0].beats, ta.beats, atol=1e-4)
+    assert an.load_crate(cache) == []
+    assert not (cache / f"{ta.track_id}.npz").exists()
+    assert (cache / f"{ta.track_id}.json").read_text(encoding="utf-8") == text
 
 
 def test_an_array_file_at_the_wrong_version_is_not_read(tmp_path):

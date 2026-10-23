@@ -421,7 +421,15 @@ def test_a_ride_does_not_outlive_the_deck_it_was_riding(riding_session):
             break
 
     assert s.live_deck != "a", "the transition never finished"
-    assert not s._ride_steps, "the old ride is still pending"
+    # What may be pending now is the glide of the deck that took over -- which
+    # this test used to see as "the old ride" only because the hand-over
+    # cancelled that glide too (fixed in Phase 6b). Nothing may still ride "a".
+    assert not s._ride_steps or s._ride_deck == s.live_deck, "the old ride is still pending"
+    assert not [
+        c for c in s.scheduler.pending()
+        if getattr(c, "origin", "") in ("tempo_ride", "master_glide")
+        and getattr(c, "deck", None) == "a"
+    ], "a step still rides the deck that stopped"
     assert not [
         c for c in s.scheduler.pending()
         if getattr(c, "origin", "") == "tempo_ride"
@@ -439,3 +447,39 @@ def test_the_ride_is_measured_at_the_speed_it_will_be_running(riding_session):
     for event in scheduled:
         bars = float(event["action"].split(" over ")[1].split(" bars")[0])
         assert bars <= 2.0, f"rode {bars} bars into a blend"
+
+
+# --- Phase 7a step 4d: a gap left open at the stretch limit is cut, not blended ----------
+
+
+def _unclosed_ride(riding_session, monkeypatch, gap: float):
+    s = riding_session
+    seek_near_mix_out(s, bars_before=40.0)
+    s.cue_next()
+    drive(s.engine, 2)
+    live = s.engine.deck(s.live_deck)
+    # Where the clock will be when the blend starts (after any ride in flight).
+    master = s._planned_master_bpm() or live.track.analysis.bpm * live.rate
+    incoming = s._cued.analysis
+    # The incoming track sits `gap` above the master; the ride that should have
+    # closed the part beyond the stretch limit did not happen.
+    object.__setattr__(incoming, "bpm", master * (1.0 + gap))
+    monkeypatch.setattr(s, "tempo_path_to", lambda _a: selector.TempoPath(
+        "ride", 1.0, 1.0 - config.MAX_STRETCH_RATIO, 0.0, gap * 100, 0))
+    return s
+
+
+def test_a_gap_the_ride_left_open_is_cut_not_blended_out_of_step(riding_session, monkeypatch):
+    """San Frandisco (2026-09-28 probe): matched at the 8% cap against a 9.3%
+    gap, it blended 1.4% out of step and was hard-resynced every bar."""
+    s = _unclosed_ride(riding_session, monkeypatch, gap=0.093)
+    assert s.arm_transition() is not None
+    assert s.last_transition_choice[0] == "cut"
+    armed = [e for e in log_events(s) if e["event"] == "transition_armed"][-1]
+    assert "stretch limit" in (armed.get("style_rule") or "")
+
+
+def test_a_gap_inside_the_stretch_limit_still_blends(riding_session, monkeypatch):
+    s = _unclosed_ride(riding_session, monkeypatch, gap=0.05)
+    assert s.arm_transition() is not None
+    assert s.last_transition_choice[0] != "cut"

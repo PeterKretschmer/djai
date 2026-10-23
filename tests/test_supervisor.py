@@ -303,14 +303,35 @@ def test_baseline_aligns_bars_to_the_master_deck_not_the_free_counter(rig):
     assert not entries, f"unexpected drift events: {entries}"
 
 
-def test_a_deck_entering_off_the_bar_grid_is_detected(rig):
+def test_a_deck_entering_a_whole_beat_off_the_bar_is_held_there(rig):
+    """session_20261014_200847: drop alignment (7a D18) put deck B's bar
+    lines 1-2 beats off deck A's on purpose; a bar-rounded baseline read that
+    as +472 / +952 ms of drift and jumped deck B mid-blend."""
+    engine, scheduler, supervisor, track_a, track_b = rig
+    a, b = track_a.analysis, track_b.analysis
+
+    bar_a = phrase.bar_at_frame(a, engine.deck_a.position)
+    engine.deck_b.position = phrase.frame_at_bar(b, bar_a + 8.25)  # one beat
+    engine.deck_b.playing = True
+    drive(engine, 1)
+
+    supervisor.check_drift()
+    scheduler.cancel_all()
+    supervisor.check_drift()
+
+    assert supervisor.interventions == 0
+    entries = [e for e in read_log(supervisor) if e["event"].startswith("drift_")]
+    assert not entries, f"unexpected drift events: {entries}"
+
+
+def test_a_deck_entering_between_beats_is_detected(rig):
     """The flip side: real misalignment must still be caught and corrected."""
     engine, scheduler, supervisor, track_a, track_b = rig
     a, b = track_a.analysis, track_b.analysis
 
     bar_a = phrase.bar_at_frame(a, engine.deck_a.position)
-    # A quarter of a bar out -- one beat, unmistakably wrong.
-    engine.deck_b.position = phrase.frame_at_bar(b, bar_a + 8.25)
+    # 0.3 of a beat out, like Levels' cues against its corrected grid.
+    engine.deck_b.position = phrase.frame_at_bar(b, bar_a + 8.0 + 0.3 / 4)
     engine.deck_b.playing = True
     drive(engine, 1)
 
@@ -320,9 +341,9 @@ def test_a_deck_entering_off_the_bar_grid_is_detected(rig):
 
     assert supervisor.interventions >= 1
     entries = [e for e in read_log(supervisor) if e["event"].startswith("drift_")]
-    assert entries, "a one-beat misalignment should be reported"
-    # One beat at 120 BPM is 500 ms.
-    assert abs(entries[-1]["drift_ms"]) == pytest.approx(500.0, rel=0.1)
+    assert entries, "a 0.3-beat misalignment should be reported"
+    # 0.3 of a beat at 120 BPM is 150 ms.
+    assert abs(entries[-1]["drift_ms"]) == pytest.approx(150.0, rel=0.1)
 
 
 def test_resync_uses_one_consistent_clock_snapshot(rig):
@@ -369,6 +390,14 @@ def test_validator_rejects_an_out_of_range_rate(rig):
         LoadTrack(deck="b", track=track_b, rate=1.5, origin="llm")
     )
     assert rejection is not None and "stretch range" in rejection.reason
+
+
+def test_validator_accepts_a_rate_clamped_to_the_stretch_limit(rig):
+    """session_20261021_140206: arm_transition clamps to exactly 1.08 and
+    abs(1.08 - 1.0) is 0.08000000000000007; 309 loads were refused."""
+    engine, scheduler, supervisor, track_a, track_b = rig
+    for rate in (min(1.2, 1.0 + 0.08), max(0.8, 1.0 - 0.08)):
+        assert supervisor.validate(LoadTrack(deck="b", track=track_b, rate=rate)) is None
 
 
 def test_validator_rejects_loading_onto_a_deck_mid_transition(rig):

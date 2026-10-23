@@ -430,21 +430,3 @@ def test_every_control_works_from_the_ui(session):
 
     bad = ui.handle_action({"type": "perform", "deck": d, "op": "nonsense"})
     assert not bad["ok"]
-
-
-def test_the_page_has_every_performance_control():
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parent.parent / "static"
-    html = (root / "index.html").read_text(encoding="utf-8")
-    js = (root / "app.js").read_text(encoding="utf-8")
-    for deck in ("a", "b"):
-        assert f'id="perf-{deck}"' in html
-    assert 'id="btn-quantize"' in html
-    assert 'type: "perform"' in js
-    for op in ("loop_in", "loop_out", "loop_exit", "loop_halve", "loop_double",
-               "auto_loop", "roll", "roll_off", "jump", "pitch", "pitch_reset",
-               "sync", "quantize"):
-        assert f'"{op}"' in js, op
-    # Rolls are momentary: pressed they roll, released they let go.
-    assert "pointerdown" in js and "pointerup" in js

@@ -25,6 +25,7 @@ audio thread; the callback only indexes that table and runs the filter.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import os
 import subprocess
@@ -142,6 +143,22 @@ class LoadedTrack:
     #: playhead without decoding anything.
     source: LoadedTrack | None = None
 
+    #: A ramp render (a glide or ride at original pitch, djai.engine._RampWorker)
+    #: covers only part of the track at a stretch that changes step by step.
+    #: Rows are ``(original frame, buffer frame, stretch)``, one per constant
+    #: stretch, in order; the map between them is continuous. None for a whole
+    #: track at one stretch.
+    segments: np.ndarray | None = None
+    #: The original frame a ramp's buffer runs out at. Unused otherwise.
+    window_end: float = 0.0
+    #: ``segments[:, 0]`` as a tuple, so the audio thread finds a segment with
+    #: ``bisect`` -- ``np.searchsorted`` on the strided column copies it.
+    seg_frames: tuple = ()
+    #: Pitch this audio was rendered at, as a frequency ratio: 1.0 is the
+    #: track's own key. A key-shifted deck's renders carry their shift, and a
+    #: stem mix rendered for that deck is given the same one.
+    pitch_scale: float = 1.0
+
     @property
     def n_frames(self) -> int:
         """Frames in the buffer we hold."""
@@ -150,11 +167,22 @@ class LoadedTrack:
     @property
     def source_frames(self) -> float:
         """Length in ORIGINAL track frames, which is what positions count in."""
+        if self.segments is not None and self.source is not None:
+            return self.source.source_frames
         return self.audio.shape[0] * self.stretch_rate
+
+    def buffer_pos(self, position: float) -> tuple[float, float]:
+        """``(buffer frame, stretch)`` at an ORIGINAL-frame position. Scalar; no allocation."""
+        segs = self.segments
+        if segs is None:
+            s = self.stretch_rate
+            return (position / s if s != 1.0 else position), s
+        k = min(max(bisect.bisect_right(self.seg_frames, position) - 1, 0), segs.shape[0] - 1)
+        return float(segs[k, 1] + (position - segs[k, 0]) / segs[k, 2]), float(segs[k, 2])
 
     @property
     def is_stretched(self) -> bool:
-        return self.stretch_rate != 1.0
+        return self.stretch_rate != 1.0 or self.segments is not None
 
     @property
     def title(self) -> str:
@@ -335,6 +363,108 @@ def time_stretch(track: LoadedTrack, rate: float) -> LoadedTrack:
     )
 
 
+def ramps_available() -> bool:
+    """Is Rubber Band's real-time engine (the ``keylock`` extra) installed?"""
+    import importlib.util
+
+    return importlib.util.find_spec("pylibrb") is not None
+
+
+#: Input frames handed to the real-time stretcher per call.
+_RAMP_CHUNK: int = 1024
+
+
+def render_ramp(
+    source: LoadedTrack,
+    start: int,
+    start_rate: float,
+    steps: list[tuple[int, float]],
+    end: int,
+    pitch_scale: float = 1.0,
+) -> LoadedTrack:
+    """Render ``source`` from original frame ``start`` to ``end`` at original
+    pitch, with the tempo stepping to each ``(frame, rate)`` in ``steps``.
+
+    ``pitch_scale`` transposes the render as well, as a frequency ratio (a
+    key-shifted deck, or a stem mix rendered to match one). With no steps the
+    whole window plays at ``start_rate``.
+
+    THREADING CONTEXT: **worker thread only** (seconds of CPU: 0.06-0.09 s per
+    second of audio, measured in scratch/phase6b). Rubber Band's R3 engine in
+    real-time mode, fed in chunks with the ratio changed at each step's frame,
+    which is how a glide or ride sounds when a pitch fader moves under key lock.
+
+    The segment map is the ideal one -- each step's original frames divided by
+    its rate -- and the render's start delay is trimmed so the buffer lines up
+    with it. Measured against the render itself: every beat within 1.77 ms,
+    pitch within 5 cents in 610 of 611 50 ms windows (worst 7.5).
+
+    Raises :class:`StretchError` on any failure; the caller resamples instead.
+    """
+    try:
+        import pylibrb as rb
+    except ImportError as exc:
+        raise StretchError("pylibrb is not installed (the keylock extra)") from exc
+    rates = [start_rate] + [r for _, r in steps]
+    if any(not np.isfinite(r) or abs(r - 1.0) > config.MAX_STRETCH_RATIO + 1e-9 for r in rates):
+        raise StretchError(f"ramp rates out of range: {rates}")
+    audio = source.audio
+    end = min(int(end), audio.shape[0] - 2)
+    start = int(start)
+    if not (0 <= start < end) or any(not (start < f <= end) for f, _ in steps):
+        raise StretchError(f"ramp frames out of order: {start}..{end}, steps {steps}")
+    try:
+        options = rb.Option.PROCESS_REALTIME | rb.Option.ENGINE_FINER
+        if pitch_scale != 1.0:
+            # A transposed voice keeps its own formants: shifted with the pitch,
+            # a singer a semitone down sounds slowed and "a bit off" once the
+            # blend is over and it plays alone (operator, 7a step 8 ear check).
+            options |= rb.Option.FORMANT_PRESERVED
+        s = rb.RubberBandStretcher(
+            SAMPLE_RATE, CHANNELS, options, 1.0 / start_rate, float(pitch_scale),
+        )
+        s.set_max_process_size(_RAMP_CHUNK)
+        pad = int(s.get_preferred_start_pad())
+        drop = int(s.get_start_delay())
+        if pad:
+            s.process(np.zeros((CHANNELS, pad), dtype=np.float32))
+        pending = list(steps)
+        rate = start_rate
+        outs = []
+        a = start
+        while a < end:
+            while pending and a >= pending[0][0]:
+                rate = pending.pop(0)[1]
+            # A chunk ends at the next step, so each rate change lands on the
+            # exact frame the segment map assumes, not up to a chunk late.
+            b = min(end, a + _RAMP_CHUNK, pending[0][0] if pending else end)
+            s.time_ratio = 1.0 / rate
+            s.process(np.ascontiguousarray(audio[a:b].T), final=b >= end)
+            got = s.retrieve_available()
+            if got.size:
+                outs.append(got)
+            a = b
+        body = np.concatenate(outs, axis=1)[:, drop:].T
+    except Exception as exc:
+        raise StretchError(f"ramp render failed: {type(exc).__name__}: {exc}") from exc
+    out = np.zeros((body.shape[0] + 2, CHANNELS), dtype=DTYPE)
+    out[:body.shape[0]] = body
+    rows = [(float(start), 0.0, float(start_rate))]
+    buf, prev, prev_rate = 0.0, float(start), float(start_rate)
+    for frame, r in steps:
+        buf += (frame - prev) / prev_rate
+        rows.append((float(frame), buf, float(r)))
+        prev, prev_rate = float(frame), float(r)
+    covered = prev + (body.shape[0] - buf) * prev_rate
+    return LoadedTrack(
+        analysis=source.analysis, audio=out, stretch_rate=float(start_rate),
+        source=source, segments=np.array(rows, dtype=np.float64),
+        window_end=float(min(covered, end)),
+        seg_frames=tuple(r[0] for r in rows),
+        pitch_scale=float(pitch_scale),
+    )
+
+
 def _lr4(cutoff: float, btype: str) -> np.ndarray:
     """A Linkwitz-Riley 4th-order section: one Butterworth-2 stage, cascaded."""
     stage = butter(EQ_ORDER, cutoff, btype=btype, fs=SAMPLE_RATE, output="sos")
@@ -477,6 +607,10 @@ class Deck:
         #: length means no loop. Set as one pair so the audio thread cannot
         #: observe a half-updated region.
         self._loop: tuple[float, float] = (0.0, 0.0)
+        #: Where a deck on a ramp render goes when it leaves the ramp: a ride's
+        #: full-track copy at its final rate, once the engine has one. Set by the
+        #: engine on the audio thread; None means back to the source.
+        self.ramp_exit: LoadedTrack | None = None
 
         #: How many master beats this deck counts per beat of its own: 1 for a
         #: straight mix, 2 when it is playing half-time under the master, 0.5
@@ -535,6 +669,10 @@ class Deck:
         #: The rate this deck's track was loaded at: the rate a stretch is made
         #: for, as opposed to `rate`, which drift correction nudges.
         self.load_rate: float = 1.0
+        #: The key this deck plays in, as a frequency ratio: 1.0 is the
+        #: track's own key; 2**(1/12) a semitone up (a key-shift, 7a step 8).
+        #: Every render made for this deck carries it.
+        self.pitch_scale: float = 1.0
         #: The operator moved this deck's pitch fader. Drift correction leaves
         #: such a deck alone until it is synced or a new track loads.
         self.manual_pitch: bool = False
@@ -562,6 +700,10 @@ class Deck:
         #: reads from next (buffer units). 0 when nothing is carried.
         self._seam_rest: int = 0
         self._seam_cont: float = 0.0
+        #: The last block ended exactly on the loop's end, so this block starts
+        #: on the wrap: its first sample is the seam (found by the action fuzz,
+        #: Phase 7a: such a wrap had no crossfade -- a 0.12 full-scale click).
+        self._wrap_at_start: bool = False
 
         # --- loop seam crossfade (preallocated) ---
         self._xf_pos = np.zeros(_LOOP_XFADE, dtype=np.float64)
@@ -644,12 +786,16 @@ class Deck:
     def attach(self, track: LoadedTrack | None, start_frame: int = 0) -> None:
         """Publish a preloaded track to this deck. The decode already happened."""
         self.track = track
+        exit_copy = self.ramp_exit
+        if exit_copy is not None and (track is None or exit_copy.analysis is not track.analysis):
+            self.ramp_exit = None  # belonged to the previous record
         self._cache_grid(track)
         self.position = float(start_frame)
         # A new playhead is a new straight-through timeline.
         self._slip = self.position
         self._exit_pending = False
         self._seam_rest = 0
+        self._wrap_at_start = False
         self.reversing = False
         self.paused = False
         self.ended = track is None
@@ -1103,6 +1249,62 @@ class Deck:
             return out
 
         self._prepare_unit(n)
+        segs = track.segments
+        left_ramp: LoadedTrack | None = None
+        if segs is not None:
+            k = min(max(bisect.bisect_right(track.seg_frames, self.position) - 1, 0),
+                    segs.shape[0] - 1)
+            inside = segs[0, 0] <= self.position < track.window_end
+            # Out before the end fade could touch it: the fade starts
+            # _END_FADE + _END_GUARD buffer frames from the end.
+            margin = max(2 * n, _END_FADE + _END_GUARD + n) * abs(self.rate)
+            # A one-rate window (a stem mix at the deck's tempo) takes the
+            # supervisor's nudges; a glide or ride must match its step.
+            band = (config.WINDOW_RATE_TOLERANCE if segs.shape[0] == 1
+                    else config.STRETCH_DEADBAND)
+            grace = 2.0 * abs(self.rate) * n
+            off_rate = (
+                abs(self.rate - segs[k, 2]) >= band
+                # A step is released up to a block late; two blocks' grace.
+                and self.position - segs[k, 0] > grace
+                # Or lands a moment early: its segment starts just ahead. A
+                # squeezed glide's step 0.34 frames early left the ramp and
+                # played 580 ms off its rate (7a soak).
+                and not (
+                    k + 1 < segs.shape[0]
+                    and abs(self.rate - segs[k + 1, 2]) < band
+                    and segs[k + 1, 0] - self.position <= grace
+                )
+            )
+        if segs is not None and (
+            self._loop[1] > 0.0
+            or self.reversing
+            or off_rate
+            or not (segs[0, 0] <= self.position < track.window_end - margin)
+        ):
+            # A ramp render covers one stretch of the track, forwards, at the
+            # rates it was rendered for. Anything else -- a loop, reverse, a
+            # jump out of it, or simply running off its end -- goes back to a
+            # whole-track buffer: a ride's final copy if the engine has one at
+            # this rate, otherwise the source. swap_audio crossfades.
+            after = self.ramp_exit
+            self.ramp_exit = None
+            if not (
+                after is not None
+                and after.source is track.source
+                and abs(self.rate - after.stretch_rate) < config.STRETCH_DEADBAND
+            ):
+                after = track.source
+            self.swap_audio(after)
+            if not inside:
+                # A jump left the ramp: the ramp has no audio where the deck
+                # landed, so no swap crossfade. The jump's own exit crossfade
+                # carries the continuity -- read from the ramp, which is what
+                # was playing (a stretch's waveform is not the source's).
+                self._swap_from = None
+                left_ramp = track
+            track = self.track
+            segs = None
         data = track.audio
         last = data.shape[0] - 2
 
@@ -1121,9 +1323,8 @@ class Deck:
         # ratio the buffer was stretched at.
         rate = -self.rate if self.reversing else self.rate
         start_position = self.position
-        stretch = track.stretch_rate
+        base, stretch = track.buffer_pos(self.position)
         step = rate / stretch if stretch != 1.0 else rate
-        base = self.position / stretch if stretch != 1.0 else self.position
 
         pos = self._pos[:n]
         np.multiply(self._steps[:n], step, out=pos)
@@ -1131,6 +1332,22 @@ class Deck:
 
         end_pos = self.position + rate * n
         end_base = base + step * n
+        if segs is not None:
+            # A ramp: the stretch changes at the next segment's original frame.
+            # Steps are bars apart, so a block crosses at most one boundary;
+            # from there on it is read with the next segment's map, which
+            # continues exactly where this one ends.
+            k = bisect.bisect_right(track.seg_frames, self.position)
+            if k < segs.shape[0] and end_pos > segs[k, 0] and rate > 0.0:
+                # ceil((boundary - position) / rate), in floor division: the
+                # audio path stays free of the math module (a test guards it).
+                j = min(n, max(0, int(-((self.position - segs[k, 0]) // rate))))
+                stretch = float(segs[k, 2])
+                step = rate / stretch
+                base = float(segs[k, 1] + (self.position - segs[k, 0]) / stretch)
+                np.multiply(self._steps[j:n], step, out=pos[j:n])
+                np.add(pos[j:n], base, out=pos[j:n])
+                end_base = base + step * n
 
         # --- loop ------------------------------------------------------------
         # Applied to the position array itself, so every sample is wrapped
@@ -1156,12 +1373,23 @@ class Deck:
                     # Captured now: `pos` is reused for the interpolation
                     # fraction a few lines below and no longer holds positions.
                     seam_pos0 = float(pos[seam])
+            if seam < 0 and self._wrap_at_start:
+                seam, seam_pos0 = 0, float(pos[0])
+            # A wrap that falls exactly between this block and the next shows
+            # no step inside either block; the next block's first sample is it.
+            # Only from inside the loop: a block that starts outside it (a
+            # loop engaged away from the playhead) has no wrap to carry, and
+            # a false seam crossfades from audio that never played.
+            self._wrap_at_start = (seam < 0 and 0.0 <= base - lo < span
+                                   and end_base - lo >= span)
             end_pos = loop_start + (end_pos - loop_start) % loop_len
             end_base = lo + (end_base - lo) % span
             self._slip += rate * n
         elif self.reversing:
             # Where straight playback would be, for the exit.
             self._slip += self.rate * n
+        if loop_len <= 0.0:
+            self._wrap_at_start = False
 
         np.floor(pos, out=self._floor[:n])
         np.clip(self._floor[:n], 0.0, float(last), out=self._floor[:n])
@@ -1195,21 +1423,29 @@ class Deck:
             # position to the slip position. Same crossfade as a seam, with the
             # audio the loop would have played next as the continuation.
             self._exit_pending = False
-            exit_base = self._exit_pos / stretch if stretch != 1.0 else self._exit_pos
-            self._declick_seam(
-                raw, 0, exit_base, -step if self._exit_flip else step, 0.0,
-                data, last, n,
-            )
+            if left_ramp is not None:
+                exit_base, exit_stretch = left_ramp.buffer_pos(self._exit_pos)
+                exit_step = rate / exit_stretch
+                self._declick_seam(
+                    raw, 0, exit_base, -exit_step if self._exit_flip else exit_step, 0.0,
+                    left_ramp.audio, left_ramp.audio.shape[0] - 2, n,
+                )
+            else:
+                exit_base = track.buffer_pos(self._exit_pos)[0]
+                self._declick_seam(
+                    raw, 0, exit_base, -step if self._exit_flip else step, 0.0,
+                    data, last, n,
+                )
         swapped = self._swap_from
         if swapped is not None:
             # Key lock changed which buffer is under the playhead. Blend in
             # from the one it left, read at the same musical position.
             self._swap_from = None
-            old_stretch = swapped.stretch_rate
+            old_base, old_stretch = swapped.buffer_pos(start_position)
             old_data = swapped.audio
             self._declick_seam(
                 raw, 0,
-                start_position / old_stretch if old_stretch != 1.0 else start_position,
+                old_base,
                 rate / old_stretch if old_stretch != 1.0 else rate,
                 0.0, old_data, old_data.shape[0] - 2, n,
             )

@@ -149,17 +149,9 @@ def test_a_v8_sidecar_upgrades_in_place_without_reading_audio(tmp_path, monkeypa
 
     monkeypatch.setattr(an.librosa, "load", no_audio)
     data, status = an.read_sidecar(path)
-    assert status == "upgraded" and data["analysis_version"] == 9
-    loaded = an.TrackAnalysis.from_dict(data)
-    u.derive(fresh)
-    assert loaded.mix_in_regions == fresh.mix_in_regions
-    assert loaded.embedding == fresh.embedding
-    assert [s["confidence"] for s in loaded.sections] == [s["confidence"] for s in fresh.sections]
-    assert loaded.uncertainty["key"] is None and loaded.uncertainty["vocals"] is None, (
-        "measured from audio only; never invented"
-    )
-    # Rewritten once: the next read is a plain v9 hit.
-    assert an.read_sidecar(path)[1] == "ok"
+    # It used to upgrade in place; since v11 (Phase 7a D20: per-beat features
+    # a beat late) it is stale, and `analyze` re-measures it.
+    assert status == "stale" and data is None
 
 
 @pytest.mark.parametrize("version", [5, 6, 7])
@@ -173,8 +165,8 @@ def test_older_caches_still_load(tmp_path, version):
         raw.update(beats=ta.beats, downbeats=ta.downbeats, beat_rms=ta.beat_rms)
         path.write_text(json.dumps(raw), encoding="utf-8")
     data, status = an.read_sidecar(path)
-    assert status == "upgraded" and data["analysis_version"] == an.ANALYSIS_VERSION
-    assert data["uncertainty"]["sections"] is None  # no sections yet: none claimed
+    # Stale since v11 (Phase 7a D20): re-measured by `analyze`, never upgraded.
+    assert status == "stale" and data is None
 
 
 # --- manual corrections ------------------------------------------------------------------------
@@ -203,7 +195,7 @@ def test_analysis_measures_key_and_vocal_uncertainty(real_track, tmp_path):
     folder, *_ = real_track
     results, _, _ = an.analyze_folder(folder, tmp_path / "cache")
     ta = results[0]
-    assert ta.analysis_version == 9
+    assert ta.analysis_version == an.ANALYSIS_VERSION
     assert set(ta.uncertainty) == UNCERTAINTY_KEYS
     assert ta.uncertainty["key"] is not None and ta.uncertainty["vocals"] is not None
     assert all("confidence" in s for s in ta.sections)

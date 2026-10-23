@@ -445,6 +445,12 @@ def _span_beats(a: dict) -> float:
 MIN_LIVE_LEVEL: float = 0.3
 #: Longest reverse, in beats. Longer stops reading as a gesture.
 MAX_REVERSE_BEATS: float = 4.0
+#: Highest EQ band gain a plan may ask for: about +1.2 dB. "You should almost
+#: never boost an EQ past 1 o'clock" with 12 o'clock as 0 dB (dj.studio), and
+#: "take away, don't add" because a boost eats the headroom a second track
+#: needs (Digital DJ Tips; docs/dj_research.md section 4, A5). One o'clock is
+#: a fifth of the way from 12 to the +6 dB stop, taken as linear in dB.
+EQ_BOOST_CAP: float = 1.15
 
 
 def repair(plan: Plan, ctx: Context) -> tuple[list[dict], list[str]]:
@@ -508,6 +514,9 @@ def repair(plan: Plan, ctx: Context) -> tuple[list[dict], list[str]]:
             if a["to"] < MIN_LIVE_LEVEL and not other.playing:
                 a["to"] = MIN_LIVE_LEVEL
                 notes.append(f"fader on the live deck held at {MIN_LIVE_LEVEL:g}: nothing else is playing")
+        if kind == "eq" and a["to"] > EQ_BOOST_CAP:
+            a["to"] = EQ_BOOST_CAP
+            notes.append(f"{a['band']} EQ held to +{20 * math.log10(EQ_BOOST_CAP):.1f} dB: cut, don't boost")
         if kind == "eq" and a["band"] == "low" and view is not None and a["to"] > 0.5:
             other = ctx.decks["b" if deck == "a" else "a"]
             if other.playing and view.playing and other.eq["low"] > 0.5 and not ctx.transition_active:
@@ -731,7 +740,7 @@ def ask_model(engine, text: str, state: dict) -> tuple[Any, str | None, float]:
         ],
         "stream": False,
         "format": PLAN_SCHEMA,
-        "keep_alive": "30m",
+        "keep_alive": config.OLLAMA_KEEP_ALIVE,
         "options": {"num_thread": 6, "temperature": 0.1, "num_predict": 300},
     }
     try:

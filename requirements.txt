@@ -13,10 +13,19 @@ httpx==0.28.1
 # Web UI (`python -m djai play --ui`)
 fastapi==0.141.1
 uvicorn[standard]==0.52.0
+# Cover art on the deck strips (ID3 pictures). Without it the page draws a tile.
+mutagen==1.48.1
 
 # --- Optional -----------------------------------------------------------------
-# Tests:
+# Tests (the browser tests in tests/test_ui_page.py also need Playwright and a
+# Chromium-family browser -- its own, or the system Edge or Chrome; they skip
+# without one):
 #   pytest==9.1.1
+#   playwright==1.60.0
+#
+# Pitch-preserving tempo glides and rides (Rubber Band's real-time engine,
+# GPL-2.0). Without it those ramps resample:
+#   pylibrb==0.1.2
 #
 # Beat This! beat/downbeat grids (`djai analyze`) and HDemucs stem separation.
 # Heavy (several GB) and only needed for those two features. Install PyTorch from

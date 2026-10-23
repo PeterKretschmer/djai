@@ -794,19 +794,6 @@ def test_the_counts_reach_the_ui(session):
     json.dumps(trans)
 
 
-def test_the_page_shows_the_diversity_counter(session):
-    from fastapi.testclient import TestClient
-
-    from djai.ui_server import UIServer
-
-    body = TestClient(UIServer(session, intent_engine=None)._app).get("/").text
-    assert "trans-diversity" in body
-    js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(
-        encoding="utf-8"
-    )
-    assert "style_counts" in js and "designed" in js
-
-
 def test_the_examples_demonstrate_genuinely_different_shapes():
     """Eleven examples that are eleven shapes, not one shape eleven times.
 

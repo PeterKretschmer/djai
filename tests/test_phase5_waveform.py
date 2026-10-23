@@ -162,11 +162,11 @@ def test_the_page_draws_on_animation_frames_with_zoom():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     js = (STATIC / "app.js").read_text(encoding="utf-8")
     assert html.index("/static/wavemath.js") < html.index("/static/app.js")
-    for d in ("a", "b"):
-        assert f'id="wz-in-{d}"' in html and f'id="wz-out-{d}"' in html
-    for needle in ("requestAnimationFrame", "WaveMath.zoomSpans", "WaveMath.view",
-                   "WaveMath.inView", "/bands/", "frame_stats", "djaiFrameStats",
-                   "SECTION_COLOUR", "hot_cues", "phrases", "playheadNow"):
+    # One zoom for both decks, so a matched pair's grids line up.
+    assert 'id="zoom-in"' in html and 'id="zoom-out"' in html
+    for needle in ("requestAnimationFrame", "WaveMath.barSeconds", "WaveMath.levelFor",
+                   "WaveMath.inView", "WaveMath.bucket", "/bands/", "frame_stats",
+                   "djaiFrameStats", "phrases", "downbeats", "playheadNow"):
         assert needle in js, needle
 
 

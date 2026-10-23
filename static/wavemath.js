@@ -65,6 +65,15 @@
       return best >= 0 ? best : finest;
     },
 
+    /** Bar 1-8 of the phrase a time falls in, counting downbeats from the
+     * first downbeat (where the server starts its 8-bar phrases). 0 before it. */
+    phraseBar(downbeats, firstDownbeat, t, barsPerPhrase = 8) {
+      const [first] = WaveMath.inView(downbeats, [firstDownbeat - 0.05, firstDownbeat - 0.05]);
+      const [, upTo] = WaveMath.inView(downbeats, [t, t]);
+      const n = upTo - 1 - first;
+      return n < 0 ? 0 : (n % barsPerPhrase) + 1;
+    },
+
     /** Point range [p0, p1) a pixel column covers, at a level's density. */
     bucket(column, view, width, pointsPerSecond) {
       const t0 = WaveMath.t(column, view, width);

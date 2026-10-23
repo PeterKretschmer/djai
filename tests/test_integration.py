@@ -314,6 +314,25 @@ def test_autopilot_arms_a_transition_near_the_end_of_a_track(session):
     assert any(e["event"] == "transition_armed" for e in log_events(session))
 
 
+def test_the_arm_notice_names_the_technique_that_was_armed(session):
+    """It said "bass swap" whatever was armed; the booth showed a beat repeat
+    on the timeline and "bass swap into ..." on the status line."""
+    notices = []
+    session.add_notice_listener(notices.append)
+    live = session.engine.deck(session.live_deck)
+    live.position = float(live.track.n_frames - int((session.autopilot_lead_seconds() - 5) * SAMPLE_RATE))
+    drive(session.engine, 2)
+    session._autopilot_tick()
+    drive(session.engine, 2)
+    session._autopilot_tick()
+    assert session._transition_armed
+
+    move = cli.technique_name(session._armed_preview["params"]).replace("_", " ")
+    title = session._cued.title
+    armed = [n for n in notices if n.startswith("[autopilot]") and f" into {title} in " in n]
+    assert armed and armed[-1].startswith(f"[autopilot] {move} into {title} in "), notices
+
+
 def test_autopilot_recovers_immediately_when_the_live_deck_runs_out(session):
     """Regression: the mix went silent for tens of seconds mid-run.
 

@@ -26,6 +26,7 @@ without a model; an LLM note, when one is available, is advisory only.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 from djai import config, selector
@@ -38,6 +39,9 @@ MID_MINUTES: float = 30.0
 #: Beam width and branch per slot.
 BEAM: int = 5
 BRANCH: int = 5
+#: Pause after each candidate ranking, so planning on a control thread never
+#: holds the GIL long enough to starve the audio callback. See plan_set.
+PLAN_YIELD_S: float = 0.001
 #: A callback is a track that sounds like one played at least this long ago.
 CALLBACK_MIN_MINUTES: float = 20.0
 CALLBACK_SIMILARITY: float = 0.9
@@ -267,6 +271,13 @@ def plan_set(
                     cache_dir=cache_dir, weights=weights, playing_bpm=tip_bpm or None,
                     travel=True,
                 )
+                # Hand the GIL over between rankings. A plan is ~140 of them,
+                # ~220 ms of pure Python on a 105-track crate, and run as one
+                # burst at every cue it starved the audio callback into
+                # underruns (measured: 2-3 per set, 0 with this pause).
+                # ponytail: costs PLAN_YIELD_S per ranking; plan in a separate
+                # process if the crate grows enough that the pauses add up.
+                time.sleep(PLAN_YIELD_S)
                 nxt = fixed.get(k + 1)
                 fallback = None
                 for c in ranked:

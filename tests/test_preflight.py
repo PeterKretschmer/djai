@@ -149,28 +149,30 @@ def test_a_weak_unvouched_grid_is_quarantined_and_named(tmp_path, crate):
     assert "three" in warned and "0.11" in warned
 
 
-def test_a_weak_grid_a_person_vouched_for_fails(crate):
-    """A corrected grid leaves quarantine, so a weak one has nothing to hide
-    behind: its stored confidence no longer describes the cached grid."""
+def test_a_weak_grid_a_person_corrected_warns_and_does_not_fail(crate):
+    """Phase 7b (operator: "corrected grid warn"). A corrected grid leaves
+    quarantine; a weak one is named in a warning, not a failure: re-analysis
+    measured it against a detector that disagrees with the person (Levels)."""
     crate[2].grid_confidence = 0.11
     crate[2].grid_manually_corrected = True
     check = preflight.check_grid(crate, threshold=0.5)
-    assert not check.ok
+    assert check.ok
     assert not crate[2].quarantined
-    assert "three" in check.detail and "0.11" in check.detail
+    warned = " ".join(check.warnings)
+    assert "corrected by hand" in warned and "three" in warned and "0.11" in warned
 
 
-def test_every_failing_track_is_named_with_its_path_and_no_truncation(crate):
+def test_every_corrected_weak_track_is_named_with_its_path_and_no_truncation(crate):
     """0A.1: the list is the thing you act on, so nothing may be elided."""
     for t in crate:
         t.grid_confidence = 0.0
-        t.grid_manually_corrected = True  # so they fail rather than quarantine
+        t.grid_manually_corrected = True  # so they warn rather than quarantine
     check = preflight.check_grid(crate, threshold=0.5)
-    assert not check.ok
+    warned = " ".join(check.warnings)
     for t in crate:
-        assert t.title in check.detail
-        assert str(t.path) in check.detail
-    assert "more" not in check.detail
+        assert t.title in warned
+        assert str(t.path) in warned
+    assert "more" not in warned
 
 
 def test_every_quarantined_track_is_named_with_its_path_and_no_truncation(crate):

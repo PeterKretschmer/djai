@@ -108,7 +108,7 @@ def test_no_shape_repeats_inside_the_window_over_a_90_minute_set(capsys):
     minutes = 0.0
     while minutes < 90.0:
         ctx = _random_context(rng)
-        mode = "showy" if ctx.energy_delta > 0.05 else "invisible"
+        mode = "showy" if ctx.energy_delta > tr.REASON_ENERGY_CHANGE else "invisible"  # as _mode_for
         g = tr.generate_transition(ctx, mode, len(history), history, _accept(sup))
         history.append(g.shape)
         minutes += rng.uniform(3.0, 4.0)
@@ -220,11 +220,26 @@ def test_invisible_and_showy_are_distinct(tmp_path, capsys):
     sup = _supervisor()
     rng = random.Random(5)
     dist = {m: [] for m in tr.MODES}
+    # A speed gesture (backspin, brake) is judged by speed: it bends deck A's
+    # playback rate, which an averaged spectrum barely registers on steady
+    # synthetic tones (a backspin measured 0.085 here, inside the invisible
+    # range). It must bend the rate 25% or more; no invisible shape may
+    # (7a D5, 2026-09-29). Before loop roll left the autopilot (D4) none was
+    # drawn here.
+    bend = {m: [] for m in tr.MODES}
     for i in range(12):
         (ta, aa), (tb, ab) = rng.sample(tracks, 2)
         ctx = _random_context(rng)
         for mode in tr.MODES:
             g = tr.generate_transition(ctx, mode, i, (), _accept(sup, tb, ta))
+            frames = tr.transition_frames(124.0, SAMPLE_RATE, transition_bars=g.params.length_bars)
+            env = tr.build_envelope_from_params(g.params, frames, 512, 124.0, SAMPLE_RATE)
+            departure = float(np.max(np.abs(env[:, tr.RATE_A] - 1.0)))
+            if mode == "invisible":
+                bend["invisible"].append(departure)
+            if mode == "showy" and (g.params.backspin_bars > 0 or g.params.brake_beats > 0):
+                bend["showy"].append(departure)
+                continue
             plain = tr.TransitionParams(
                 length_bars=g.params.length_bars, curve="equal_power",
                 low_swap_bar=int(g.params.length_bars // 2), name="plain",
@@ -242,6 +257,8 @@ def test_invisible_and_showy_are_distinct(tmp_path, capsys):
               f"{np.median(inv):.3f} [{inv.min():.3f}-{inv.max():.3f}], showy median "
               f"{np.median(show):.3f} [{show.min():.3f}-{show.max():.3f}]")
     assert inv.max() < show.min(), "the two modes' ranges must not overlap"
+    assert all(d >= 0.25 for d in bend["showy"]), f"a speed gesture that barely bends: {bend}"
+    assert all(d < 0.25 for d in bend["invisible"]), "an invisible shape bends the speed"
 
 
 # --- a session on tones -------------------------------------------------------------
@@ -278,3 +295,104 @@ def tone_session_gen(tmp_path, monkeypatch):
     _drive(s, 30)
     yield s
     s.shutdown()
+
+
+# --- reasons (Phase 7b) ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ctx,reason", [
+    (tr.PairContext(keys_compatible=False, energy_delta=0.5, vocal_gap=True), "key_clash"),
+    (tr.PairContext(energy_delta=0.5, hook_entry=True), "energy_lift"),
+    (tr.PairContext(real_drops=True, vocal_gap=True), "energy_lift"),
+    (tr.PairContext(drops=True, vocal_gap=True), "vocal_gap"),   # markers alone: no lift
+    (tr.PairContext(energy_delta=-0.5, hook_entry=True), "energy_drop"),
+    (tr.PairContext(outro_falling=True, energy_delta=-0.1, vocal_gap=True), "energy_drop"),
+    (tr.PairContext(outro_falling=True, vocal_gap=True), "vocal_gap"),     # an outro alone: no drop
+    (tr.PairContext(energy_delta=0.1, vocal_gap=True), "vocal_gap"),       # under 15%: no lift
+    (tr.PairContext(energy_delta=-0.1, vocal_gap=True), "vocal_gap"),      # under 15%: no drop
+    (tr.PairContext(hook_entry=True, vocal_gap=True, key_shifted=True), "lyric_hook"),
+    (tr.PairContext(vocal_gap=True, key_shifted=True), "vocal_gap"),
+    (tr.PairContext(keys_compatible=False, key_shifted=True), "key_shift"),
+    (tr.PairContext(), "phrase"),
+])
+def test_the_first_reason_that_applies_wins(ctx, reason):
+    assert tr.transition_reason(ctx)[0] == reason
+
+
+def test_every_reason_only_builds_families_it_allows():
+    for name, families in tr.REASONS:
+        ctx = {
+            "key_clash": tr.PairContext(keys_compatible=False),
+            "energy_lift": tr.PairContext(energy_delta=0.5, drops=True),
+            "energy_drop": tr.PairContext(energy_delta=-0.5),
+            "lyric_hook": tr.PairContext(hook_entry=True),
+            "vocal_gap": tr.PairContext(vocal_gap=True),
+            "key_shift": tr.PairContext(key_shifted=True),
+            "phrase": tr.PairContext(),
+        }[name]
+        for mode in tr.MODES:
+            for seed in range(30):
+                g = tr.generate_transition(ctx, mode, seed)
+                assert g.reason == name
+                assert g.params.name[4:] in families, (name, mode, g.shape)
+
+
+def test_when_every_allowed_shape_is_recent_the_reason_still_wins():
+    """R2-10: the reason beats diversity; the least recent shape plays.
+    Echo out and brake have one shape each; both are in the window."""
+    ctx = tr.PairContext(energy_delta=-0.5)
+    only = lambda p: (p.name in ("gen_echo_out", "gen_brake"), "")  # noqa: E731
+    echo = tr.generate_transition(ctx, "showy", 1, accept=lambda p: (p.name == "gen_echo_out", "")).shape
+    brake = tr.generate_transition(ctx, "showy", 1, accept=lambda p: (p.name == "gen_brake", "")).shape
+    for seed in range(20):
+        g = tr.generate_transition(ctx, "showy", seed, [echo, brake], accept=only)
+        assert g.reason == "energy_drop" and g.shape == echo, "echo out is the less recent"
+        g = tr.generate_transition(ctx, "showy", seed, [brake, echo], accept=only)
+        assert g.shape == brake
+
+
+def test_a_reason_the_supervisor_will_not_build_is_relaxed_and_says_so():
+    ctx = tr.PairContext(keys_compatible=False)
+    g = tr.generate_transition(ctx, "invisible", 1,
+                               accept=lambda p: (p.name != "gen_filter_blend", ""))
+    assert g is not None and g.params.name != "gen_filter_blend"
+    assert g.reason == "key_clash (relaxed)"
+
+
+def test_every_armed_transition_logs_its_reason(tone_session_gen):
+    s = tone_session_gen
+    assert s.cue_next(origin="test")
+    _drive(s, 4)
+    assert s.arm_transition(origin="test") is not None, s._report_no_cue
+    armed = [e for e in _events(s) if e["event"] == "transition_armed"][-1]
+    names = [name for name, _f in tr.REASONS]
+    assert armed["reason"].split(" ")[0] in names and armed["override"] is None
+    generated = [e for e in _events(s) if e["event"] == "transition_generated"][-1]
+    assert generated["reason"] == armed["reason"]
+
+
+def test_an_operator_style_is_logged_as_an_override_of_the_reason(tone_session_gen):
+    """R2-12: the operator's (or the LLM's) style wins, and the log keeps both."""
+    s = tone_session_gen
+    s.transition_style = "echo_out"
+    assert s.cue_next(origin="test")
+    _drive(s, 4)
+    assert s.arm_transition(origin="test") is not None, s._report_no_cue
+    armed = [e for e in _events(s) if e["event"] == "transition_armed"][-1]
+    assert armed["reason"] in [name for name, _f in tr.REASONS]
+    assert armed["override"] == "echo_out (operator)"
+
+
+def test_the_autopilot_never_designs_a_loop_roll():
+    """7a D4 (operator, 2026-09-29): "loop isn't good". The named preset stays."""
+    shapes = set()
+    for seed in range(400):
+        for mode in tr.MODES:
+            ctx = tr.PairContext(energy_delta=(seed % 7 - 3) / 10, drops=seed % 4 == 0,
+                                 outro_falling=seed % 5 == 0)
+            g = tr.generate_transition(ctx, mode, seed)
+            assert g is not None
+            assert g.params.loop_out_bars == 0, g.shape
+            shapes.add(g.shape.split("/")[0])
+    assert "loop_roll" not in shapes
+    assert "loop_roll_out" in tr.STYLES, "the operator can still name it"

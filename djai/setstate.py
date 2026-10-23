@@ -1,6 +1,10 @@
 """Crash-safe set state: the cue queue, what has played, and the plan.
 
-THREADING CONTEXT: control thread only. Every write is a whole-file replace:
+THREADING CONTEXT: any thread. The autopilot, the REPL and the web UI's
+workers all save; saves are serialised by one lock, because two at once raced
+on the same temporary file and Windows refused the second rename (WinError
+32), which surfaced in the booth as a dropped connection and an HTTP 500.
+Every write is a whole-file replace:
 the new state is written to a temporary file beside the old one, flushed to
 disk, then swapped in with ``os.replace``, which is atomic on the same volume.
 A process killed at any instant leaves either the old file or the new one,
@@ -15,9 +19,19 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+#: One writer at a time, across every SetState in the process.
+_SAVE_LOCK = threading.Lock()
+
+#: os.replace attempts. Inside this process the lock removes the race; these
+#: cover another program (a virus scanner, the search indexer) holding the
+#: just-written file for a moment, which Windows reports as WinError 32.
+_REPLACE_TRIES: int = 5
+_REPLACE_WAIT_S: float = 0.02
 
 #: Bumped when a field changes meaning. Readers ignore fields they do not know
 #: and default the ones that are missing, so an older file still loads.
@@ -47,15 +61,23 @@ class SetState:
         """Atomically replace the file. No-op without a path."""
         if self.path is None:
             return
-        data = asdict(self)
-        data.pop("path")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=1)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.path)
+        with _SAVE_LOCK:
+            data = asdict(self)
+            data.pop("path")
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=1)
+                fh.flush()
+                os.fsync(fh.fileno())
+            for attempt in range(_REPLACE_TRIES):
+                try:
+                    os.replace(tmp, self.path)
+                    return
+                except PermissionError:
+                    if attempt == _REPLACE_TRIES - 1:
+                        raise
+                    time.sleep(_REPLACE_WAIT_S)
 
     @classmethod
     def load(cls, path: Path) -> "SetState":

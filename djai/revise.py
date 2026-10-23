@@ -373,6 +373,12 @@ def _unsafe(before: dict[str, Any], after: dict[str, Any]) -> str | None:
     for key, allowance in UNSAFE_IF_WORSE.items():
         a, b = before.get(key), after.get(key)
         if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            if key == "peak_dbfs" and float(b) <= config.PREVIEW_MAX_PEAK_DBFS:
+                # A louder peak still under the limit is not a fault (7a D22):
+                # this vetoed every fix for a sagging blend -- ear check #2,
+                # #2: a 5.6 dB dip the preview took to 3.3 dB, reverted
+                # because the peak went -5.14 -> -1.25 dBFS.
+                continue
             if float(b) > float(a) + allowance:
                 return f"{key} {a} -> {b}"
     if after.get("limiter_engaged") and not before.get("limiter_engaged"):

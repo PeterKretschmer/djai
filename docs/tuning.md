@@ -1,5 +1,9 @@
 # Tuning against reference sets
 
+> **Superseded in part (2026-10-03, Phase 7a D13):** blends now end where deck A's
+> outro starts (its mix-out when it has none, or one under 40% of the track), not at `mix_out`. The
+> measurements below are as they were on 2026-09-08.
+
 Phase 2. Purpose: measure real DJ transitions and let their medians set our
 parameter values, instead of the numbers I picked by ear.
 

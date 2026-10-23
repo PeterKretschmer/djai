@@ -159,61 +159,64 @@ class TransitionPlan:
         return self.start_frame
 
 
+#: The phrase deck B enters on, in bars of its own grid. Eight is the unit DJs
+#: count in (Digital DJ Tips: "bars are grouped into phrases of eight";
+#: docs/dj_research.md section 1); deck A's start already sits on its own
+#: 8-bar line (:data:`PLACEMENT_GRID_BARS`), so the two phrase grids line up.
+ENTRY_PHRASE_BARS: int = 8
+
+
+def phrase_entry_frame(analysis: TrackAnalysis) -> int:
+    """Deck B's entry: its mix-in moved onto the nearest line of its own phrase.
+
+    ``mix_in`` is the first downbeat where the energy comes up and stays up,
+    which is a bar line but, on this crate, an 8-bar line for only 34 of 105
+    tracks. Started there, deck B's phrases run 1-7 bars out of step with deck
+    A's for the whole blend: the off-phrase mix every source says not to make
+    ("start the track to be mixed in at a phrase boundary"; docs/dj_research.md
+    1, A3/A5). So the entry moves to the nearest :data:`ENTRY_PHRASE_BARS`
+    line, an earlier one on a tie (deck A is held until deck B's music
+    arrives, so entering early costs nothing; entering late drops music).
+    """
+    mix_in = float(analysis.mix_in) * SAMPLE_RATE
+    if analysis.beats_np.size == 0:
+        return int(round(mix_in))
+    bar = bar_at_frame(analysis, mix_in)
+    line = max(0.0, math.ceil(bar / ENTRY_PHRASE_BARS - 0.5) * ENTRY_PHRASE_BARS)
+    return max(0, int(round(frame_at_bar(analysis, line))))
+
+
 #: Outro-over-intro placement is only used when deck A's outro starts at least
 #: this far into the track, the same bar the supervisor holds every automatic
 #: transition to. An "outro" found early is a mislabel, not an ending.
 OUTRO_MIN_START_FRACTION: float = 0.40
 
 
-def _plan_outro_over_intro(
-    deck_a: Deck, track_b: TrackAnalysis, transition_bars: float
-) -> TransitionPlan | None:
-    """Lay deck A's outro over deck B's intro, when both are labelled.
+def blend_end_bar(analysis: TrackAnalysis) -> float:
+    """Where a blend out of this track ends: its outro's start, else mix-out.
 
-    The blend starts where A's outro starts and B enters at the start of its
-    intro. Its length is the requested one, trimmed to what A has left, and
-    never below :data:`MIN_TRANSITION_BARS`. None when either section is
-    missing, A's outro has already begun, or it starts implausibly early --
-    the caller then places back from mix-out as before.
+    Phase 7a D13 (operator, ear check #2 re-listen, #3: "transition into
+    second track should be earlier in the song"). Animals' mix-out is bar 160
+    of 162, deep in a fading tail; its outro starts at 152. An outro that
+    starts implausibly early (under :data:`OUTRO_MIN_START_FRACTION` of the
+    track) is a mislabel and is ignored. This replaces step 4b's
+    outro-over-intro placement, which started the blend at the outro.
     """
-    analysis = deck_a.track.analysis
+    end = float(analysis.mix_out_bar)
     outros = [s for s in getattr(analysis, "sections", None) or [] if s.get("label") == "outro"]
-    intros = [s for s in getattr(track_b, "sections", None) or [] if s.get("label") == "intro"]
-    if not outros or not intros:
-        return None
-    outro, intro = outros[-1], intros[0]
-    start_bar = float(outro["start_bar"])
-    now_bar = bar_at_frame(analysis, deck_a.position)
-    if start_bar <= now_bar:
-        return None
-    start_frame = frame_at_bar(analysis, start_bar)
-    total = analysis.duration_s * SAMPLE_RATE
-    if total <= 0 or start_frame / total < OUTRO_MIN_START_FRACTION:
-        return None
-    last_bar = bar_at_frame(analysis, total) - 1.0
-    bars = min(float(transition_bars), last_bar - start_bar)
-    if bars < MIN_TRANSITION_BARS:
-        return None
-    entry_bar = max(0.0, float(intro["start_bar"]))
-    entry_frame = int(round(max(0.0, frame_at_bar(track_b, entry_bar))))
-    reason = (
-        f"outro over intro: deck A's outro from bar {start_bar:.0f}, incoming "
-        f"intro from bar {entry_bar:.0f}"
-        + ("" if abs(bars - transition_bars) < 1e-6
-           else f", {bars:.0f} of {transition_bars:.0f} bars fit")
-    )
-    return TransitionPlan(
-        start_frame=int(round(start_frame)),
-        bars=float(bars),
-        entry_frame_b=entry_frame,
-        reason=reason,
-    )
+    if not outros:
+        return end
+    start = float(outros[-1]["start_bar"])
+    total_bars = bar_at_frame(analysis, analysis.duration_s * SAMPLE_RATE)
+    if total_bars <= 0 or start / total_bars < OUTRO_MIN_START_FRACTION:
+        return end
+    return min(end, start)
 
 
 def plan_transition(
     deck_a: Deck, track_b: TrackAnalysis, transition_bars: float
 ) -> TransitionPlan | None:
-    """Place a transition so it *finishes* at deck A's mix-out point.
+    """Place a transition so it *finishes* where deck A's blend should end.
 
     This works backwards, and that is the whole point.
     :func:`next_phrase_boundary` answers "when is the next musically valid
@@ -222,7 +225,8 @@ def plan_transition(
     moment a track happened to be selected is what put transitions in the middle
     of tracks.
 
-    The steps are: take ``mix_out_bar`` as the target end, subtract the
+    The steps are: take :func:`blend_end_bar` (the outro's start, else
+    ``mix_out_bar``) as the target end, subtract the
     transition length, snap that start *down* to a
     :data:`PLACEMENT_GRID_BARS` boundary anchored at ``first_downbeat``.
 
@@ -236,13 +240,9 @@ def plan_transition(
     if deck_a.track is None:
         return None
     analysis = deck_a.track.analysis
-    entry_b = int(round(track_b.mix_in * SAMPLE_RATE))
+    entry_b = phrase_entry_frame(track_b)
 
-    outro_plan = _plan_outro_over_intro(deck_a, track_b, transition_bars)
-    if outro_plan is not None:
-        return outro_plan
-
-    end_bar = analysis.mix_out_bar
+    end_bar = blend_end_bar(analysis)
     ideal_start_bar = end_bar - transition_bars
     start_bar = math.floor(ideal_start_bar / PLACEMENT_GRID_BARS) * PLACEMENT_GRID_BARS
 
@@ -262,7 +262,7 @@ def plan_transition(
                 None
                 if abs(bars - transition_bars) < 1e-6
                 else f"stretched {transition_bars:.0f} -> {bars:.0f} bars so the "
-                f"blend ends on mix-out at bar {end_bar:.1f}"
+                f"blend ends at bar {end_bar:.1f}"
             ),
         )
 
@@ -289,7 +289,7 @@ def plan_transition(
         )
 
     reason = (
-        f"no room to blend: only {available:.1f} bars left before mix-out at "
+        f"no room to blend: only {available:.1f} bars left before the blend's end at "
         f"bar {end_bar:.1f} (now bar {now_bar:.1f}); cutting instead"
     )
     log.warning(reason)

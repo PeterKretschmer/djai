@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 
 from djai import phrase, transition
-from djai.commands import IMMEDIATE, Cut, KillBass, LoadTrack, SetEQ, StartTransition
+from djai.commands import (
+    IMMEDIATE, Cut, KillBass, LoadTrack, Resync, SetEQ, StartTransition,
+)
 from djai.deck import CHANNELS, SAMPLE_RATE, LoadedTrack
 from djai.engine import Engine
 from djai.scheduler import Scheduler
@@ -384,6 +386,53 @@ def test_a_late_release_is_compensated_at_the_cue_point():
     engine.callback(np.zeros((512, CHANNELS), np.float32), 512, None, None)
     # Started at the cue point advanced by exactly the lateness, then one block.
     assert engine.deck_b.position == pytest.approx(1000 + late_by + 512)
+
+
+def test_a_late_resync_lands_where_it_would_have_on_time():
+    """session_20261014_200847: a resync applied a block late left the deck
+    -20..-46 ms behind, which the supervisor resynced again, every bar."""
+    engine = Engine(blocksize=512)
+    track = loud_track(200.0, bpm=120.0, seconds=60.0)
+    engine.submit(LoadTrack(deck="a", track=track, master=True))
+    engine.submit(LoadTrack(deck="b", track=track, start_frame=0, rate=1.0))
+    drive(engine, 10)
+    late_by = 700
+    engine.submit(Resync(deck="b", frame=20_000,
+                         execute_at=engine.frames_played - late_by))
+    engine.callback(np.zeros((512, CHANNELS), np.float32), 512, None, None)
+    assert engine.deck_b.position == pytest.approx(20_000 + late_by + 512)
+
+
+def test_an_anchored_entry_is_placed_from_where_the_master_really_is():
+    """F2 (session_20260928_151220): a ride or glide between arming and the
+    blend moved when the master reached its planned frame, so the incoming
+    entered 100-700 ms out of phase and was hard-resynced."""
+    engine = Engine(blocksize=512)
+    track = loud_track(200.0, bpm=120.0, seconds=60.0)
+    engine.submit(LoadTrack(deck="a", track=track, master=True))
+    drive(engine, 10)
+    master_at = engine.deck_a.position
+    ahead = 3000  # the master is 3000 frames past where the entry was planned
+    engine.submit(LoadTrack(
+        deck="b", track=track, start_frame=1000, rate=1.02,
+        anchor_deck="a", anchor_frame=master_at - ahead,
+    ))
+    engine.callback(np.zeros((512, CHANNELS), np.float32), 512, None, None)
+    # 3000 master frames at rate 1.0 is 3000 engine frames: 3060 at 1.02.
+    assert engine.deck_b.position == pytest.approx(1000 + 3060 + 512 * 1.02)
+
+
+def test_a_new_record_does_not_inherit_the_old_ones_loop():
+    engine = Engine(blocksize=512)
+    old = loud_track(200.0, bpm=120.0, seconds=60.0)
+    new = loud_track(300.0, bpm=120.0, seconds=60.0)
+    engine.submit(LoadTrack(deck="a", track=old, master=True))
+    drive(engine, 2)
+    engine.deck_a.set_loop(500_000, 5_000)  # left behind by a loop roll
+    engine.submit(LoadTrack(deck="a", track=new, start_frame=1000))
+    drive(engine, 1)
+    assert not engine.deck_a.loop_active
+    assert engine.deck_a.position == pytest.approx(1000 + 512)
 
 
 def test_an_immediate_command_is_not_compensated():

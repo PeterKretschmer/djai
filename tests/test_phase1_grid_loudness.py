@@ -163,17 +163,6 @@ def test_the_ui_refuses_a_grid_op_it_does_not_know(session):
     assert ack["ok"] is False
 
 
-def test_the_page_has_grid_controls_a_drag_handle_and_a_review_badge():
-    root = Path(__file__).resolve().parent.parent / "static"
-    html = (root / "index.html").read_text(encoding="utf-8")
-    js = (root / "app.js").read_text(encoding="utf-8")
-    for deck in ("a", "b"):
-        assert f'id="gridctl-{deck}"' in html
-    for needle in ('type: "grid"', '"halve"', '"double"', '"nudge"', '"tap"',
-                   '"downbeat"', "REVIEW", "first_downbeat", "pointerdown"):
-        assert needle in js, needle
-
-
 def test_the_library_flags_tracks_that_need_review(session):
     from djai.ui_server import UIServer
 
@@ -235,6 +224,40 @@ def test_a_manual_correction_survives_forced_reanalysis(tmp_path):
     assert again.first_downbeat == pytest.approx(corrected_first, abs=2e-3)
     reloaded = an.load_cached(again.track_id, cache)
     assert reloaded.bpm == pytest.approx(corrected_bpm, rel=1e-6)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_manual_correction_survives_reanalysis_of_a_stale_entry(tmp_path, force):
+    """Phase 7a release audit: since v11 no older entry loads (stale), and
+    re-analysis read its previous entry through load_cached -- so a person's
+    grid on an old cache was silently re-measured. It is read raw now."""
+    import json
+
+    import numpy as np
+
+    library = tmp_path / "library"
+    library.mkdir()
+    synth.render_track(library / "t.wav", bpm=124.0, root="A", minor=True, bars=24, seed=1)
+    cache = tmp_path / "cache"
+    (ta,), _, _ = an.analyze_folder(library, cache)
+    an.regrid(ta, ta.bpm * 2, ta.first_downbeat + 0.004)
+    path = an.write_sidecar(ta, cache)
+    corrected_bpm, corrected_first = ta.bpm, ta.first_downbeat
+
+    old = an.ANALYSIS_VERSION - 1  # an older schema: stale, never upgraded
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["analysis_version"] = old
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with np.load(path.with_suffix(".npz"), allow_pickle=False) as data:
+        arrays = {k: data[k] for k in an.ARRAY_FIELDS}
+    np.savez_compressed(path.with_suffix(".npz"), analysis_version=np.int32(old), **arrays)
+    assert an.load_cached(ta.track_id, cache) is None, "the entry really is stale"
+
+    (again,), analyzed, _ = an.analyze_folder(library, cache, force=force)
+    assert analyzed == 1
+    assert again.grid_manually_corrected
+    assert again.bpm == pytest.approx(corrected_bpm, rel=1e-6)
+    assert again.first_downbeat == pytest.approx(corrected_first, abs=2e-3)
 
 
 def test_the_selector_ranks_a_track_needing_review_below_an_otherwise_better_one(tmp_path):

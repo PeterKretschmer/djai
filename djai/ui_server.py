@@ -42,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -53,10 +54,12 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from djai import config, phrase
+from djai import config, glue, phrase
 from djai import transition as tr_module
 from djai import waveform as waveform_mod
 from djai.selector import SET_PHASES
+from djai.cli import technique_name
+from djai.intent import Intent
 from djai.commands import (
     IMMEDIATE,
     Cut,
@@ -74,6 +77,13 @@ log = logging.getLogger(__name__)
 #: State pushes per second. The acceptance bar is "reflects engine state within
 #: 100 ms", so 20 Hz leaves headroom for a frame to be missed.
 STATE_HZ: float = 20.0
+
+#: The booth's energy chips, answered without the model: the direction the
+#: intent carries, and what the status line says.
+QUICK_ENERGY: dict[str, tuple[float, str]] = {
+    "raise energy": (1.0, "Raising the energy."),
+    "bring it down": (-1.0, "Bringing the energy down."),
+}
 
 #: Points in a rendered waveform. Enough for a 1080p-wide canvas without
 #: shipping megabytes of peaks per track.
@@ -94,6 +104,25 @@ def _peaks(audio: np.ndarray, points: int = WAVEFORM_POINTS) -> list[float]:
     env = blocks.max(axis=1)[:points]
     peak = float(env.max()) or 1.0
     return [round(float(v / peak), 4) for v in env]
+
+
+#: The timeline names the armed blend exactly as the autopilot's notice does.
+_technique = technique_name
+
+
+def _embedded_art(path: str) -> tuple[bytes, str] | None:
+    """The ID3 cover picture in a track, as ``(bytes, mime)``, or None.
+
+    ponytail: ID3 only, because the crate is MP3; add FLAC ``pictures`` and MP4
+    ``covr`` if other formats arrive. No art means the page draws a tile.
+    """
+    try:
+        from mutagen.id3 import ID3
+
+        frames = ID3(path).getall("APIC")
+    except Exception:  # noqa: BLE001 - a bad tag must never break the page
+        return None
+    return (frames[0].data, frames[0].mime or "image/jpeg") if frames else None
 
 
 class UIServer:
@@ -148,6 +177,21 @@ class UIServer:
         #: replaced wholesale rather than mutated in place: a reader either sees
         #: the old summary or the new one, never half of each.
         self._preview: dict[str, Any] | None = None
+
+        #: When PANIC was last pressed. A model reply that lands after this
+        #: must not act on a mix the operator froze.
+        self._panic_at: float | None = None
+        #: When the operator last changed the set by hand: skip, redo, queue,
+        #: lock, takeover. The model takes seconds; a reply asked for before
+        #: this must not undo what the operator did while it was thinking.
+        #: A perf_counter reading: on Windows time.time() ticks every ~15 ms,
+        #: too coarse to order a click and a question.
+        self._manual_at: float | None = None
+        #: The crate's loudest energy, for a 1-10 level per track.
+        #: ponytail: read once; recompute if the crate grows mid-session.
+        self._energy_max: float = max(
+            (float(t.energy) for t in session.crate), default=0.0
+        ) or 1.0
 
         session.add_notice_listener(self._on_notice)
         add_preview_listener = getattr(session, "add_preview_listener", None)
@@ -316,6 +360,8 @@ class UIServer:
             decks[name] = {
                 "title": st.title,
                 "track_id": analysis.track_id if analysis else None,
+                "artist": analysis.artist if analysis else "",
+                "energy_level": self._energy_level(analysis),
                 "bpm": st.bpm,
                 "native_bpm": st.native_bpm,
                 "key": st.key,
@@ -340,6 +386,7 @@ class UIServer:
                 "pitch_percent": st.pitch_percent,
                 "manual_pitch": st.manual_pitch,
                 "master": name == engine.master_deck,
+                "level": self._deck_level(d, st.playing),
                 "mix_in_s": round(analysis.mix_in, 2) if analysis else 0.0,
                 "mix_out_s": round(analysis.mix_out, 2) if analysis else 0.0,
                 # Stored markers inside the track. Not the headphone cue
@@ -425,8 +472,10 @@ class UIServer:
                 "model": self.intent_engine.model if self.intent_engine else None,
                 "base_url": self.intent_engine.base_url if self.intent_engine else None,
             },
+            "timeline": self._timeline(),
             "frozen": session.frozen,
             "automation_held": self.automation_held,
+            "panic": self.panic_held,
             "quantize": bool(session.quantize),
             "ui_frames": self.frame_stats,
             "pending_loads": self._pending_loads(),
@@ -479,6 +528,53 @@ class UIServer:
             ),
             "quarantined": self._quarantined(),
             "last_parse_failure": self._parse_failure,
+        }
+
+    def _deck_level(self, deck, playing: bool) -> float:
+        """Peak of the deck's last rendered block, after EQ, filter and fader:
+        what this channel put into the mix, for the meter.
+
+        Read-only, and racy by design. The audio thread rewrites the buffer
+        every block, so a read that straddles one blends two blocks' peaks,
+        which a meter cannot show. A stopped deck reads 0 rather than the
+        last block it left behind.
+        """
+        if not playing:
+            return 0.0
+        block = deck._out[: self.session.engine.blocksize]
+        return round(float(np.max(np.abs(block))), 4)
+
+    def _energy_level(self, analysis) -> int | None:
+        """1-10, against the loudest track in the crate."""
+        if analysis is None:
+            return None
+        return max(1, min(10, round(10 * float(analysis.energy) / self._energy_max)))
+
+    def _timeline(self) -> dict[str, Any]:
+        """The AI's next move: which track, and how far off the blend is.
+
+        Reads what the session armed; ``starts_in_s`` is None until a blend is
+        armed and once it is running (the transition block covers that part).
+        """
+        s, engine = self.session, self.session.engine
+        nxt = s._cued.analysis if s._cued is not None else s._forced_next
+        armed = s._armed_preview if s._transition_armed else None
+        starts = None
+        if armed is not None and not engine.transition_active:
+            starts = max(0.0, (armed["swap"].execute_at - engine.frames_played) / SAMPLE_RATE)
+        plan = s._armed_preview
+        return {
+            "starts_in_s": None if starts is None else round(starts, 2),
+            "bars": float(armed["bars"]) if armed is not None else None,
+            "technique": _technique(plan["params"]) if plan is not None else None,
+            "next": None if nxt is None else {
+                "track_id": nxt.track_id,
+                "title": nxt.title,
+                "artist": nxt.artist,
+                "bpm": round(float(nxt.bpm), 1),
+                "camelot": nxt.camelot,
+                "energy_level": self._energy_level(nxt),
+            },
         }
 
     def _quarantined(self) -> list[dict]:
@@ -620,6 +716,8 @@ class UIServer:
             )
         elif action == "stop":
             engine.submit(Stop(execute_at=IMMEDIATE, origin="panic"))
+        elif action == "hold":
+            self._hold_everything()
         else:
             return {"ok": False, "error": f"unknown action {action!r}"}
         self.session.session_log.write(
@@ -632,6 +730,66 @@ class UIServer:
             self.session.after_stop()
             self.hold_automation(True, reason="stop")
         return {"ok": True, "action": action}
+
+    def _hold_everything(self) -> None:
+        """PANIC: keep the track that is playing and stop every automated move.
+
+        Pending commands go first, so nothing armed can fire while the rest
+        happens. Gestures that cannot be left open (a riser, a loop, a
+        backspin) get their endings straight onto the engine queue, as does the
+        revert of a running blend -- neither waits on the scheduler's tick.
+        """
+        session, engine = self.session, self.session.engine
+        self._panic_at = time.time()
+        self._pending.clear()
+        for cmd in glue.closing_commands(session.scheduler.cancel_all()):
+            engine.submit(cmd)
+        if engine.transition_active:
+            session.cancel_transition()
+        self.hold_automation(True, reason="panic")
+
+    @property
+    def panic_held(self) -> bool:
+        """PANIC stands until the automation is resumed."""
+        if not self.automation_held:
+            self._panic_at = None
+        return self._panic_at is not None
+
+    def skip_next(self, want=None, none_left: str = "Nothing else to skip to.") -> str:
+        """SKIP: replace the next track with the best other suggestion, or
+        the best one ``want(track)`` accepts (Vocal next)."""
+        s = self.session
+        with s.control_lock:
+            if s.engine.transition_active:
+                return "A blend is running. Press Redo to back out of it."
+            nxt = s._cued.analysis if s._cued is not None else s._forced_next
+            live = s.engine.deck(s.live_deck).track
+            avoid = {x.track_id for x in (nxt, live.analysis if live else None) if x}
+            n = 5 if want is None else 30  # a filter needs a deeper list to choose from
+            pick = next((r.track for r in s.suggest(n)
+                         if r.track.track_id not in avoid and (want is None or want(r.track))), None)
+            if pick is None:
+                return none_left
+            # The armed pair names the old track; it must not fire after the swap.
+            s.abort_armed_transition(trigger="operator: skip")
+            return s.force_next(pick.track_id)
+
+    def vocal_next(self) -> str:
+        """VOCAL NEXT: the best-ranked suggestion whose vocals lead."""
+        return self.skip_next(want=lambda t: bool(getattr(t, "vocal_led", False)),
+                              none_left="No vocal-led track fits next.")
+
+    def redo_transition(self) -> str:
+        """REDO: back out of the blend, or drop the armed plan and re-plan it."""
+        s = self.session
+        if s.engine.transition_active:
+            return s.cancel_transition()
+        if not s._transition_armed:
+            return "No blend is planned yet."
+        cued = s._cued
+        s.abort_armed_transition(trigger="operator: redo")
+        s._cued = cued  # same track, fresh plan -- as `freeze` then `resume` does
+        return "Dropped the planned blend. The AI will plan it again."
 
     def _suggestions(self) -> list[dict]:
         """Suggestions, re-ranked only when something they depend on changed.
@@ -665,9 +823,19 @@ class UIServer:
         from djai import cli
 
         text = f"{action} {arg}".strip()
-        reply = cli.handle_override(self.session, text)
+        self._manual_at = time.perf_counter()
+        with self.session.control_lock:  # never cue over the autopilot's tick
+            if action == "skip":
+                reply = self.skip_next()
+            elif action == "redo":
+                reply = self.redo_transition()
+            else:
+                reply = cli.handle_override(self.session, text)
         if reply is None:
             return {"ok": False, "error": f"unknown override {text!r}"}
+        if action == "freeze" and reply.startswith("Automation frozen"):
+            # The REPL's wording says to type `resume`; the booth has a button.
+            reply = "Locked: the AI will not cue or blend until you press Resume AI."
         self.session.session_log.write(
             "override", trigger=f"ui:{text}", action=reply
         )
@@ -714,6 +882,7 @@ class UIServer:
         if held == self.automation_held:
             return {"ok": True, "held": held, "text": ""}
         self._held = held
+        self._manual_at = time.perf_counter()
         text = self.session.freeze(held)
         self.session.session_log.write(
             "automation_hold",
@@ -732,6 +901,7 @@ class UIServer:
                 {
                     "track_id": t.track_id,
                     "title": t.title,
+                    "artist": t.artist,
                     "bpm": round(float(t.bpm), 1),
                     "camelot": t.camelot,
                     "key": getattr(t, "key", ""),
@@ -1212,7 +1382,15 @@ class UIServer:
 
     def handle_action(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Dispatch one controller message. **Worker thread only** -- a load
-        decodes, which blocks for far longer than an event loop should wait."""
+        decodes, which blocks for far longer than an event loop should wait.
+        Deck controls run under the session's control lock, like the
+        overrides; the page's frame timing and library reads do not need it."""
+        if str(msg.get("type", "")) in ("frame_stats", "library"):
+            return self._handle_action(msg)
+        with self.session.control_lock:
+            return self._handle_action(msg)
+
+    def _handle_action(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind = str(msg.get("type", ""))
         deck = str(msg.get("deck", ""))
         if kind == "load":
@@ -1258,6 +1436,25 @@ class UIServer:
             return {"type": "ack", "ok": False, "error": f"unknown type {kind!r}"}
         return {"type": "ack", **out}
 
+    def _quick(self, lowered: str) -> str | None:
+        """A quick command, answered without the model, or None.
+
+        The energy ones build the same intent the model would, so they take
+        the same path through the session; vocal-next asks the selector for
+        the best-ranked vocal-led track, which no intent can express.
+        """
+        from djai import cli
+
+        energy = QUICK_ENERGY.get(lowered)
+        if energy is not None:
+            direction, said = energy
+            cli.apply_intent(self.session, Intent(action="set_energy", params={"direction": direction}))
+            cued = self.session._cued
+            return f"{said} Next: {cued.title}." if cued is not None else said
+        if re.search(r"\bvocals?\b", lowered) and re.search(r"\bnext\b", lowered):
+            return self.vocal_next()
+        return None
+
     def handle_text(self, text: str) -> dict[str, Any]:
         """Run one typed line, exactly as the REPL would. Worker thread only."""
         from djai import cli
@@ -1272,6 +1469,12 @@ class UIServer:
             return {"type": "reply", "text": f"{lowered}.", "panic": True}
         if lowered in ("state", "status"):
             return {"type": "reply", "text": self.session.format_state()}
+
+        # The booth's quick commands, before the model: the model took 4-11 s
+        # on this machine and once read "Raise energy" as no change at all.
+        reply = self._quick(lowered)
+        if reply is not None:
+            return {"type": "reply", "text": reply, "override": True}
 
         # Manual override, before the model -- same order as the REPL, and for
         # the same reason: these have to work when the model is down.
@@ -1288,7 +1491,13 @@ class UIServer:
                 "parse_failure": self._parse_failure["why"],
             }
 
+        asked_at, asked_pc = time.time(), time.perf_counter()
         intent = self.intent_engine.interpret(text, self.session.model_state())
+        if self._panic_at is not None and self._panic_at >= asked_at:
+            return {"type": "reply", "text": "Not applied: PANIC was pressed while the AI was answering."}
+        if self._manual_at is not None and self._manual_at > asked_pc:
+            return {"type": "reply",
+                    "text": "Not applied: you changed the set by hand while the AI was answering."}
         self.session.session_log.write(
             "intent",
             trigger=text,
@@ -1340,13 +1549,22 @@ class UIServer:
                 )
             return FileResponse(str(page))
 
+        def guarded(fn, *args):
+            """A failure becomes a message for the status line, not a bare
+            HTTP 500 the page cannot read."""
+            try:
+                return JSONResponse(fn(*args))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("ui %s failed", fn.__name__)
+                return JSONResponse({"ok": False, "error": f"That did not work: {type(exc).__name__}: {exc}"})
+
         @app.post("/panic/{action}")
         def do_panic(action: str):
-            return JSONResponse(self.panic(action))
+            return guarded(self.panic, action)
 
         @app.post("/override/{action}")
         def do_override(action: str, arg: str = ""):
-            return JSONResponse(self.override(action, arg))
+            return guarded(self.override, action, arg)
 
         @app.get("/api/state")
         def get_state():
@@ -1355,6 +1573,15 @@ class UIServer:
         @app.get("/api/library")
         def get_library():
             return JSONResponse({"tracks": self.library()})
+
+        @app.get("/api/artwork/{track_id}")
+        def get_artwork(track_id: str):
+            track = next((t for t in self.session.crate if t.track_id == track_id), None)
+            art = _embedded_art(track.path) if track is not None else None
+            if art is None:
+                return Response(status_code=404)
+            return Response(content=art[0], media_type=art[1],
+                            headers={"Cache-Control": "max-age=86400"})
 
         @app.get("/api/waveform/{deck_name}/bands/{level}")
         def get_bands(deck_name: str, level: str):
@@ -1410,16 +1637,26 @@ class UIServer:
                     except json.JSONDecodeError:
                         continue
                     kind = str(msg.get("type", "text"))
-                    if kind == "text":
-                        # The LLM blocks for seconds; keep it off the loop.
-                        reply = await loop.run_in_executor(
-                            None, self.handle_text, str(msg.get("text", ""))
-                        )
-                    else:
-                        # A load decodes a file, which is far slower still.
-                        reply = await loop.run_in_executor(
-                            None, self.handle_action, msg
-                        )
+                    try:
+                        if kind == "text":
+                            # The LLM blocks for seconds; keep it off the loop.
+                            reply = await loop.run_in_executor(
+                                None, self.handle_text, str(msg.get("text", ""))
+                            )
+                        else:
+                            # A load decodes a file, which is far slower still.
+                            reply = await loop.run_in_executor(
+                                None, self.handle_action, msg
+                            )
+                    except Exception as exc:  # noqa: BLE001 - one request, not the socket
+                        # A failing request must not take the booth's
+                        # connection down with it: say so on the status line
+                        # and keep serving. Seen live: a set-state save that
+                        # Windows refused killed the socket mid-request.
+                        log.exception("ui request failed: %s", kind)
+                        error = f"That did not work: {type(exc).__name__}: {exc}"
+                        reply = ({"type": "reply", "text": error, "parse_failure": None}
+                                 if kind == "text" else {"type": "ack", "ok": False, "error": error})
                     await ws.send_text(json.dumps(reply))
 
             pusher = asyncio.create_task(push())

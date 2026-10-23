@@ -488,7 +488,11 @@ class RoomMonitor:
         key = id(track)
         per_bar = self._expected.get(key)
         if per_bar is None:
-            per_bar = source_energy(track.audio, deck.grid_beat0_s,
+            # A ramp render (djai.deck.render_ramp) is time-warped and covers a
+            # few bars; the level to expect is the track's own.
+            ramp = getattr(track, "segments", None) is not None and track.source is not None
+            audio = track.source.audio if ramp else track.audio
+            per_bar = source_energy(audio, deck.grid_beat0_s,
                                     deck.grid_beat_period_s, deck.grid_downbeat_offset_beats)
             self._expected = {key: per_bar}
         return per_bar.get(bar)

@@ -52,6 +52,7 @@ from djai.commands import (
     SetGain,
     SetKeyLock,
     SetMasterGain,
+    SetMasterLevel,
     SetReverse,
     SetRiser,
     SwapStems,
@@ -69,6 +70,8 @@ from djai.deck import (
     SAMPLE_RATE,
     Deck,
     LoadedTrack,
+    ramps_available,
+    render_ramp,
     time_stretch,
 )
 
@@ -93,6 +96,10 @@ DEFAULT_BLOCKSIZE: int = config.AUDIO_BLOCKSIZE
 
 #: Hard limiter ceiling. Two decks at full gain can exceed 0dBFS during a
 #: blend; clipping there is preferable to letting the device wrap.
+#: How far ahead of the playhead a glide or ride step may find its segment in
+#: a ramp and still swap to it (7a soak): a step's frame is estimated, so it
+#: can land a few ms before its segment starts.
+RAMP_SWAP_LOOKAHEAD_S: float = 0.1
 MASTER_CEILING: float = 0.98
 
 #: Where the master limiter starts working. See :mod:`djai.config`.
@@ -515,6 +522,78 @@ class _StretchWorker:
         self._thread.join(timeout=2.0)
 
 
+class _RampWorker:
+    """Renders tempo glides and rides at original pitch, one at a time.
+
+    THREADING CONTEXT: owns one daemon thread, separate from the stretch
+    worker so a whole-track stretch (15-20 s, measured) queued ahead can never
+    make a ramp late: a glide's first step is a couple of bars away. The
+    finished ramp goes to ``on_ready`` on this thread, which only rebinds a
+    reference for the audio thread to pick up.
+    """
+
+    def __init__(self, name: str = "djai-ramp") -> None:
+        self._queue: queue.Queue = queue.Queue(maxsize=4)
+        self.completed = 0
+        self.failures = 0
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def request(self, source: LoadedTrack, start: int, start_rate: float,
+                steps: list[tuple[int, float]], end: int, on_ready,
+                pitch_scale: float = 1.0, on_failed=None) -> bool:
+        """Queue a render. Never blocks; False when the queue is full.
+
+        ``on_failed()``, if given, is called on this worker's thread when the
+        render fails, so a caller that must log a skipped move can.
+        """
+        try:
+            self._queue.put_nowait(
+                (source, start, start_rate, steps, end, on_ready, pitch_scale, on_failed)
+            )
+            return True
+        except queue.Full:
+            return False
+
+    def _run(self) -> None:
+        while True:
+            # Nothing pinned while waiting: `source` is a whole decoded track.
+            item = ramp = source = steps = on_ready = on_failed = None
+            item = self._queue.get()
+            if item is None:
+                return
+            source, start, start_rate, steps, end, on_ready, pitch_scale, on_failed = item
+            item = None
+            try:
+                started = time.time()
+                ramp = render_ramp(source, start, start_rate, steps, end, pitch_scale)
+                self.completed += 1
+                log.info("ramp %r %.4f->%.4f over %d step(s) rendered in %.1fs",
+                         source.title, start_rate,
+                         steps[-1][1] if steps else start_rate, len(steps),
+                         time.time() - started)
+                on_ready(ramp)
+            except Exception as exc:  # the deck keeps resampling, as before
+                self.failures += 1
+                log.warning("ramp render failed for %r: %s", source.title, exc)
+                if on_failed is not None:
+                    try:
+                        on_failed()
+                    except Exception as cb_exc:  # a caller's bug must not kill the worker
+                        log.warning("ramp failure callback failed: %s", cb_exc)
+
+    def stop(self) -> None:
+        # Drop what is still queued, so the sentinel always fits and no render
+        # starts after the engine has stopped.
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._queue.put_nowait(None)
+        self._thread.join(timeout=2.0)
+
+
 @dataclass
 class DeckState:
     """A flat, JSON-safe snapshot of one deck. Built on the main thread."""
@@ -614,6 +693,13 @@ class Engine:
         #: to resampling because the stretch was not ready or not attempted.
         self.stretched_loads: int = 0
         self.resampled_loads: int = 0
+        #: Resampled loads whose copy arrived later and was swapped in.
+        self.late_stretch_swaps: int = 0
+        #: Loads that started on a blend-window render (7a step 4c).
+        self.window_loads: int = 0
+        #: Key-shifts played, and planned ones whose render missed the load.
+        self.key_shifts: int = 0
+        self.key_shift_misses: int = 0
         self.max_callback_load: float = 0.0
         self.stop_requested: bool = False
 
@@ -796,6 +882,9 @@ class Engine:
         self.fallback: Any = None
 
         self._master_gain: float = 1.0
+        #: The operator's level (`volume`), at most unity. Multiplies the
+        #: master gain, so dips return to it rather than to full.
+        self._master_level: float = 1.0
         #: Where the master gain was at the end of the last block; the next
         #: block ramps from here, so a dip never steps.
         self._master_prev: float = 1.0
@@ -815,6 +904,31 @@ class Engine:
         self._stretcher: _StretchWorker | None = (
             _StretchWorker(config.STRETCH_CACHE_SIZE) if want_stretch else None
         )
+        #: Glide/ride renders at original pitch (the ``keylock`` extra). None
+        #: without it, and whenever stretching is off.
+        self._ramper: _RampWorker | None = (
+            _RampWorker() if want_stretch and ramps_available() else None
+        )
+        #: Stem mixes rendered at a key-locked deck's tempo (Phase 7a D3/D12).
+        #: Its own thread and queue, so a blend's three or four mix renders
+        #: never make a glide or ride ramp late.
+        self._stem_renderer: _RampWorker | None = (
+            _RampWorker("djai-stem-render") if want_stretch and ramps_available() else None
+        )
+        #: Per deck: the latest finished ramp, and a ride's final whole-track
+        #: copy. Rebound by worker threads, read on the audio thread.
+        self._ramps: dict[str, LoadedTrack | None] = {"a": None, "b": None}
+        #: Per deck, a render of just the coming blend at the load rate, for a
+        #: cue armed too close to its blend for the whole-track copy (7a 4c).
+        self._load_windows: dict[str, LoadedTrack | None] = {"a": None, "b": None}
+        #: Per deck, a key-shifted track at 1.0 for after its glide home (7a 8).
+        self._shift_home: dict[str, LoadedTrack | None] = {"a": None, "b": None}
+        self._finals: dict[str, LoadedTrack | None] = {"a": None, "b": None}
+        #: Ramps swapped under a playhead, for the soak and the log.
+        self.ramps_used: int = 0
+        #: Per deck, the latest ramp request; an older render landing after a
+        #: newer request is dropped rather than published.
+        self._ramp_seq: dict[str, int] = {"a": 0, "b": 0}
 
     # --- lifecycle (main thread) --------------------------------------------
 
@@ -878,12 +992,51 @@ class Engine:
         if self._stretcher is not None:
             self._stretcher.stop()
             self._stretcher = None
+        if self._ramper is not None:
+            self._ramper.stop()
+            self._ramper = None
+        if self._stem_renderer is not None:
+            self._stem_renderer.stop()
+            self._stem_renderer = None
         if self.recorder is not None:
             self.recorder.stop()
 
     @property
     def running(self) -> bool:
-        return self._stream is not None and self._stream.active
+        try:
+            return self._stream is not None and bool(self._stream.active)
+        except Exception:
+            return False  # a closed stream raises rather than answering
+
+    def reopen_stream(self, device: int | str | None) -> None:
+        """Replace a dead master stream with one on ``device`` (None: the
+        system default). Raises if it will not open.
+
+        The dead one is closed first: opening a device a live stream still
+        holds can abort inside PortAudio. On failure the closed stream stays
+        as ``_stream``, so ``running`` keeps saying False and the watchdog
+        keeps trying. Cue output is not reopened.
+        """
+        old = self._stream
+        channels = getattr(old, "channels", CHANNELS) or CHANNELS
+        if device != self.device:
+            # Cue on channels 3/4 belonged to the old device.
+            channels, self.cue_channels, self.cue_mode = CHANNELS, None, "none"
+        try:
+            old.close()
+        except Exception:
+            pass
+        stream = sd.OutputStream(
+            samplerate=SAMPLE_RATE,
+            blocksize=self.blocksize,
+            device=device,
+            channels=channels,
+            dtype="float32",
+            callback=self.callback,
+        )
+        stream.start()
+        self._stream = stream
+        self.device = device
 
     # --- command submission (any non-audio thread) ---------------------------
 
@@ -908,6 +1061,15 @@ class Engine:
 
     def _maybe_request_stretch(self, cmd: LoadTrack) -> None:
         """Control thread. Ask for a stretched copy if one would help."""
+        deck = self._decks.get(cmd.deck)
+        held = self._ramps.get(cmd.deck) or self._finals.get(cmd.deck)
+        if (
+            held is not None and deck is not None and deck.track is not held
+            and (cmd.track is None or held.analysis is not cmd.track.analysis)
+        ):
+            # Another record for this deck: let its ramp and ride copy (each
+            # pinning a whole decoded track) go here, not on the audio thread.
+            self.drop_ramp(cmd.deck)
         if cmd.track is None or self._stretcher is None:
             return
         rate = cmd.rate
@@ -922,7 +1084,17 @@ class Engine:
         deck = self._decks.get(cmd.deck)
         if deck is not None and not deck.key_lock:
             return  # key lock off: this deck resamples, so no copy is wanted
-        self._stretcher.request(cmd.track, rate)
+        name = cmd.deck
+
+        def late(copy: LoadedTrack) -> None:
+            # Worker thread. A whole-track stretch takes 14-20 s and a cue can
+            # arm 5 s before its blend, so the load often resamples; without
+            # this the copy then sat unused and the deck played detuned
+            # (27-82 c, session_20260928_151220). The audio thread checks it
+            # still fits before swapping.
+            self.submit(SetKeyLock(deck=name, on=True, track=copy, origin="load_stretch"))
+
+        self._stretcher.request(cmd.track, rate, on_ready=late)
 
     def set_key_lock(self, name: str, on: bool) -> str:
         """CONTROL THREAD. Turn one deck's key lock on or off.
@@ -955,6 +1127,187 @@ class Engine:
 
         self._stretcher.request(track, rate, on_ready=swap_in)
         return "stretching"
+
+    @property
+    def ramps_available(self) -> bool:
+        """Can glides and rides be rendered at original pitch here?"""
+        return self._ramper is not None
+
+    def request_ramp(self, name: str, steps: list[tuple[int, float]]) -> bool:
+        """CONTROL THREAD. Render a glide or ride at original pitch.
+
+        ``steps`` are ``(original frame, rate)`` in order, as scheduled. The
+        render covers a bar before the first step to two bars after the last,
+        and is swapped in by the first step that lands once it exists; steps
+        before that resample, as they always have. False when there is nothing
+        to do or no way to do it (key lock off, no ``keylock`` extra, a rate
+        out of stretch range).
+        """
+        deck = self._decks.get(name)
+        if self._ramper is None or deck is None or not deck.key_lock or not steps:
+            return False
+        track = deck.track
+        if track is None:
+            return False
+        source = track.source if track.source is not None else track
+        bar = int(round(4 * 60.0 / max(source.analysis.bpm, 1e-6) * SAMPLE_RATE))
+        start = max(int(deck.position), int(steps[0][0]) - bar)
+        end = int(steps[-1][0]) + 2 * bar
+        self._ramp_seq[name] += 1
+        seq = self._ramp_seq[name]
+        self._ramps[name] = None  # a superseded ramp must not land
+
+        def ready(ramp: LoadedTrack) -> None:
+            if self._ramp_seq[name] == seq:  # still the plan in force
+                self._ramps[name] = ramp  # one rebind; the audio thread reads it
+
+        return self._ramper.request(source, start, float(deck.rate), list(steps), end, ready,
+                                    pitch_scale=float(deck.pitch_scale))
+
+    def request_load_window(
+        self, name: str, track: LoadedTrack, rate: float, start: int, end: int,
+    ) -> bool:
+        """CONTROL THREAD. Render the coming blend of ``track`` at ``rate``.
+
+        For a cue armed closer to its blend than a whole-track stretch takes
+        (14-20 s measured, against arm leads of 5-17 s): the ramp worker
+        renders only ``start``..``end`` (seconds of CPU), the load plays it,
+        and the whole-track copy takes over when it lands. A window that
+        finishes after the load swaps in by the load_stretch path. False when
+        it is not needed or cannot be made.
+        """
+        deck = self._decks.get(name)
+        if (
+            self._ramper is None or deck is None or not deck.key_lock
+            or track is None or track.is_stretched
+            or abs(rate - 1.0) < config.STRETCH_DEADBAND
+            or abs(rate - 1.0) > config.MAX_STRETCH_RATIO + 1e-9
+            or (self._stretcher is not None and self._stretcher.get(track, rate) is not None)
+        ):
+            return False
+        self._load_windows[name] = None
+
+        def ready(window: LoadedTrack) -> None:
+            self._load_windows[name] = window  # one rebind; the load reads it
+            self.submit(SetKeyLock(deck=name, on=True, track=window, origin="load_stretch"))
+
+        return self._ramper.request(track, int(start), float(rate), [], int(end), ready)
+
+    def request_key_shift(
+        self, name: str, track: LoadedTrack, rate: float, pitch_scale: float, start: int,
+    ) -> bool:
+        """CONTROL THREAD. Render ``track`` transposed by ``pitch_scale`` (7a step 8).
+
+        Two renders on the ramp worker, from ``start`` (a bar before the entry)
+        to the end: at ``rate`` for the blend -- the load takes it -- and at 1.0
+        for after the glide home. Measured 9-14 s for a whole track. A render
+        that misses the load leaves the deck unshifted (the blend runs with
+        the existing clash handling; the engine counts it). False when it
+        cannot be made here (no keylock extra, key lock off, rate out of range).
+        """
+        deck = self._decks.get(name)
+        if (
+            self._ramper is None or deck is None or not deck.key_lock or track is None
+            or abs(rate - 1.0) > config.MAX_STRETCH_RATIO + 1e-9
+        ):
+            return False
+        end = track.audio.shape[0] - 2
+        start = max(0, min(int(start), end - 1))
+        self._load_windows[name] = None
+        self._shift_home[name] = None
+
+        def at_rate(render: LoadedTrack) -> None:
+            self._load_windows[name] = render
+
+        def at_home(render: LoadedTrack) -> None:
+            self._shift_home[name] = render
+
+        ok = self._ramper.request(track, start, float(rate), [], end, at_rate,
+                                  pitch_scale=float(pitch_scale))
+        if ok:
+            self._ramper.request(track, start, 1.0, [], end, at_home,
+                                 pitch_scale=float(pitch_scale))
+        return ok
+
+    def request_stem_render(
+        self, mix: LoadedTrack, start: int, rate: float, end: int,
+        pitch_scale: float, on_ready, on_failed=None,
+    ) -> bool:
+        """CONTROL/WORKER THREAD. Render a stem mix at a deck's tempo and pitch.
+
+        ``mix`` is at original rate; the render covers original frames
+        ``start``..``end`` at ``rate``, transposed by ``pitch_scale``, and plays
+        on a key-locked deck exactly as its stretched track does. False when no
+        stem worker exists or its queue is full: the caller skips the move.
+        """
+        if self._stem_renderer is None:
+            return False
+        return self._stem_renderer.request(
+            mix, int(start), float(rate), [], int(end), on_ready,
+            pitch_scale=float(pitch_scale), on_failed=on_failed,
+        )
+
+    @property
+    def stem_renders_available(self) -> bool:
+        """Can stem mixes follow a key-locked deck's tempo here?"""
+        return self._stem_renderer is not None
+
+    def request_final(self, name: str, rate: float) -> bool:
+        """CONTROL THREAD. A whole-track copy at a ride's final rate.
+
+        Without it a ride leaves the deck resampled -- detuned by the whole
+        ride -- until the track ends. The copy is made on the stretch worker
+        (the Rubber Band tool; no extra needed) and goes in once the deck is at
+        that rate: straight away if the ride has landed, else as the exit from
+        the ride's ramp, else at the step that reaches it.
+        """
+        deck = self._decks.get(name)
+        if self._stretcher is None or deck is None or not deck.key_lock:
+            return False
+        track = deck.track
+        if track is None or not np.isfinite(rate):
+            return False
+        if abs(rate - 1.0) < config.STRETCH_DEADBAND or abs(rate - 1.0) > config.MAX_STRETCH_RATIO + 1e-9:
+            return False
+        source = track.source if track.source is not None else track
+        self._finals[name] = None
+
+        def arrived(copy: LoadedTrack) -> None:
+            self.submit(SetKeyLock(deck=name, on=True, track=copy, origin="ride_final"))
+
+        if deck.pitch_scale != 1.0:
+            # A shifted deck's final copy keeps its key: rendered with it.
+            if self._ramper is None:
+                return False
+            return self._ramper.request(source, 0, float(rate), [], source.audio.shape[0] - 2,
+                                        arrived, pitch_scale=float(deck.pitch_scale))
+        self._stretcher.request(source, float(rate), on_ready=arrived)
+        return True
+
+    def drop_ramp(self, name: str) -> None:
+        """CONTROL THREAD. Forget a deck's ramp and ride copy: the plan they were
+        made for was cancelled, or the deck is loading another record. The deck
+        leaves a ramp it is on by itself once its rate no longer matches."""
+        if name in self._ramp_seq:
+            self._ramp_seq[name] += 1
+            self._ramps[name] = None
+            self._finals[name] = None
+
+    def _settle_final(self, deck: Deck) -> None:
+        """AUDIO THREAD. Put a ride's final copy where it belongs, if it can go yet."""
+        copy = self._finals.get(deck.name)
+        current = deck.track
+        if copy is None or current is None or current is copy:
+            return
+        if copy.analysis is not current.analysis:
+            self._finals[deck.name] = None
+            return
+        if current.segments is not None:
+            deck.ramp_exit = copy  # taken when the deck leaves the ramp
+        elif abs(deck.rate - copy.stretch_rate) < config.STRETCH_DEADBAND:
+            deck.swap_audio(copy)
+            deck.load_rate = copy.stretch_rate  # key lock re-requests at this rate
+            self._finals[deck.name] = None
 
     def retune_master(self, name: str) -> None:
         """CONTROL THREAD. Re-derive the master tempo after a grid correction.
@@ -1124,7 +1477,26 @@ class Engine:
                 deck = None
             if deck is not None:
                 start = cmd.start_frame
-                if not cmd.is_immediate and self.frames_played > cmd.execute_at:
+                anchor = self._decks.get(cmd.anchor_deck) if cmd.anchor_deck else None
+                since = 0.0
+                if (
+                    anchor is not None and anchor.playing and anchor.track is not None
+                    and anchor.rate > 0 and not anchor.loop_active and not anchor.reversing
+                ):
+                    since = (anchor.position - cmd.anchor_frame) / anchor.rate
+                if since and abs(since) <= 4 * 60.0 / anchor.track.analysis.bpm * SAMPLE_RATE:
+                    # Placed from where the deck it was matched to really is.
+                    # execute_at was worked out at that deck's rate when armed;
+                    # a ride or glide step in between moves when it reaches the
+                    # planned frame, and the entry landed 100-700 ms out of
+                    # phase, which the supervisor then hard-resynced
+                    # (session_20260928_151220). This also covers a late release.
+                    # Only within a bar and on a deck playing straight: a jump,
+                    # loop or reverse since arming is not tempo drift, and
+                    # following it would carry the entry anywhere (the action
+                    # fuzz drove it to -425541).
+                    start = max(0, start + int(round(since * cmd.rate)))
+                elif not cmd.is_immediate and self.frames_played > cmd.execute_at:
                     # The command was released late -- the scheduler polls every
                     # 2 ms and commands are applied at the top of a callback, so
                     # a cue lands up to a block after its musical moment. Start
@@ -1140,6 +1512,7 @@ class Engine:
                 # A dict lookup and a reference swap -- no blocking, and if it
                 # is not ready we simply resample as before.
                 track = cmd.track
+                shifted = 1.0
                 if (
                     self._stretcher is not None
                     and track is not None
@@ -1147,9 +1520,36 @@ class Engine:
                     and deck.key_lock
                 ):
                     ready = self._stretcher.get(track, cmd.rate)
-                    if ready is not None:
+                    window = self._load_windows.get(cmd.deck)
+                    if cmd.pitch_scale != 1.0:
+                        # A key-shift: its own render, or none at all -- an
+                        # unshifted copy would put the clash back (7a step 8).
+                        if (
+                            window is not None and window.source is track
+                            and abs(window.pitch_scale - cmd.pitch_scale) < 1e-9
+                            and abs(window.stretch_rate - cmd.rate) < config.STRETCH_DEADBAND
+                            and window.segments[0, 0] <= start < window.window_end
+                        ):
+                            track = window
+                            shifted = cmd.pitch_scale
+                            self.key_shifts += 1
+                        else:
+                            self.key_shift_misses += 1
+                    if shifted != 1.0:
+                        pass
+                    elif ready is not None:
                         track = ready
                         self.stretched_loads += 1
+                    elif (
+                        window is not None and window.source is track
+                        and window.pitch_scale == 1.0
+                        and abs(window.stretch_rate - cmd.rate) < config.STRETCH_DEADBAND
+                        and window.segments[0, 0] <= start < window.window_end
+                    ):
+                        # The blend itself, rendered at this rate: the whole
+                        # track follows by the load_stretch path when it lands.
+                        track = window
+                        self.window_loads += 1
                     elif abs(cmd.rate - 1.0) >= config.STRETCH_DEADBAND:
                         self.resampled_loads += 1
 
@@ -1168,6 +1568,20 @@ class Engine:
                     # A different record: the old pitch fader position does
                     # not come with it. A pause or re-cue of the same one keeps it.
                     deck.manual_pitch = False
+                if not same_track or cmd.pitch_scale != 1.0:
+                    # The key it now plays in. A blend's load lands on a deck
+                    # already holding the same record from its cue, so "a new
+                    # record" alone left a played shift at 1.0 here -- and the
+                    # glide after the blend was rendered unshifted and jumped the
+                    # track back to its own key (ear check, 7_after_keyshift: -100 c
+                    # for 5 s after the blend, then 0 c). A pause keeps its key.
+                    deck.pitch_scale = shifted
+                    # Nor does a loop, which is in the old record's frames. A
+                    # deck that left a blend on a loop roll kept it, and the
+                    # next track played a quarter-beat stutter there -- unseen
+                    # by the supervisor, which skips looping decks -- until the
+                    # next blend jumped it to its slip. attach resets the rest.
+                    deck.clear_loop()
 
                 deck.attach(track, start)
                 deck.set_rate(cmd.rate)
@@ -1273,6 +1687,9 @@ class Engine:
         elif isinstance(cmd, SetMasterGain):
             self._master_gain = float(cmd.gain)
 
+        elif isinstance(cmd, SetMasterLevel):
+            self._master_level = min(1.0, max(0.0, float(cmd.level)))
+
         elif isinstance(cmd, SetGain):
             deck = self._decks.get(cmd.deck)
             if deck is not None:
@@ -1322,9 +1739,47 @@ class Engine:
                     track.is_stretched
                     and track.source is not None
                     and abs(cmd.rate - 1.0) < config.STRETCH_DEADBAND
+                    # A ramp holds the glide's last steps at original pitch
+                    # itself; it hands over only when the glide lands on 1.0,
+                    # or its final steps inside the deadband ping-pong off it.
+                    and (track.segments is None or cmd.rate == 1.0)
                 ):
-                    deck.swap_audio(track.source)
+                    if deck.pitch_scale != 1.0:
+                        # Home at its own tempo, still in its shifted key: the
+                        # 1.0 render, never the source (7a step 8).
+                        home = self._shift_home.get(cmd.deck)
+                        if home is not None and home.source is track.source:
+                            deck.swap_audio(home)
+                    else:
+                        deck.swap_audio(track.source)
                     deck.load_rate = 1.0
+                elif deck.key_lock:
+                    # A glide or ride rendered at original pitch, once it exists
+                    # and covers the playhead: from here the steps are in it.
+                    ramp = self._ramps.get(cmd.deck)
+                    if (
+                        ramp is not None
+                        and ramp is not track
+                        and ramp.analysis is track.analysis
+                        and ramp.segments[0, 0] <= deck.position < ramp.window_end
+                        # Only for the step it was rendered for: a manual or
+                        # action-language pitch move is not a ramp's rate. Its
+                        # segment may start a moment ahead: a step's frame is
+                        # an estimate, and one landing early would otherwise
+                        # wait for the next step (the deck side of this is in
+                        # Deck.read's off-rate test).
+                        and (
+                            abs(ramp.buffer_pos(deck.position)[1] - cmd.rate)
+                            < config.STRETCH_DEADBAND
+                            or abs(ramp.buffer_pos(
+                                deck.position + RAMP_SWAP_LOOKAHEAD_S * SAMPLE_RATE
+                                * cmd.rate)[1] - cmd.rate)
+                            < config.STRETCH_DEADBAND
+                        )
+                    ):
+                        deck.swap_audio(ramp)
+                        self.ramps_used += 1
+                    self._settle_final(deck)
                 if self.master_deck == cmd.deck:
                     # The master's fader moves the master clock with it, so the
                     # other deck is corrected toward the new tempo.
@@ -1342,13 +1797,46 @@ class Engine:
 
         elif isinstance(cmd, SetKeyLock):
             deck = self._decks.get(cmd.deck)
-            if deck is not None:
+            if deck is not None and cmd.origin == "ride_final":
+                # A ride's final copy is a result, not a key lock switch: it
+                # never turns key lock back on, and parks only while it is on.
+                if deck.key_lock and cmd.track is not None:
+                    self._finals[cmd.deck] = cmd.track
+                    self._settle_final(deck)
+            elif deck is not None and cmd.origin == "load_stretch":
+                # A cue's copy that finished after the load: a result, not a
+                # switch. Only onto that same source, key lock still on, and
+                # only while the copy is nearer the deck's rate than resampling
+                # is -- a supervisor nudge still takes it, a glide half-way
+                # home does not.
+                current = deck.track
+                copy = cmd.track
+                if (
+                    deck.key_lock and copy is not None and current is not None
+                    and copy is not current
+                    and abs(copy.pitch_scale - deck.pitch_scale) < 1e-9
+                    and (copy.source is current
+                         # a blend window giving way to the whole-track copy --
+                         # one rate, one segment. A glide or ride ramp keeps
+                         # playing: early in a glide home its rate is still
+                         # near the copy's, and the copy replaced it for up to
+                         # a step (7a soak: 1.0 s and 1.6 s off its rate).
+                         or (current.segments is not None and current.segments.shape[0] == 1
+                             and copy.segments is None
+                             and current.source is copy.source))
+                    and abs(deck.rate - copy.stretch_rate) < abs(deck.rate - 1.0) / 2
+                ):
+                    deck.swap_audio(copy)
+                    self.late_stretch_swaps += 1
+            elif deck is not None:
                 deck.key_lock = cmd.on
                 current = deck.track
                 if current is not None:
                     if not cmd.on and current.source is not None:
-                        # Back to resampling: the original under the playhead.
+                        # Back to resampling: the original under the playhead,
+                        # and its own key -- a key-shift needs key lock (D5).
                         deck.swap_audio(current.source)
+                        deck.pitch_scale = 1.0
                     elif cmd.on and cmd.track is not None and cmd.track.source is current:
                         deck.swap_audio(cmd.track)
 
@@ -1358,7 +1846,33 @@ class Engine:
                 # swap_audio refuses anything that is not this deck's own
                 # track, so a stale mix from a superseded transition cannot
                 # land on the wrong music.
-                deck.swap_audio(cmd.track)
+                track = cmd.track
+                if (
+                    deck.key_lock and not track.is_stretched
+                    and self._stretcher is not None
+                    and abs(deck.load_rate - 1.0) >= config.STRETCH_DEADBAND
+                ):
+                    # Back to the full track on a key-locked deck: the copy at
+                    # the deck's rate, if it exists, not the raw source that
+                    # would play resampled. A late copy still arrives by the
+                    # load_stretch path, which matches on this source.
+                    copy = self._stretcher.get(track, deck.load_rate)
+                    if deck.pitch_scale != 1.0:
+                        # A shifted deck goes back to its shifted track.
+                        copy = None
+                        for shifted in (self._load_windows.get(cmd.deck),
+                                        self._shift_home.get(cmd.deck)):
+                            if (
+                                shifted is not None and shifted.source is track
+                                and abs(shifted.pitch_scale - deck.pitch_scale) < 1e-9
+                                and abs(shifted.stretch_rate - deck.rate)
+                                < config.WINDOW_RATE_TOLERANCE
+                            ):
+                                copy = shifted
+                                break
+                    if copy is not None:
+                        track = copy
+                deck.swap_audio(track)
 
         elif isinstance(cmd, Cut):
             if cmd.deck == "master":
@@ -1402,7 +1916,14 @@ class Engine:
         elif isinstance(cmd, Resync):
             deck = self._decks.get(cmd.deck)
             if deck is not None:
-                deck.resync(cmd.frame)
+                frame = cmd.frame
+                if not cmd.is_immediate and self.frames_played > cmd.execute_at:
+                    # Released late, like a LoadTrack: land where the deck would
+                    # have been on time. Without this the deck sat up to a block
+                    # behind, read as -20..-46 ms drift, and resynced again every
+                    # bar (session_20261014_200847).
+                    frame += (self.frames_played - cmd.execute_at) * deck.rate
+                deck.resync(frame)
 
         elif isinstance(cmd, Stop):
             # STOP has a defined post-state, and every deck lands in it.
@@ -2003,7 +2524,7 @@ class Engine:
             if self._riser_gain > 0.0 or self._riser_prev > 0.0:
                 self._apply_riser(frames, mix)
 
-            gain, prev = self._master_gain, self._master_prev
+            gain, prev = self._master_gain * self._master_level, self._master_prev
             if gain != prev:
                 ramp = self._mg_ramp[:frames]
                 np.multiply(self._rs_steps[:frames], (gain - prev) / frames, out=ramp)

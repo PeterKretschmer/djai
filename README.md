@@ -1,146 +1,173 @@
-# djai — an AI-mixed DJ
+# djai: an AI DJ that holds a room
 
-A real-time two-deck DJ program in Python. It beatmatches, phrase-aligns and
-crossfades between tracks on its own, and you steer it by typing plain English
-at a prompt — "something with more energy", "bring the bass back in", "cut". A
-local llama3.1:8b model running under Ollama turns that text into commands; no
-API key is needed and nothing leaves your machine. The design problem it solves
-is that an LLM answers in seconds while an audio callback has milliseconds, so
-inference is kept entirely off the audio path: the engine never blocks on the
-model, and if the model is slow or absent, typed input falls back to keyword
-matching and the music keeps playing. There is a DJ-controller-style web UI
-(`--ui`) alongside the terminal REPL.
+A two-deck DJ that mixes a set on its own: it picks each next track, matches
+tempo and key, designs the transition, checks it before it plays, and hands
+voices and basslines from one track to the next on the phrase. You steer it by
+typing plain English at a terminal prompt or from a web UI, and you can take
+over at any moment.
 
-For the full architecture write-up — the threading model, the scheduler, the
-transition library, the supervisor and the reasoning behind each — see
-**[docs/DESIGN.md](docs/DESIGN.md)**.
+Everything runs on your machine. The language model is llama3.1:8b through
+Ollama: no API key, nothing leaves the computer. The model only ever turns
+your words into a request; tracks, tempos and transitions are chosen by
+deterministic code, so every decision can be explained from the log.
 
-## Prerequisites
+```text
+$ python -m djai play --ui --autostart
 
-- **Python 3.11+** (developed on 3.12)
-- **Ollama** — install from [ollama.com/download](https://ollama.com/download), then:
-  ```bash
-  ollama pull llama3.1:8b
-  ollama list                              # llama3.1:8b should appear
-  curl http://localhost:11434/api/tags     # should return JSON
-  ```
-  On Windows the tray app starts the server; otherwise run `ollama serve`.
-  `ollama ps` shows whether the model is resident on the GPU.
-- **Rubber Band CLI** (optional but recommended) — used for pitch-preserving
-  time stretch (key lock). Install it so that `rubberband` is on your `PATH`:
-  macOS `brew install rubberband`, Debian/Ubuntu `apt install rubberband-cli`,
-  Windows: download from [breakfastquay.com/rubberband](https://breakfastquay.com/rubberband/).
-  Without it, decks resample to match tempo instead, which shifts pitch. The
-  program still runs and logs the fallback.
-- **An audio output device.** `python -m djai devices` lists what it can see.
-
-## Install
-
-```bash
-git clone https://github.com/PeterKretschmer/djai/
-cd djai-github
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-
-pip install -e .                 # or: pip install -r requirements.txt
-```
-
-`requirements.txt` holds exact pinned versions; `pyproject.toml` holds the
-looser ranges. Either works.
-
-Optional extras:
-
-```bash
-pip install -e ".[dev]"          # pytest
-pip install -e ".[beats]"        # Beat This! grids + HDemucs stems (several GB)
-```
-
-The `beats` extra pulls in PyTorch. For GPU support install it from the CUDA
-index first — and note that stem separation also needs `torchaudio`:
-
-```bash
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu130
-pip install -e ".[beats]"
-```
-
-## Where to put your music
-
-Create a `tracks/` folder in the project root and put your audio files in it
-(`.mp3`, `.wav`, `.flac`, `.m4a`). It is gitignored, so nothing you drop there
-will be committed.
-
-```
-djai-github/
-├── tracks/        <- your music goes here
-├── cache/         <- analysis results, created automatically
-├── logs/          <- session logs, created automatically
-├── recordings/    <- only if you use --record
-└── renders/       <- only if you use render --keep-renders
-```
-
-Analyse the library once before the first play. This is offline, writes a
-`.json` + `.npz` per track into `cache/`, and is the slow step:
-
-```bash
-python -m djai analyze ./tracks/
-```
-
-Any path works — `tracks/` is just the default convention.
-
-## Run
-
-```bash
-python -m djai devices                 # list usable output devices
-python -m djai play                    # engine + terminal REPL
-python -m djai play --ui               # also serve the web UI
-python -m djai play --device 2 --blocksize 512
-python -m djai play --record           # record the master to recordings/
-```
-
-Then type at the prompt:
-
-```
-Now playing: 03_driver  125.0 BPM  1B (B major)
+Now playing: Animals  128.0 BPM  ...
 djai> something with more energy
-Going up - cueing a harder track for the next phrase.
 Cued: 09_stepper (128.0 BPM)
-Bass swap fires in 23 bars.
+djai> play levels next
+Queued Levels (plays next).
 djai> cut
 cut.
 ```
 
-`cut` is the panic path and is always honoured immediately, even mid-inference.
+## What it does
 
-## Configuration
+- **Mixes like a DJ.** Blends end where the outgoing track's outro starts.
+  When both tracks have a real drop, the drops are lined up and the outgoing
+  track plays whole through its build. Transitions are generated per pair, in
+  an invisible or a showy style, and never repeat a shape within four mixes.
+- **Hands over voices, not just faders.** With stems separated offline, a
+  singer leaves at a breath or the end of a sung line, never mid-word, before
+  the next one comes in, and two vocals never talk over each other. The
+  bassline changes hands where the incoming track actually has one.
+- **Keeps pitch while matching tempo** (Rubber Band key lock), lets the set's
+  tempo travel from track to track with pitch-locked glides, and can shift a
+  track by a semitone to make two keys agree.
+- **Checks a blend before you hear it.** Each transition is rendered offline
+  and compared with measurements of real DJ sets, then revised if it sags,
+  muddies or clips.
+- **Plans the night** with a persona (`default`, `guetta`, `hype`, `warmup`),
+  routes around your song requests, and reacts when the room's energy drops.
+- **Learns your taste** from "that worked" and "too early", in small bounded
+  steps you can roll back.
+- **Never goes silent.** The audio callback cannot be blocked by anything else
+  in the program, panic commands skip every layer, and a fallback player takes
+  over if the engine dies.
 
-Everything is optional environment variables — see
-[`.env.example`](.env.example) for all 52 with their defaults, and
-[docs/tuning.md](docs/tuning.md) for what is worth tuning. The ones you are
-most likely to touch:
-
-| Variable | Default | What it does |
-|---|---|---|
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | where the Ollama server is |
-| `OLLAMA_MODEL` | `llama3.1:8b` | the model to use |
-| `OLLAMA_TIMEOUT_S` | `8` | ceiling on one request; past it, keywords take over |
-| `AUDIO_BLOCKSIZE` | `2048` | frames per audio callback; lower is tighter but riskier |
-| `LOUDNESS_TARGET_LUFS` | `-14` | loudness every track is normalised to at load |
-| `TIME_STRETCH_ENABLED` | `1` | `0` makes every deck resample instead |
-| `KEY_LOCK_DEFAULT` | `1` | whether decks start with key lock on |
-
-The program reads the process environment directly; it does not parse `.env`
-itself. Export the variables, or use your shell's / IDE's `.env` support.
-
-## Tests
-
-The suite is large and memory-hungry; run it a file at a time rather than all
-at once:
+## Quick start
 
 ```bash
-python -m pytest tests/test_deck.py
+git clone https://github.com/PeterKretschmer/djai
+cd djai
+ollama pull llama3.1:8b
+pip install -e ".[beats,keylock]"
+
+python -m djai analyze ./tracks/        # offline: grids, key, structure, loudness
+python -m djai stems                    # offline, GPU: drums/bass/vocals/other
+python -m djai analyze ./tracks/        # again: reads the stems into the analysis
+python -m djai preflight                # check everything before you play
+python -m djai play --ui --autostart    # play, with the web UI
 ```
 
-## Licence
+Python 3.11 or newer. For GPU analysis and stems, install PyTorch with
+torchaudio from PyTorch's CUDA index first. Key lock uses the Rubber Band
+command-line tool (GPL); install it so `rubberband` is on your `PATH`: macOS
+`brew install rubberband`, Debian/Ubuntu `apt install rubberband-cli`, Windows
+from [breakfastquay.com/rubberband](https://breakfastquay.com/rubberband/). The `beats` extra adds the Beat
+This! beat tracker and the `keylock` extra adds pylibrb for pitch-locked
+glides; without them, analysis falls back to librosa and glides resample.
 
-The Rubber Band CLI, used at run time for key lock, is GPL-2.0-or-later and is
-not distributed with this repository — install it separately as described above.
+If Ollama is not running, everything still works: typed English falls back to
+keyword matching, and every command at the prompt works without the model.
+
+New here? The [tutorial](docs/tutorial-first-set.md) goes from a folder of
+tracks to a playing set, step by step.
+
+## Documentation
+
+| Read this | For |
+|---|---|
+| [Tutorial: your first set](docs/tutorial-first-set.md) | install, analyse, play, steer, take over |
+| [How-to guides](docs/how-to.md) | import grids, fix a grid, take a song request, take over and hand back, record, re-analyse, free the GPU, render one transition, pre-gig checks |
+| [Commands reference](docs/reference-commands.md) | every subcommand and flag, every prompt command, the action language |
+| [Configuration reference](docs/reference-configuration.md) | all 53 environment variables, with defaults (generated from `djai/config.py`) |
+| [How djai is built](docs/explanation-architecture.md) | the three layers, the real-time rules, scheduler bands, the feature bus, the supervisor, track analysis, where data lives |
+| [How a transition is made](docs/explanation-transitions.md) | placement, generation, the energy floor, stems and vocal handoff, preview and critic |
+| [Tempo and key](docs/explanation-tempo-and-key.md) | key lock, the travelling master tempo, rides and glides, the stretch cap, key tiers and key-shift |
+| [Choosing, planning and learning](docs/explanation-planning-and-learning.md) | the selector, the set planner and personas, the closed loop, feedback |
+| [Tuning against reference sets](docs/tuning.md) | how transition defaults were measured from real DJ sets |
+| [SPEC.md](SPEC.md) | what the system must do, section by section, and how each is checked |
+| [PROGRESS.md](PROGRESS.md) | the first brief's phase reports and measurements |
+| [BLOCKERS.md](BLOCKERS.md) | known limits, deferrals and open items |
+
+## Known limits
+
+The full list, with evidence, is in [BLOCKERS.md](BLOCKERS.md). The ones you
+are most likely to meet:
+
+- **Drop detection is a loudness heuristic.** "Real" drops are found from the
+  full mix's level; a vocal-only breakdown reads as quiet, and a labelled drop
+  can be wrong.
+- **Sung words are a manual batch.** A new track gets no transcribed words
+  until `scratch/phase7b/transcribe.py` runs on it, and its handovers use the
+  vocal stem's level alone until then. On the test crate, 8 of 101 tracks have
+  words too unreliable to use (misread languages, vocal chops). The timing
+  between the two singers is still being tuned.
+- **Key accuracy is unmeasured.** Key comes from Krumhansl-Schmuckler
+  profiles, which find the tonic reliably and sometimes confuse minor with its
+  relative major (harmless on the Camelot wheel). No track in the test crate
+  carried a key tag to check against.
+- **Key lock needs a stretch first.** A whole-track stretch takes 14-20 s. A
+  blend armed sooner gets its own bars stretched first, and a deck with
+  neither ready resamples, which moves pitch.
+- **Drift is measured against the grid, not the music.** A track whose own
+  tempo wanders from its grid cannot be followed. Fix weak grids by hand or by
+  importing them.
+- **The callback is not strictly allocation-free.** `scipy.sosfilt` returns
+  temporaries; nothing persists.
+- **No MIDI and no live input.** The room microphone is planned but not wired.
+- **Pick your output device deliberately.** `play` falls back across host APIs
+  until one opens; run `python -m djai devices` and pass `--device`.
+
+## Testing
+
+The full suite is too large for one process on a 16 GB machine, so run it one
+file at a time:
+
+```bash
+for f in tests/test_*.py; do python -m pytest -q "$f" || echo "FAILED: $f"; done
+```
+
+59 files, 1,536 tests at Phase 7b's sign-off (2026-10-08). The audio callback
+is driven directly in tests rather than by PortAudio, so timing assertions are
+deterministic and no sound card is needed; `tests/synth.py` renders synthetic
+tracks with known tempo, key and structure.
+
+## Layout
+
+```text
+djai/
+  analysis.py        offline analysis and the JSON + npz cache
+  beat_tracker.py    Beat This! grids and grid confidence
+  understanding.py   mix points, uncertainty, embeddings
+  stems.py           stem separation and the mixes decks play
+  deck.py            playhead, key lock, LR4 EQ, filter, loops
+  engine.py          the audio callback, two decks, master clock
+  transition.py      transition shapes, generation, the energy floor
+  scheduler.py       commands released on musical time, in bands
+  telemetry.py       the feature bus out of the callback
+  supervisor.py      validator, drift monitor, session log
+  selector.py        next-track choice, tempo paths, tiers
+  planner.py         set plans, personas, the narrative critic
+  preview.py         render and measure a transition before it plays
+  critic.py          distance from the reference sets
+  revise.py          rules first, then the model once
+  room.py            output proxies and the closed energy loop
+  feedback.py        verdicts, preferences, versioned models
+  intent.py          the only LLM call, to local Ollama
+  actions.py         the action language (`act`)
+  glue.py            gestures that mask an interrupt
+  songs.py           fuzzy song lookup and suggestions
+  setstate.py        crash-safe cue queue and set state
+  fallback.py        the player of last resort and its watchdog
+  library_import.py  Rekordbox and Serato import
+  waveform.py        three-band waveforms for the UI
+  ui_server.py       the web UI and its panic path
+  cli.py             the prompt, the session, the subcommands
+static/              the web UI page
+tests/               one file per area; run file by file
+docs/                the documentation above
+```

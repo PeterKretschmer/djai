@@ -89,6 +89,14 @@ RATE_RESTORE_EPS: float = 1e-6
 #: this the resampling pitch shift is too obvious to use.
 MAX_RATE_DELTA: float = 0.08
 
+
+def _beyond_stretch(delta: float) -> bool:
+    """Past the stretch range, allowing for float error: a rate clamped to
+    exactly 1.08 has ``abs(1.08 - 1.0) == 0.08000000000000007``, and refusing
+    it stalled cueing until the live deck ran out (session_20261021_140206:
+    309 rejected loads, then a cut)."""
+    return delta > MAX_RATE_DELTA + 1e-9
+
 #: A transition may not start before this fraction of the outgoing track has
 #: played. Purely a regression guard: transitions were being scheduled at the
 #: first phrase boundary after track *selection* rather than back from the
@@ -470,14 +478,20 @@ class Supervisor:
         For the master deck this is just its phase against the free-running
         counter -- exact by definition.
 
-        For the other deck we want its **bar lines to coincide with the master
-        deck's**, so the baseline is the bar difference between the two decks,
-        rounded to a whole bar. Rounding the offset against ``master_beat``
-        instead -- which is what this used to do -- is wrong: that counter runs
-        free from the moment a track was loaded and has no particular phase
-        relative to the master deck's bars, so snapping to it could land a beat
-        out. Measured: a +469 ms baseline error at the start of a transition,
-        which then drove a resync every bar that never converged.
+        For the other deck we want its **beat lines to coincide with the master
+        deck's**, so the baseline is the beat difference between the two decks'
+        grids, rounded to a whole beat. Rounding the offset against
+        ``master_beat`` alone -- which is what this once did -- is wrong: that
+        counter runs free from the moment a track was loaded and has no
+        particular phase relative to the master deck's grid. Measured: a +469 ms
+        baseline error at the start of a transition, which then drove a resync
+        every bar that never converged.
+
+        A whole beat, not a whole bar: which beat of the bar the entry lands on
+        is placement's decision. Drop alignment (7a D18) puts the two drops on
+        the same beat even when they sit on different beats of their bars, and
+        rounding to a bar read that as 1-2 beats of drift and jumped the
+        incoming deck mid-blend (session_20261014_200847: +952 ms, +472 ms).
         """
         raw = actual - master_beat
         if deck.name == self.engine.master_deck or master is None:
@@ -494,21 +508,10 @@ class Supervisor:
         if master_deck.track is None or master_deck is deck or master_offset is None:
             return raw
 
-        a = master_deck.track.analysis
-        b = deck.track.analysis
-        dbo_a = phrase.downbeat_offset_beats(a)
-        dbo_b = phrase.downbeat_offset_beats(b)
-        bpb = phrase.BEATS_PER_BAR
-
-        # Where the master deck is *supposed* to be, in its own bars. That grid,
-        # not the free counter, is what the other deck has to line up with.
-        master_bar = (master_beat + master_offset - dbo_a) / bpb
-        own_bar = (actual - dbo_b) / bpb
-        bars_apart = round(own_bar - master_bar)
-
-        # Solve expected_beat = master_beat + offset for the offset that makes
-        # own_bar == master_bar + bars_apart.
-        return master_offset - dbo_a + dbo_b + bpb * bars_apart
+        # Where the master deck is *supposed* to be on its own grid -- that,
+        # not the free counter, is what the other deck has to line up with --
+        # and the whole number of beats this deck sits from it.
+        return master_offset + round(actual - (master_beat + master_offset))
 
     def nominal_rate(self, deck: Deck) -> float:
         """The beatmatched rate this deck should sit at, ignoring any nudge.
@@ -1163,7 +1166,7 @@ class Supervisor:
                 return f"track {track_id!r} is not in the analysis cache"
             if not Path(cmd.track.analysis.path).exists():
                 return f"audio file is missing: {cmd.track.analysis.path}"
-            if cmd.rate <= 0 or abs(cmd.rate - 1.0) > MAX_RATE_DELTA:
+            if cmd.rate <= 0 or _beyond_stretch(abs(cmd.rate - 1.0)):
                 return (
                     f"rate {cmd.rate:.4f} is outside the +-"
                     f"{MAX_RATE_DELTA:.0%} stretch range"
@@ -1203,7 +1206,7 @@ class Supervisor:
             # at all: the automation could not cue, and the room went quiet.
             # Every longer shape still has to be inside the range.
             is_cut = cmd.total_frames <= max(self.engine.blocksize, 1)
-            if not is_cut and reference > 0 and bpm_delta / reference > MAX_RATE_DELTA:
+            if not is_cut and reference > 0 and _beyond_stretch(bpm_delta / reference):
                 return (
                     f"decks are {bpm_delta:.1f} BPM apart, beyond the "
                     f"{MAX_RATE_DELTA:.0%} stretch range"
@@ -1270,7 +1273,7 @@ class Supervisor:
             return None
 
         if isinstance(cmd, SetRate):
-            if cmd.rate <= 0 or abs(cmd.rate - 1.0) > MAX_RATE_DELTA:
+            if cmd.rate <= 0 or _beyond_stretch(abs(cmd.rate - 1.0)):
                 return f"rate {cmd.rate:.4f} is outside the stretch range"
             return None
 

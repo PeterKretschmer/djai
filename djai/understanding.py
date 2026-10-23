@@ -413,6 +413,7 @@ def correct_structure(
         ta.vocal_bars = [[int(a), int(b)] for a, b in vocal_bars]
         n_bars = max(1, bar_energy(ta).size)
         ta.vocal_fraction = round(sum(b - a for a, b in ta.vocal_bars) / n_bars, 4)
+        ta.vocal_source = "manual"
     ta.structure_manually_corrected = True
     derive(ta)
 

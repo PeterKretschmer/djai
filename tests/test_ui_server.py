@@ -350,6 +350,37 @@ def test_the_feed_keeps_every_frame_inside_the_100ms_bar(ui):
     )
 
 
+def test_a_request_that_raises_is_answered_and_the_socket_lives_on(ui, monkeypatch):
+    """Seen live: a request that raised killed the booth's socket, so its
+    reply and every later one were lost."""
+    server, client, _session = ui
+
+    def boom(_text):
+        raise PermissionError("[WinError 32] set_state.json is in use")
+
+    monkeypatch.setattr(server, "handle_text", boom)
+    with client.websocket_connect("/ws") as sock:
+        sock.receive_text()
+        sock.send_text(json.dumps({"type": "text", "text": "raise the energy"}))
+        for _ in range(40):
+            msg = json.loads(sock.receive_text())
+            if msg.get("type") == "reply":
+                assert "did not work" in msg["text"] and "WinError 32" in msg["text"]
+                break
+        else:
+            pytest.fail("the failing request was never answered")
+        # Still serving: state frames keep coming.
+        assert "decks" in json.loads(sock.receive_text())
+
+
+def test_an_override_that_raises_comes_back_as_json_not_a_500(ui, monkeypatch):
+    server, client, _session = ui
+    monkeypatch.setattr(server, "skip_next", lambda: (_ for _ in ()).throw(PermissionError("in use")))
+    r = client.post("/override/skip")
+    assert r.status_code == 200
+    assert r.json()["ok"] is False and "in use" in r.json()["error"]
+
+
 def test_garbage_on_the_socket_is_ignored_rather_than_fatal(ui):
     _server, client, _session = ui
     with client.websocket_connect("/ws") as sock:
@@ -394,7 +425,7 @@ def test_typed_text_takes_the_same_route_as_the_repl(ui):
 def test_the_page_is_served_with_the_controls_the_phase_requires(ui):
     _server, client, _session = ui
     body = client.get("/").text
-    for needed in ("wave-a", "wave-b", "btn-cut", "btn-kill", "btn-stop",
+    for needed in ("wave-a", "wave-b", "btn-panic", "btn-cut", "btn-stop",
                    "queue-list", "s-drift", "s-llm", "app.js"):
         assert needed in body, f"missing {needed} in index.html"
 
@@ -438,13 +469,30 @@ def _track(session, tid):
     return next(t for t in session.crate if t.track_id == tid)
 
 
+def test_the_channel_meter_follows_the_deck_and_reads_zero_when_stopped(ui):
+    server, _client, session = ui
+    live = session.live_deck
+    drive(session.engine, 4, BLOCK)
+    level = server.state()["decks"][live]["level"]
+    assert 0.0 < level <= 1.5, level
+
+    # The fader is what the meter reads: half the gain, about half the peak.
+    session.engine.submit(SetGain(deck=live, gain=0.5, execute_at=IMMEDIATE))
+    drive(session.engine, 40, BLOCK)
+    halved = server.state()["decks"][live]["level"]
+    assert halved == pytest.approx(level / 2, rel=0.2)
+
+    other = "b" if live == "a" else "a"
+    assert server.state()["decks"][other]["level"] == 0.0
+
+
 def test_the_library_lists_the_crate_with_its_warnings(ui):
     server, client, session = ui
     rows = server.library()
     assert {r["track_id"] for r in rows} == {t.track_id for t in session.crate}
 
     row = next(r for r in rows if r["track_id"] == "mid")
-    for key in ("title", "bpm", "camelot", "duration_s", "grid_confidence",
+    for key in ("title", "artist", "bpm", "camelot", "duration_s", "grid_confidence",
                 "estimated", "weak_grid", "warn"):
         assert key in row
     # This crate is clean, so nothing should be flagged.
@@ -712,10 +760,10 @@ def test_the_socket_still_accepts_a_plain_chat_line(ui):
 def test_the_page_has_the_controller_layout(ui):
     _server, client, _session = ui
     body = client.get("/").text
-    for needed in ("platter-a", "platter-b", "play-a", "play-b",
-                   "cuept-a", "cuept-b", "eq-a-low", "eq-b-high",
-                   "fader-a", "xfader", "lib-rows", "lib-filter",
-                   "meter-a", "held", "btn-resume-auto"):
+    for needed in ("play-a", "play-b", "cuept-a", "cuept-b", "fader-a",
+                   "lib-rows", "lib-filter", "held", "btn-resume-auto",
+                   "timeline", "ribbon", "btn-lock", "btn-skip", "btn-redo",
+                   "take-a", "take-b", "cmd", "status"):
         assert needed in body, f"missing {needed} in index.html"
 
 
@@ -1018,9 +1066,224 @@ def test_a_missing_teardown_step_is_skipped_quietly():
 def test_the_faders_are_live_controls_in_the_page(ui):
     _server, client, _session = ui
     body = client.get("/").text
-    for control in ('id="fader-a"', 'id="fader-b"', 'id="xfader"'):
+    for control in ('id="fader-a"', 'id="fader-b"'):
         tail = body[body.index(control):body.index(control) + 260]
         assert "disabled" not in tail, f"{control} must be operable"
     js = (ui_server.STATIC_DIR / "app.js").read_text(encoding="utf-8")
-    assert '"level"' in js and '"crossfader"' in js
+    assert '"level"' in js
 
+
+
+# --- the booth redesign's adapter: timeline, PANIC hold, skip, redo -------------
+
+
+def _armed(session):
+    assert session.cue_next(origin="test")
+    drive(session.engine, 4, BLOCK)
+    assert session.arm_transition(origin="test") is not None
+    return session._cued.analysis.track_id
+
+
+def test_the_timeline_counts_down_and_panic_hold_drops_the_armed_blend(ui):
+    server, client, session = ui
+    _armed(session)
+    s = server.state()
+    assert s["timeline"]["next"]["title"] and s["timeline"]["bars"]
+    assert s["timeline"]["starts_in_s"] is not None
+    assert s["timeline"]["technique"]
+    assert 1 <= s["decks"][session.live_deck]["energy_level"] <= 10
+
+    assert client.post("/panic/hold").json()["ok"] is True
+    assert len(session.scheduler) == 0 and not session._transition_armed
+    s = server.state()
+    assert s["panic"] and s["frozen"] and s["timeline"]["starts_in_s"] is None
+
+    client.post("/override/resume")
+    assert not server.state()["panic"]
+
+
+def test_panic_hold_backs_out_of_a_running_blend(ui):
+    _server, client, session = ui
+    engine = session.engine
+    assert session.cue_next(0.0)
+    drive(engine, 2, BLOCK)
+    engine.submit(StartTransition(from_deck="a", to_deck="b",
+                                  total_frames=SAMPLE_RATE * 40, execute_at=IMMEDIATE))
+    drive(engine, 4, BLOCK)
+    assert engine.transition_active
+
+    client.post("/panic/hold")
+    drive(engine, 200, BLOCK)
+    assert not engine.transition_active
+    assert engine.deck("a").playing, "PANIC must keep the current track"
+
+
+# --- found by using the booth with the real model --------------------------------
+
+
+def test_a_skip_waits_for_the_autopilots_decision_instead_of_racing_it(ui):
+    """Seen live: Skip cued Dream and, in the same instant, the autopilot's
+    own cue put the queued track over it; the skip was silently lost."""
+    import threading
+
+    server, _client, session = ui
+    held, release, done = threading.Event(), threading.Event(), []
+
+    def tick():  # the autopilot, mid-decision
+        with session.control_lock:
+            held.set()
+            release.wait(5)
+
+    t1 = threading.Thread(target=tick)
+    t1.start()
+    held.wait(5)
+    t2 = threading.Thread(target=lambda: done.append(server.override("skip")))
+    t2.start()
+    time.sleep(0.3)
+    assert not done, "the skip must wait for the autopilot's decision"
+    release.set()
+    t2.join(10)
+    t1.join(5)
+    assert done and done[0]["ok"]
+
+
+def test_the_autopilots_tick_runs_under_the_control_lock(session, monkeypatch):
+    import threading
+
+    inside, release, seen = threading.Event(), threading.Event(), []
+
+    def tick():
+        inside.set()
+        release.wait(5)
+
+    monkeypatch.setattr(session, "_autopilot_tick", tick)
+    loop = threading.Thread(target=session._autopilot_loop, daemon=True)
+    loop.start()
+    assert inside.wait(5)
+    t = threading.Thread(target=lambda: seen.append(session.control_lock.acquire(blocking=False)))
+    t.start()
+    t.join(5)
+    release.set()
+    session._stop.set()
+    loop.join(5)
+    assert seen == [False], "another thread got the lock in the middle of a tick"
+
+
+def test_go_arms_on_the_first_press_once_the_track_lands(ui):
+    """It used to answer 'Cued a track; say go again' and need a second press."""
+    import threading
+
+    _server, _client, session = ui
+    assert not session.has_cued_track()
+    replies = []
+    t = threading.Thread(target=lambda: replies.append(session.force_transition()))
+    t.start()
+    while t.is_alive():  # the audio callback keeps running meanwhile
+        drive(session.engine, 1, BLOCK)
+    # One press: the track landed and the blend was armed, or the supervisor
+    # gave its own reason -- never "press go again".
+    assert "again" not in replies[0] and "still loading" not in replies[0], replies
+    idle = session.engine.deck(session.cued_deck()).track
+    assert idle is not None and idle.analysis.track_id == session._cued.analysis.track_id
+
+
+def test_go_says_why_nothing_could_be_cued(ui, monkeypatch):
+    _server, _client, session = ui
+
+    def refuse(*_a, **_k):
+        session._report_no_cue("deck b is the one playing", "manual")
+        return False
+
+    monkeypatch.setattr(session, "cue_next", refuse)
+    assert session.force_transition() == "Nothing to blend into: deck b is the one playing."
+
+
+def test_a_queued_track_says_it_plays_after_the_one_already_cued(ui):
+    _server, _client, session = ui
+    assert session.cue_next(origin="test")
+    cued = session._cued.title
+    other = next(t for t in session.crate
+                 if t.track_id not in (session._cued.analysis.track_id,
+                                       session.engine.deck(session.live_deck).track.analysis.track_id))
+    reply = session.cue_track(other, "next")
+    assert f"plays after {cued}" in reply, reply
+
+
+def test_vocal_next_picks_a_vocal_led_track_or_says_there_is_none(ui):
+    server, _client, session = ui
+    assert "No vocal-led track" in server.handle_text("vocal next")["text"]
+
+    live = session.engine.deck(session.live_deck).track.analysis.track_id
+    singer = next(t for t in session.crate if t.track_id != live)
+    object.__setattr__(singer, "vocal_fraction", 0.9)
+    reply = server.handle_text("play something with vocals next")["text"]
+    assert singer.title in reply, reply
+    assert session._forced_next is None or session._forced_next.track_id == singer.track_id
+
+
+def test_lock_in_the_booth_points_at_the_resume_button(ui):
+    server, _client, _session = ui
+    assert server.override("freeze")["text"] == (
+        "Locked: the AI will not cue or blend until you press Resume AI.")
+
+
+def test_skip_pins_a_different_track_and_redo_keeps_the_cued_one(ui):
+    server, client, session = ui
+    skipped = _armed(session)
+    reply = client.post("/override/skip").json()
+    assert reply["ok"], reply
+    assert not session._transition_armed
+    assert server.state()["timeline"]["next"]["track_id"] != skipped
+
+    session._forced_next = None
+    kept = _armed(session)
+    assert client.post("/override/redo").json()["ok"]
+    assert not session._transition_armed and session._cued.analysis.track_id == kept
+
+
+def test_a_model_reply_that_lands_after_panic_is_not_applied(session):
+    from types import SimpleNamespace
+
+    server = UIServer(session, intent_engine=None)
+    server.intent_engine = SimpleNamespace(
+        available=True, model="stub", base_url="",
+        interpret=lambda text, st: (server._hold_everything(), SimpleNamespace())[1],
+    )
+    assert "Not applied" in server.handle_text("raise the energy")["text"]
+
+
+def test_a_model_reply_that_lands_after_a_manual_change_is_not_applied(session, monkeypatch):
+    """Seen using the booth: 'vocal next' took 3.8 s, the operator pressed
+    Skip meanwhile, and the late reply re-cued over the skip."""
+    from types import SimpleNamespace
+
+    server = UIServer(session, intent_engine=None)
+    applied = []
+    monkeypatch.setattr(ui_server_cli(), "apply_intent", lambda s, i: applied.append(i))
+    server.intent_engine = SimpleNamespace(
+        available=True, model="stub", base_url="",
+        interpret=lambda text, st: (server.override("skip"),
+                                    SimpleNamespace(action="next_track", params={}, reply="ok",
+                                                    ok=True, error=None, fallback=None, latency_s=3.8))[1],
+    )
+    assert "Not applied" in server.handle_text("make it groovier")["text"]
+    assert not applied
+
+    # With nothing done by hand meanwhile, the reply still acts.
+    server.intent_engine.interpret = lambda text, st: SimpleNamespace(
+        action="next_track", params={}, reply="ok", ok=True, error=None, fallback=None, latency_s=1.0)
+    assert server.handle_text("make it groovier")["text"] == "ok"
+    assert len(applied) == 1
+
+
+def ui_server_cli():
+    from djai import cli
+    return cli
+
+
+def test_a_model_designed_blend_is_named_by_its_move():
+    from djai.transition import TransitionParams
+
+    assert ui_server._technique(TransitionParams(name="llm", echo_bars=2)) == "Echo out"
+    assert ui_server._technique(TransitionParams(name="llm")) == "EQ swap"
+    assert ui_server._technique(TransitionParams(name="gen_long_blend")) == "long_blend"

@@ -305,6 +305,10 @@ class Candidate:
     #: and the similarity terms. What the ranking added up, and what a
     #: preference learned from the operator's choices moves (djai.feedback).
     terms: dict = field(default_factory=dict)
+    #: Strictness tier, ranked before the score (Phase 7a step 9): 1 a
+    #: compatible key -- same, relative or adjacent -- within 5%; 2 a key-shift
+    #: makes it 1; 3 anything else a tempo path can blend. See :func:`pick_tier`.
+    tier: int = 3
 
     def reason(self) -> str:
         text = (
@@ -326,7 +330,7 @@ class Candidate:
             )
         if self.penalties:
             text += " | penalised: " + ", ".join(self.penalties)
-        return text
+        return f"{text} | tier {self.tier}"
 
 
 def _intensity(track: TrackAnalysis | None) -> float | None:
@@ -534,6 +538,97 @@ _KEY_SCORE = {
 }
 
 
+def shift_camelot(code: str | None, semitones: int) -> str | None:
+    """A Camelot code moved by ``semitones``: one semitone is 7 steps round the
+    wheel, same letter. Unparseable codes come back unchanged."""
+    parsed = parse_camelot(code or "")
+    if parsed is None or semitones == 0:
+        return code
+    number, letter = parsed
+    return f"{(number - 1 + 7 * semitones) % 12 + 1}{letter}"
+
+
+#: "Within 5%" for the strict tiers: the candidate's native tempo, or its half
+#: or double, within this of the playing tempo -- matched by stretch alone.
+STRICT_BPM: float = 0.05
+#: Relations a key-shift may turn a clash into (tier 2).
+KEY_SHIFT_TARGETS: tuple[str, ...] = ("same", "relative", "adjacent")
+
+
+def pick_tier(current_key: str | None, track_key: str | None,
+              path: "TempoPath | None", key_shift: bool = False) -> int:
+    """Where a candidate stands before its score is looked at (Phase 7a step 9).
+
+    The operator's rule -- the key may change one letter OR one number (8A to
+    8B, or to 7A/9A), within 5% of the BPM -- as a preference, not a filter (a
+    hard filter strands 11-20 of 105 tracks). A diagonal (8A to 9B) is not in it
+    (D8, 2026-09-29).
+    1 same, relative or adjacent key within :data:`STRICT_BPM` with no ride;
+    2 a clash a +-1 semitone key-shift turns into tier 1, when the incoming deck
+    can be shifted (``key_shift``); 3 anything else blendable. Same and adjacent
+    share a tier on purpose: ranking exact over adjacent cost the energy
+    journey +17%, over the operator's 10% budget; merged it is +6.6%.
+    A ride-rescued pair is never tier 1 or 2.
+    """
+    strict = (path is not None and not path.ride_percent
+              and abs(path.rate_b - 1.0) <= STRICT_BPM + 1e-9)
+    if not strict:
+        return 3
+    relation = key_relation(current_key, track_key)
+    if relation in KEY_SHIFT_TARGETS:
+        return 1
+    if key_shift and relation == "clash" and any(
+        key_relation(current_key, shift_camelot(track_key, s)) in KEY_SHIFT_TARGETS
+        for s in (1, -1)
+    ):
+        return 2
+    return 3
+
+
+#: How strictly key steers the ranking (docs/dj_research.md 3):
+#:
+#: * ``auto``   -- the tiers above: compatible keys first, never a filter.
+#: * ``strict`` -- "keep it in key": only same, relative, adjacent, or a clash
+#:   a key-shift rescues. The ranking falls back to ``auto`` rather than leave
+#:   nothing to play ("the wheel is a guide, not a rulebook", Mixed In Key).
+#: * ``boost``  -- one Camelot energy-boost move first, if one is in tempo:
+#:   "+2 on the same letter ... use it in moderation, when the room is ready
+#:   for a lift" (Mixed In Key); "+7 = +1 semitone" (Mixed In Key's book).
+#: * ``free``   -- ignore key tiers for a while ("have chunks of the set where
+#:   you ignore key", Digital DJ Tips); score alone ranks.
+HARMONIC_MODES: tuple[str, ...] = ("auto", "strict", "boost", "free")
+
+#: Camelot steps up, same letter, that are energy boosts: +2 is a whole tone,
+#: +7 a semitone. Both read as a lift, not a clash, when mixed quickly.
+BOOST_STEPS: tuple[int, ...] = (2, 7)
+
+
+def energy_boost(a: str | None, b: str | None) -> bool:
+    """Is ``a`` -> ``b`` a Camelot energy-boost move (+2 or +7, same letter)?"""
+    pa, pb = parse_camelot(a or ""), parse_camelot(b or "")
+    if pa is None or pb is None or pa[1] != pb[1]:
+        return False
+    return (pb[0] - pa[0]) % 12 in BOOST_STEPS
+
+
+def apply_harmonic(ranked: list["Candidate"], current_key: str | None,
+                   mode: str) -> list["Candidate"]:
+    """Reorder or narrow an already-ranked list by :data:`HARMONIC_MODES`."""
+    if mode == "strict":
+        keep = [c for c in ranked if c.key_relation in KEY_SHIFT_TARGETS or c.tier == 2]
+        return keep or ranked
+    if mode == "boost":
+        lift = [c for c in ranked
+                if energy_boost(current_key, c.track.camelot)
+                and not c.tempo_path.ride_percent
+                and abs(c.tempo_path.rate_b - 1.0) <= STRICT_BPM + 1e-9]
+        ids = {id(c) for c in lift}
+        return lift + [c for c in ranked if id(c) not in ids]
+    if mode == "free":
+        return sorted(ranked, key=lambda c: (-c.score, c.track.title))
+    return ranked
+
+
 def normalised_energy(track: TrackAnalysis, crate: list[TrackAnalysis]) -> float:
     """Map a track's raw RMS energy onto 0..1 across the crate.
 
@@ -565,8 +660,17 @@ def rank_candidates(
     weights: dict[str, float] | None = None,
     playing_bpm: float | None = None,
     travel: bool = False,
+    key_shift: bool = False,
+    harmonic: str = "auto",
 ) -> list[Candidate]:
-    """Score every eligible track, best first.
+    """Score every eligible track, best first: by tier, then by score.
+
+    The tier (:func:`pick_tier`) comes first, lexicographically: any tier-1
+    pair outranks any tier-2 one, whatever the score says. Within a tier the
+    score still ranks -- energy journey, learned weights, the repetition
+    penalties. ``key_shift`` says the incoming deck can be key-shifted, which
+    is what makes tier 2 possible. Nothing is filtered: tier 3 is still in the
+    list, and :func:`nearest_tempo` stays the last resort after it.
 
     ``playing_bpm`` is the tempo the mix is actually running at, which is not
     the playing track's printed tempo once a deck has been stretched or ridden;
@@ -678,11 +782,13 @@ def rank_candidates(
                 similarity=sim,
                 tempo_path=path,
                 terms={k: round(float(v), 4) for k, v in terms.items()},
+                tier=pick_tier(current.camelot if current else None, track.camelot,
+                               path if current_bpm else None, key_shift),
             )
         )
 
-    eligible.sort(key=lambda c: (-c.score, c.track.title))
-    return eligible
+    eligible.sort(key=lambda c: (c.tier, -c.score, c.track.title))
+    return apply_harmonic(eligible, current.camelot if current else None, harmonic)
 
 
 # --- planning a journey rather than a next track ----------------------------------
@@ -742,6 +848,8 @@ def plan_journey(
     target_bpm: float | None = None,
     playing_bpm: float | None = None,
     travel: bool = False,
+    key_shift: bool = False,
+    harmonic: str = "auto",
 ) -> Journey:
     """Plan the next few tracks together, and return the best plan.
 
@@ -781,7 +889,9 @@ def plan_journey(
                 crate, tip, seen, energy_direction, set_phase=set_phase,
                 history=list(history or []) + [c.track for c in chain],
                 cache_dir=cache_dir, weights=weights,
-                playing_bpm=tip_bpm or None, travel=travel,
+                playing_bpm=tip_bpm or None, travel=travel, key_shift=key_shift,
+                # A boost is one move, not three in a row: only the first step.
+                harmonic=harmonic if depth == 0 or harmonic != "boost" else "auto",
             )
             if not ranked:
                 extended.append((score, chain, tip, seen, tip_bpm))
@@ -809,7 +919,12 @@ def plan_journey(
             break
         extended.sort(key=lambda item: (-item[0], item[1][0].track.title if item[1] else ""))
         beam = extended[:JOURNEY_BEAM]
-    best_score, best_chain, _tip, _seen, _tip_bpm = beam[0]
+    # The tier of the step that actually plays comes first here too (7a step
+    # 9): a plan is chosen among those whose first track is the best tier on
+    # offer, then by score. Later steps are guesses and stay score-only.
+    best_tier = min((item[1][0].tier for item in beam if item[1]), default=3)
+    eligible = [item for item in beam if not item[1] or item[1][0].tier == best_tier]
+    best_score, best_chain, _tip, _seen, _tip_bpm = eligible[0]
     return Journey(steps=best_chain, score=round(best_score, 4))
 
 
@@ -862,6 +977,8 @@ def select_next(
     history: list[TrackAnalysis] | None = None,
     cache_dir=None,
     weights: dict[str, float] | None = None,
+    key_shift: bool = False,
+    harmonic: str = "auto",
 ) -> Candidate | None:
     """Best next track, or None if nothing in the crate fits.
 
@@ -870,5 +987,6 @@ def select_next(
     ranked = rank_candidates(
         crate, current, played, energy_direction, bpm_tolerance,
         set_phase=set_phase, history=history, cache_dir=cache_dir, weights=weights,
+        key_shift=key_shift, harmonic=harmonic,
     )
     return ranked[0] if ranked else None

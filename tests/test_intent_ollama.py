@@ -66,7 +66,7 @@ def test_request_matches_the_required_ollama_shape():
     assert captured["url"].endswith("/api/chat")
     assert body["model"] == config.OLLAMA_MODEL
     assert body["stream"] is False
-    assert body["keep_alive"] == "30m"
+    assert body["keep_alive"] == config.OLLAMA_KEEP_ALIVE
     assert body["format"] == RESPONSE_SCHEMA
     assert body["options"] == {
         "num_thread": 6,
@@ -323,3 +323,35 @@ def test_intent_dataclass_still_carries_what_the_repl_reads():
     assert intent.energy_direction == pytest.approx(1.0)
     assert intent.hold_bars == 16
     assert intent.fallback is None
+
+
+# --- keep-alive and unload (Phase 7a step 10) ----------------------------------
+
+
+def test_keep_alive_is_for_good_by_default_and_takes_a_duration():
+    assert config._keep_alive("-1") == -1
+    assert config._keep_alive("0") == 0
+    assert config._keep_alive("30m") == "30m"
+
+
+def test_unload_asks_ollama_to_drop_the_model():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"done": True})
+
+    ok, _ = engine_with(handler).unload()
+    assert ok
+    assert captured["url"].endswith("/api/generate")
+    assert captured["body"] == {"model": config.OLLAMA_MODEL, "keep_alive": 0}
+
+
+def test_unload_never_raises_when_the_server_is_down():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    ok, detail = engine_with(handler).unload()
+    assert not ok
+    assert "ConnectError" in detail

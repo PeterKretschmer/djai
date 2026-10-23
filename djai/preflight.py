@@ -166,21 +166,24 @@ def check_grid(
     )
     # A weak grid nobody has vouched for is quarantined, not a failure: the
     # system will not choose the track itself, and a person can still play and
-    # cue it deliberately. What fails preflight is a weak grid that is *not*
-    # quarantined -- one a person has corrected, whose stored confidence no
-    # longer describes the grid in the cache.
+    # cue it deliberately. A weak grid a person corrected is not quarantined
+    # and not a failure either -- it is said out loud (Phase 7b, operator:
+    # "corrected grid warn"). Re-analysis measures it against Beat This!, so a
+    # low number means the detector disagrees with the person (Levels: 0.00),
+    # not that the number is stale.
     quarantined = [t for t in weak if t.quarantined]
-    unguarded = [t for t in weak if not t.quarantined]
-    if unguarded:
-        return Check(
-            "grid", False,
-            f"{len(unguarded)} of {len(crate)} track(s) below grid confidence "
-            f"{threshold:.2f} and not quarantined:{listing(unguarded)}",
-        )
+    corrected = [t for t in weak if not t.quarantined]
 
     selectable = [t for t in crate if not t.quarantined]
     lowest = min(selectable, key=lambda t: t.grid_confidence) if selectable else None
     warnings = []
+    if corrected:
+        warnings.append(
+            f"{len(corrected)} track(s) corrected by hand but below grid "
+            f"confidence {threshold:.2f}: the detector disagrees with the "
+            f"correction. Trusted and selectable; worth one listen."
+            f"{listing(corrected)}"
+        )
     if quarantined:
         warnings.append(
             f"{len(quarantined)} track(s) quarantined below grid confidence "

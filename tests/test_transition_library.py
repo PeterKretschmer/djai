@@ -393,6 +393,19 @@ def test_a_weak_grid_forces_a_cut_and_says_so(session):
     assert "grid confidence" in choice.rule
 
 
+def test_a_grid_a_person_corrected_is_not_forced_to_a_cut(session):
+    """Phase 7b step 7: Levels, fixed by hand, measures 0.0 against Beat This!
+    and was cut out of every blend. A corrected grid is trusted, as
+    ``quarantined`` already trusts it."""
+    a, b = session.crate[0], session.crate[1]
+    object.__setattr__(b, "grid_confidence", 0.0)
+    object.__setattr__(b, "grid_manually_corrected", True)
+    assert "grid confidence" not in tr.choose_transition(_deck_for(a), b).rule
+    object.__setattr__(a, "grid_confidence", 0.0)
+    object.__setattr__(a, "grid_manually_corrected", True)
+    assert "grid confidence" not in tr.choose_transition(_deck_for(a), b).rule
+
+
 def test_a_big_tempo_gap_forces_a_cut(session):
     a, b = session.crate[0], session.crate[1]
     object.__setattr__(b, "bpm", a.bpm * 1.5)
@@ -515,3 +528,293 @@ def test_every_style_the_chooser_can_return_is_one_the_engine_implements(session
         choice = tr.choose_transition(_deck_for(a), b, {"style": style})
         assert choice.style in tr.STYLES
         tr.build_envelope(choice.style, SAMPLE_RATE, BLOCK)
+
+
+# --- Phase 7a step 4a: a floor under every blend ------------------------------------------
+
+
+def _designed(**kw):
+    base = dict(name="gen_test", length_bars=16.0, curve="linear", low_swap_bar=8,
+                low_swap_bars=1, deck_b_low_delay_bars=0, filter_sweep="none",
+                intensity=0.6)
+    base.update(kw)
+    return tr.TransitionParams(**base)
+
+
+def _env(params, bpm=128.0):
+    frames = tr.transition_frames(bpm, SAMPLE_RATE, transition_bars=params.length_bars)
+    return tr.build_envelope_from_params(params, frames, BLOCK, bpm, SAMPLE_RATE), frames
+
+
+def test_a_plain_crossfade_keeps_the_floor():
+    env, _ = _env(_designed())
+    assert tr.floor_bars(env, 16.0) == []
+
+
+def test_an_outgoing_acapella_while_the_incoming_bass_is_held_back_has_no_floor():
+    """Transition #5: deck A goes acapella at the first bar, deck B's bass is 8 bars away."""
+    env, _ = _env(_designed(deck_b_low_delay_bars=8))
+    bad = tr.floor_bars(env, 16.0, a_mixes=[(0, "acapella")], b_mixes=[(0, "instrumental")])
+    assert bad and bad[0] == 0
+
+
+def test_a_high_pass_on_the_outgoing_deck_counts_as_its_bass_gone():
+    """Transition #6: hp_out plus the incoming bass held back 12 bars. Since
+    7b D24 a managed swap holds the high-pass back until it, so the cut-out
+    is a high-pass with no managed swap."""
+    env, _ = _env(_designed(filter_sweep="hp_out", deck_b_low_delay_bars=12, low_swap_bar=None))
+    assert tr.floor_bars(env, 16.0)
+
+
+def test_the_repair_brings_the_incoming_bass_in_until_the_floor_holds():
+    params = _designed(filter_sweep="hp_out", deck_b_low_delay_bars=12, low_swap_bar=None,
+                       low_swap_bars=2)
+    env, frames = _env(params)
+    assert tr.floor_bars(env, 16.0)
+    fixed, note = tr.repair_floor(params, frames, BLOCK, 128.0, SAMPLE_RATE)
+    assert note and "floor kept" in note
+    assert fixed.deck_b_low_delay_bars < 12
+    assert tr.floor_bars(_env(fixed)[0], 16.0) == []
+
+
+def test_a_blend_that_already_keeps_the_floor_is_not_touched():
+    params = _designed()
+    _, frames = _env(params)
+    fixed, note = tr.repair_floor(params, frames, BLOCK, 128.0, SAMPLE_RATE)
+    assert note is None and fixed is params
+
+
+# --- Phase 7b D24: the low end changes hands where the music has it ------------------
+
+
+def test_the_swap_waits_for_the_incoming_bass():
+    """#5 (ear check, 7b): The Groovy Cat's bass arrives at bar 16; the swap was at 12."""
+    params = _designed(length_bars=24.0, low_swap_bar=12)
+    b_bass = [False] * 16 + [True] * 8
+    fixed, note = tr.bass_handover(params, [True] * 24, b_bass)
+    assert fixed.low_swap_bar == 16 and "arrives" in note
+
+
+def test_the_swap_never_comes_earlier_than_designed():
+    """Round 2, #10: moved up to where deck A's bass stem dipped, deck B's
+    fader was still near closed and the room lost the bass for 26 s."""
+    params = _designed(length_bars=16.0, low_swap_bar=12)
+    assert tr.bass_handover(params, [True] * 5 + [False] * 11, [True] * 16) == (params, None)
+
+
+def test_with_no_incoming_bass_the_outgoing_deck_keeps_it_to_the_end():
+    params = _designed(length_bars=16.0, low_swap_bar=8)
+    fixed, note = tr.bass_handover(params, [True] * 16, [False] * 16)
+    assert fixed.low_swap_bar == 15 and "no bass" in note
+
+
+def test_unknown_bass_or_a_double_drop_is_left_alone():
+    params = _designed()
+    assert tr.bass_handover(params, None, [True] * 16) == (params, None)
+    dd = _designed(double_drop_bars=8.0, low_swap_bar=0)
+    assert tr.bass_handover(dd, [True] * 16, [False] * 16) == (dd, None)
+
+
+def test_the_outgoing_high_pass_waits_for_the_bass_swap():
+    env, _ = _env(_designed(filter_sweep="hp_out", low_swap_bar=12))
+    n = env.shape[0]
+    before = env[: int(n * 11 / 16), tr.FROM_FILTER]
+    assert float(np.max(before)) == 0.0, "no high-pass on deck A before the swap"
+    assert float(env[int(n * 15 / 16), tr.FROM_FILTER]) > 0.0
+
+
+def test_the_floor_counts_only_a_deck_whose_music_has_bass():
+    """A fader up over a bass-less intro is no floor (D24)."""
+    env, _ = _env(_designed(low_swap_bar=4))
+    assert tr.floor_bars(env, 16.0) == []
+    b_bass = [False] * 10 + [True] * 6
+    holes = tr.floor_bars(env, 16.0, a_bass=[True] * 16, b_bass=b_bass)
+    assert holes and holes[0] >= 4 and holes[-1] < 10
+    fixed, _ = tr.bass_handover(_designed(low_swap_bar=4), [True] * 16, b_bass)
+    assert tr.floor_bars(_env(fixed)[0], 16.0, a_bass=[True] * 16, b_bass=b_bass) == []
+
+
+# --- Phase 7b D25: the hand-off waits for deck B's music -----------------------------
+
+
+def _with_dip(track, first_bar, bars, level=0.1):
+    import dataclasses
+
+    from djai import phrase
+
+    rms = list(track.beat_rms)
+    beat = int(round(phrase.beat_at_frame(track, phrase.frame_at_bar(track, first_bar))))
+    for i in range(beat, min(len(rms), beat + 4 * bars)):
+        rms[i] = rms[i] * level
+    return dataclasses.replace(track, beat_rms=rms)
+
+
+def test_a_dip_at_the_hand_off_runs_the_blend_on_until_deck_b_is_back(session):
+    """#12 (7b ear check): Body Talk went quiet just as deck A left."""
+    from djai import phrase
+
+    a, b = session.crate[0], session.crate[1]
+    start = phrase.frame_at_bar(a, 40.0)
+    entry = phrase.frame_at_bar(b, 8.0)
+    assert session._hand_off_wait(a, start, 16.0, b, entry) == 0, "no dip: as planned"
+    dipped = _with_dip(b, 24.0, 2)               # deck B's bars 24-25: right after the end
+    assert session._hand_off_wait(a, start, 16.0, dipped, entry) == 2
+    long_quiet = _with_dip(b, 24.0, 12)          # quieter for longer than the wait
+    assert session._hand_off_wait(a, start, 16.0, long_quiet, entry) == 0
+    late = phrase.frame_at_bar(a, a.mix_out_bar - 17.0)   # one bar of deck A left after it
+    assert session._hand_off_wait(a, late, 16.0, dipped, entry) == 0, "never past deck A's mix-out"
+
+
+# --- Phase 7b #9: a short exit gesture lands deck B's strong bar ------------------------
+
+
+def _with_drop(track, bar):
+    """``track`` with a real drop (a step up to 3x, about +9.5 dB) at ``bar``, cued."""
+    import dataclasses
+
+    from djai import analysis as an
+    from djai import phrase
+
+    rms = list(track.beat_rms)
+    beat = int(round(phrase.beat_at_frame(track, phrase.frame_at_bar(track, bar))))
+    for i in range(beat, len(rms)):
+        rms[i] = rms[i] * 3.0
+    cue = an.make_hot_cue(3, phrase.frame_at_bar(track, bar) / SAMPLE_RATE, "drop")
+    return dataclasses.replace(track, beat_rms=rms, hot_cues=list(track.hot_cues) + [cue])
+
+
+def test_a_short_exit_gesture_lands_deck_bs_drop_as_deck_a_leaves(session):
+    """#9 (7b ear check): a backspin out of a chorus into an intro was "the
+    placement of the transition". Deck B now enters so its drop is the moment
+    deck A is gone."""
+    from djai import phrase
+
+    b = _with_drop(session.crate[1], 40.0)
+    spin = tr.TransitionParams(name="gen_backspin", length_bars=4.0, curve="fast_in",
+                               backspin_bars=1.0, intensity=0.9)
+    entry, what = session._gesture_entry(spin, b, 8.0)
+    assert "drop" in what
+    assert phrase.bar_at_frame(b, entry) == pytest.approx(32.0, abs=0.01), "8 bars before bar 40"
+
+
+def test_only_short_showy_gestures_are_aligned(session):
+    b = _with_drop(session.crate[1], 40.0)
+    spin = tr.TransitionParams(name="gen_backspin", length_bars=4.0, backspin_bars=1.0)
+    blend = tr.TransitionParams(name="gen_blend", length_bars=16.0)
+    named = tr.TransitionParams(name="backspin", length_bars=4.0, backspin_bars=1.0)
+    assert session._gesture_entry(blend, b, 16.0) is None, "a blend is placed as a blend"
+    assert session._gesture_entry(spin, b, 4.0) is None, "too short a run-up for a phrase line"
+    assert session._gesture_entry(named, b, 8.0) is None, "an operator's named style is theirs"
+
+
+def test_without_a_drop_the_hook_lands_instead(session):
+    import dataclasses
+
+    from djai import phrase
+
+    b = session.crate[1]
+    hook_s = phrase.frame_at_bar(b, 48.0) / SAMPLE_RATE
+    b = dataclasses.replace(b, vocal_cues={"v": 1, "hook": hook_s, "hook_label": "lyric"})
+    riser = tr.TransitionParams(name="gen_riser", length_bars=8.0, riser_bars=8)
+    entry, what = session._gesture_entry(riser, b, 8.0)
+    assert what == "its lyric"
+    assert phrase.bar_at_frame(b, entry) == pytest.approx(40.0, abs=0.01)
+
+
+def test_deck_b_enters_later_so_its_bass_lands_on_the_swap(session):
+    """7b D30 (ear check #2, #3): Club Can't Handle Me's bass arrived after
+    Animals' fader had taken Animals' bass away. Entering it later lands its
+    bass on the designed swap instead."""
+    import dataclasses
+
+    from djai import phrase
+
+    a, b = session.crate[0], session.crate[1]
+    b = dataclasses.replace(b, bass_bars={"bar0": 0, "db": [-40.0] * 20 + [0.0] * 80})
+    a = dataclasses.replace(a, bass_bars={"bar0": 0, "db": [0.0] * 200})
+    start, entry = phrase.frame_at_bar(a, 40.0), phrase.frame_at_bar(b, 8.0)
+    design = tr.TransitionParams(name="gen_blend", length_bars=16.0, low_swap_bar=8)
+    assert session._bass_entry_shift(design, a, start, b, entry, 16.0) == 4, "bass at bar 12, swap at 8"
+    none = dataclasses.replace(design, low_swap_bar=None)
+    assert session._bass_entry_shift(none, a, start, b, entry, 16.0) == 0
+    far = dataclasses.replace(b, bass_bars={"bar0": 0, "db": [-40.0] * 30 + [0.0] * 70})
+    assert session._bass_entry_shift(design, a, start, far, entry, 16.0) == 0, "more than 8 bars: leave it to D24"
+    # The swap that plays: deck A's linear fade is under the floor before a
+    # swap designed at bar 14, so the floor rule brings it forward -- and
+    # deck B's bass (at 12) is aimed at that, not at the design's 14.
+    late = tr.TransitionParams(name="gen_blend", length_bars=16.0, low_swap_bar=14,
+                               curve="linear", low_swap_bars=1)
+    frames = tr.transition_frames(128.0, SAMPLE_RATE, transition_bars=16.0)
+    kept, _ = tr.repair_floor(late, frames, BLOCK, 128.0, SAMPLE_RATE)
+    assert kept.low_swap_bar < 12, "the floor rule brought the swap forward"
+    assert session._bass_entry_shift(late, a, start, b, entry, 16.0) == 0, "bass at 12, before the design's 14"
+    assert session._bass_entry_shift(late, a, start, b, entry, 16.0, frames, 128.0) == 12 - kept.low_swap_bar
+
+
+# --- Phase 7a D9: deck A holds until deck B's music arrives -----------------------
+
+
+class _Beats:
+    def __init__(self, rms):
+        self.beat_rms = list(rms)
+
+
+def test_bar_levels_read_a_quiet_intro_low_and_cap_the_rest():
+    # 8 quiet bars (-20 dB), then 24 bars at the track's typical level and above.
+    track = _Beats([0.1] * 32 + [1.0] * 64 + [2.0] * 32)
+    levels = tr.bar_levels(track, 0, 12)
+    assert levels[:8] == pytest.approx([0.1] * 8)
+    assert levels[8:] == [1.0] * 4, "capped at the track's own median"
+
+
+def test_deck_a_is_held_until_deck_b_arrives():
+    """Ear check #2, #2: Animals entered on its kick-less intro under Wild Ones
+    already filtered away; the room heard a 10 dB hole for 15 bars."""
+    params = _designed(filter_sweep="hp_out")
+    _, frames = _env(params)
+    fixed, note = tr.repair_floor(params, frames, BLOCK, 128.0, SAMPLE_RATE,
+                                  a_level=[0.7] * 16, b_level=[0.2] * 10 + [1.0] * 6)
+    assert fixed.deck_a_hold_bars == 10 and "deck A held 10" in note
+
+
+def test_no_hold_when_deck_b_is_there_or_deck_a_has_less_to_give():
+    params = _designed(filter_sweep="hp_out")
+    _, frames = _env(params)
+    here, note = tr.repair_floor(params, frames, BLOCK, 128.0, SAMPLE_RATE,
+                                 a_level=[0.7] * 16, b_level=[0.8] * 16)
+    assert here.deck_a_hold_bars == 0 and note is None
+    weaker, _ = tr.repair_floor(params, frames, BLOCK, 128.0, SAMPLE_RATE,
+                                a_level=[0.1] * 16, b_level=[0.3] * 16)
+    assert weaker.deck_a_hold_bars == 0, "both quiet: holding deck A adds nothing"
+
+
+def test_a_held_deck_a_stays_whole_then_plays_its_exit_and_deck_b_is_untouched():
+    import dataclasses
+
+    params = _designed(filter_sweep="hp_out")
+    held = dataclasses.replace(params, deck_a_hold_bars=12)
+    plain, _ = _env(params)
+    env, _ = _env(held)
+    per_bar = env.shape[0] / 16.0
+    hold_rows = env[: int(11.5 * per_bar)]
+    assert np.allclose(hold_rows[:, tr.FROM_GAIN], env[0, tr.FROM_GAIN])
+    assert np.allclose(hold_rows[:, tr.FROM_FILTER], 0.0), "no high-pass while held"
+    assert env[-1, tr.FROM_GAIN] == 0.0, "still handed over by the end"
+    b_cols = [tr.TO_GAIN, tr.TO_LOW, tr.TO_MID, tr.TO_HIGH, tr.TO_FILTER]
+    assert np.array_equal(env[:, b_cols], plain[:, b_cols])
+
+
+def test_deck_b_arriving_only_at_its_drop_holds_deck_a_to_the_drop():
+    """Ear check #2, #2 (final5): held to the blend's last bar, Wild Ones'
+    whole exit fell inside its build-up -- "cuts off the first track when
+    building tension for the drop". Deck B's drop is the arrival: deck A plays
+    through its build and the hand-over is the drop itself."""
+    params = _designed(filter_sweep="hp_out")
+    _, frames = _env(params)
+    held, note = tr.repair_floor(params, frames, BLOCK, 128.0, SAMPLE_RATE,
+                                 a_level=[0.8] * 16, b_level=[0.2] * 16)
+    assert held.deck_a_hold_bars == 16 and "held 16" in note
+    env, _ = _env(held)
+    assert np.allclose(env[:-1, tr.FROM_GAIN], env[0, tr.FROM_GAIN])
+    assert np.allclose(env[:-1, tr.FROM_FILTER], 0.0)
+    assert env[-1, tr.FROM_GAIN] == 0.0 and env[-1, tr.TO_GAIN] == 1.0

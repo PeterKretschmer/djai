@@ -174,14 +174,14 @@ def test_only_the_storage_only_schema_change_is_brought_forward(tmp_path, capsys
     """
     import json
 
-    # v7 is upgradable too: v8 only added structure fields that start empty.
-    # v8 too: v9 only added fields derived from what v8 already stores.
-    assert analysis.UPGRADABLE_FROM == (5, 6, 7, 8), "only the schema changes that re-measure nothing upgrade"
+    # v5-v9 used to upgrade in place. v11 re-measured the per-beat features
+    # (Phase 7a D20: they were a beat late), so nothing older is brought forward.
+    assert analysis.UPGRADABLE_FROM == (), "v11 re-measured the beat features"
 
     audio = tmp_path / "old.wav"
     audio.write_bytes(b"placeholder")
     a = make_analysis(title="old")
-    for version in (3, 4):
+    for version in (3, 4, 9, 10):
         d = json.loads(a.to_json())
         d["analysis_version"] = version
         d["path"] = str(audio)

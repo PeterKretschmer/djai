@@ -498,3 +498,14 @@ def test_nothing_is_cued_over_the_deck_the_engine_just_handed_over_to(tone_sessi
     _play(s, SAMPLE_RATE // 4)
     assert s.live_deck == new
     assert s.engine.deck(new).track is playing and s.engine.deck(new).playing
+
+
+def test_a_loop_wrap_that_falls_between_two_blocks_is_crossfaded():
+    """Phase 7a (action fuzz, payload 627): a wrap exactly on a block boundary
+    showed no step inside either block, so it got no seam crossfade -- a 0.12
+    full-scale click. Two blocks long and engaged on a block line, every wrap
+    of this loop falls between blocks."""
+    e = _tone_engine()
+    x = _render(e, 30, at={10: SetLoop(deck="a", start_frame=10 * 1024, length_frames=2048)})
+    assert e.deck_a.loop_active
+    assert _d2(x[1024:]) < 20 * TONE_D2
