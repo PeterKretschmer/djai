@@ -50,21 +50,20 @@
       <div class="takeover-ctl" id="ctl-a" hidden>
         <button class="btn" id="play-a">Play</button>
         <button class="btn" id="cuept-a">Cue</button>
-        <label class="fader">Level <input type="range" id="fader-a" min="0" max="1" step="0.01" value="1" /></label>
       </div>
     </section>
 
-    <!-- ============ the mixer, as the AI is moving it ============ -->
+    <!-- ============ the mixer: the AI's moves, and yours under a takeover ============ -->
     <section id="mixer" aria-label="Mixer">
       <div class="strip" data-deck="a" aria-label="Channel A">
-        <span class="strip-id">A</span>
+        <div class="strip-head"><span class="strip-id">A</span><span class="strip-mode" id="mode-a">AI</span></div>
         <div class="knobs">
-        <div class="knob" id="k-high-a"><i></i><span>Hi</span></div>
-        <div class="knob" id="k-mid-a"><i></i><span>Mid</span></div>
-        <div class="knob" id="k-low-a"><i></i><span>Low</span></div>
-        <div class="knob filter" id="k-filter-a"><i></i><span>Filter</span></div>
+          <div class="knob" id="k-high-a" data-band="high" role="slider" aria-label="Channel A high EQ" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0" aria-disabled="true"><i></i><span>Hi</span></div>
+          <div class="knob" id="k-mid-a" data-band="mid" role="slider" aria-label="Channel A mid EQ" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0" aria-disabled="true"><i></i><span>Mid</span></div>
+          <div class="knob" id="k-low-a" data-band="low" role="slider" aria-label="Channel A low EQ" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0" aria-disabled="true"><i></i><span>Low</span></div>
+          <div class="knob filter" id="k-filter-a" data-band="filter" role="slider" aria-label="Channel A filter" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0" aria-disabled="true"><i></i><span>Filter</span></div>
         </div>
-        <div class="vfader" id="vf-a" aria-label="Channel A fader"><i></i></div>
+        <div class="vfader" id="vf-a"><input type="range" id="fader-a" min="0" max="1" step="0.01" value="1" aria-label="Channel A fader" /></div>
         <div class="meter" id="meter-a" aria-label="Channel A level"><i class="fill"></i><i class="hold"></i></div>
       </div>
       <div class="master-strip">
@@ -73,15 +72,22 @@
         <span class="cap">Master</span>
       </div>
       <div class="strip" data-deck="b" aria-label="Channel B">
-        <span class="strip-id">B</span>
+        <div class="strip-head"><span class="strip-id">B</span><span class="strip-mode" id="mode-b">AI</span></div>
         <div class="knobs">
-        <div class="knob" id="k-high-b"><i></i><span>Hi</span></div>
-        <div class="knob" id="k-mid-b"><i></i><span>Mid</span></div>
-        <div class="knob" id="k-low-b"><i></i><span>Low</span></div>
-        <div class="knob filter" id="k-filter-b"><i></i><span>Filter</span></div>
+          <div class="knob" id="k-high-b" data-band="high" role="slider" aria-label="Channel B high EQ" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0" aria-disabled="true"><i></i><span>Hi</span></div>
+          <div class="knob" id="k-mid-b" data-band="mid" role="slider" aria-label="Channel B mid EQ" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0" aria-disabled="true"><i></i><span>Mid</span></div>
+          <div class="knob" id="k-low-b" data-band="low" role="slider" aria-label="Channel B low EQ" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0" aria-disabled="true"><i></i><span>Low</span></div>
+          <div class="knob filter" id="k-filter-b" data-band="filter" role="slider" aria-label="Channel B filter" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0" aria-disabled="true"><i></i><span>Filter</span></div>
         </div>
-        <div class="vfader" id="vf-b" aria-label="Channel B fader"><i></i></div>
+        <div class="vfader" id="vf-b"><input type="range" id="fader-b" min="0" max="1" step="0.01" value="1" aria-label="Channel B fader" /></div>
         <div class="meter" id="meter-b" aria-label="Channel B level"><i class="fill"></i><i class="hold"></i></div>
+      </div>
+      <!-- Equal-power: both decks at -3 dB in the middle, so a blend has no dip. -->
+      <div class="xfader-row" id="xf-row">
+        <span class="xf-end" data-deck="a">A</span>
+        <input type="range" id="xfader" min="0" max="1" step="0.005" value="0.5" aria-label="Crossfader" />
+        <span class="xf-end" data-deck="b">B</span>
+        <span class="xf-curve" title="Equal-power curve: no level dip in the middle"><svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3 C 20 3, 30 8, 38 18" /><path d="M2 18 C 10 8, 20 3, 38 3" /></svg>Equal<br />power</span>
       </div>
     </section>
 
@@ -116,7 +122,6 @@
       <div class="takeover-ctl" id="ctl-b" hidden>
         <button class="btn" id="play-b">Play</button>
         <button class="btn" id="cuept-b">Cue</button>
-        <label class="fader">Level <input type="range" id="fader-b" min="0" max="1" step="0.01" value="1" /></label>
       </div>
     </section>
 
@@ -224,6 +229,7 @@
 </div>
 
 <script src="/static/wavemath.js"></script>
+<script src="/static/dragmath.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

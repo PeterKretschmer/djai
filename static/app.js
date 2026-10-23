@@ -220,6 +220,7 @@ function render() {
   if (wasHeld && !held) takeover.a = takeover.b = false;
   wasHeld = held;
   DECKS.forEach(renderDeck);
+  renderMixer();
   renderTimeline();
   renderQueue();
 
@@ -362,8 +363,18 @@ const EQ_FULL_BOOST = 2;  // +6 dB at the right stop
 const eqAngle = (g) => (g <= 1 ? -135 * (1 - Math.max(0, g)) : 135 * Math.min(1, (g - 1) / (EQ_FULL_BOOST - 1)));
 function setKnob(id, angle, active) {
   const k = $(id);
+  // A knob in the operator's hand is not written by the feed, as with the fader.
+  if (document.activeElement !== k) showKnob(k, angle, active);
+}
+/* Pointer angle, and the lit arc from the centre detent out to it. */
+function showKnob(k, angle, active) {
+  k.angle = angle;
   setVar(k, "--ang", `${angle.toFixed(1)}deg`);
+  setVar(k, "--a0", `${Math.min(0, angle).toFixed(1)}deg`);
+  setVar(k, "--aw", `${Math.abs(angle).toFixed(1)}deg`);
   k.classList.toggle("moved", active);
+  const now = (angle / 135).toFixed(2);
+  if (k.now !== now) { k.now = now; k.setAttribute("aria-valuenow", now); }
 }
 
 function drawMixer(now) {
@@ -380,6 +391,103 @@ function drawMixer(now) {
   }
   drawMeter("meter-m", state.engine.peak || 0, now);
   $("limit").classList.toggle("on", (state.engine.limiter_gain ?? 1) < 0.995);
+}
+
+/* ---------------- hands on: the mixer under a takeover ---------------- */
+
+/* The mixer always shows the AI's moves. A channel's knobs and fader become
+ * operable when its deck is taken over, the crossfader when either is, so a
+ * stray touch never holds the AI mid-set. Every drag is the value at grab
+ * plus the pointer's travel since (DragMath), never the cursor's position:
+ * a control must not jump when it is touched. */
+const KNOB_SWEEP_PX = 200;  // pointer travel, up or down, for a knob's full sweep
+
+function dragControl(el, opts) {
+  el.addEventListener("pointerdown", (e) => {
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") return;
+    e.preventDefault();  // no native jump to the cursor
+    el.focus();
+    try { el.setPointerCapture(e.pointerId); } catch (_) { /* pointer already gone */ }
+    const rect = opts.sweepPx ? { width: opts.sweepPx, height: opts.sweepPx } : el.getBoundingClientRect();
+    const grab = Object.assign({ grabValue: opts.read(), originX: e.clientX, originY: e.clientY, rect }, opts);
+    const move = (ev) => opts.write(DragMath.valueFromDrag(Object.assign(grab, { clientX: ev.clientX, clientY: ev.clientY })));
+    const up = () => {
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
+    };
+    el.addEventListener("pointermove", move);
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+  });
+}
+
+/* Knob position -1..1 to what the server takes: EQ as a linear gain (the
+ * inverse of eqAngle), the filter as its position. */
+function sendKnob(d, band, p) {
+  if (band === "filter") send({ type: "filter", deck: d, position: p });
+  else send({ type: "eq", deck: d, [band]: p <= 0 ? 1 + p : 1 + p * (EQ_FULL_BOOST - 1) });
+}
+
+DECKS.forEach((d) => {
+  const fader = $(`fader-${d}`);
+  dragControl(fader, {
+    vertical: true, min: 0, max: 1, step: 0.01,
+    read: () => +fader.value,
+    write: (v) => { fader.value = v; send({ type: "level", deck: d, gain: v }); },
+  });
+  for (const k of document.querySelectorAll(`.strip[data-deck="${d}"] .knob`)) {
+    const band = k.dataset.band;
+    const turn = (p) => {
+      p = Math.max(-1, Math.min(1, Math.round(p * 100) / 100));
+      showKnob(k, 135 * p, Math.abs(p) > 0.02);
+      sendKnob(d, band, p);
+    };
+    dragControl(k, { vertical: true, min: -1, max: 1, step: 0.01, sweepPx: KNOB_SWEEP_PX, thumb: 0,
+                     read: () => (k.angle || 0) / 135, write: turn });
+    k.onkeydown = (e) => {
+      if (k.getAttribute("aria-disabled") === "true") return;
+      const p = (k.angle || 0) / 135;
+      const to = { ArrowUp: p + 0.05, ArrowRight: p + 0.05, ArrowDown: p - 0.05, ArrowLeft: p - 0.05,
+                   Home: -1, End: 1, Delete: 0, Backspace: 0 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      turn(to);
+    };
+    // Back to the centre detent, as a double-click resets a knob on most decks.
+    k.ondblclick = () => { if (k.getAttribute("aria-disabled") !== "true") turn(0); };
+  }
+});
+
+const xfader = $("xfader");
+xfader.oninput = () => send({ type: "crossfader", x: +xfader.value });
+dragControl(xfader, {
+  vertical: false, min: 0, max: 1, step: 0.005,
+  read: () => +xfader.value,
+  write: (v) => { xfader.value = v; send({ type: "crossfader", x: v }); },
+});
+
+/* Which controls are live, at the feed rate; the DOM is touched on a change only. */
+function renderMixer() {
+  for (const d of DECKS) {
+    const on = takeover[d];
+    const strip = document.querySelector(`.strip[data-deck="${d}"]`);
+    if (strip.dataset.on === String(on)) continue;
+    strip.dataset.on = String(on);
+    strip.classList.toggle("hands-on", on);
+    $(`mode-${d}`).textContent = on ? "Manual" : "AI";
+    $(`fader-${d}`).disabled = !on;
+    for (const k of strip.querySelectorAll(".knob")) {
+      k.setAttribute("aria-disabled", String(!on));
+      if (on) k.setAttribute("tabindex", "0");
+      else { k.removeAttribute("tabindex"); if (document.activeElement === k) k.blur(); }
+    }
+  }
+  const on = takeover.a || takeover.b;
+  $("xf-row").classList.toggle("hands-on", on);
+  xfader.disabled = !on;
+  // The two channel levels, read back through the equal-power law.
+  if (document.activeElement !== xfader) xfader.value = DragMath.crossfaderFromGains(state.decks.a.gain, state.decks.b.gain);
 }
 
 /* ================================================================

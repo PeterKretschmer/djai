@@ -132,9 +132,16 @@ PANIC is always on screen, never scrolls, and is the largest control.
 - **Crossfader**: horizontal, A to B, with a mini curve glyph showing the
   equal-power law and the label "EQUAL POWER".
 - **Mixer control rule**: the mixer shows the AI's moves at all times. A
-  channel's knobs and fader, and the crossfader, become operable when that
-  deck is taken over. Operable controls get a solid border and a
-  `--hands-on` lamp, so a stray touch never holds the AI mid-set.
+  channel's knobs and fader become operable when that deck is taken over,
+  and the crossfader when either is, so a stray touch never holds the AI
+  mid-set. An operable strip is outlined in `--warn`, and its lamp changes
+  from AI (`--ai`) to MANUAL (`--warn`). Drags are the grab value plus the
+  pointer's travel (`dragmath.js`), so a control never jumps when touched.
+  Knobs also take arrow keys, Home/End and Delete (centre), plus
+  double-click to centre.
+- **Material**: knob caps and fader caps are the only places with a
+  gradient, a small bevel that makes them read as physical controls.
+  Nothing else uses gradients.
 - **AI panel**: a state lamp (AUTO in `--ai`, HELD in `--warn`, PANIC in
   `--danger`, always with the word); a set-phase rail (WARMUP / BUILD /
   PEAK / COOLDOWN / AUTO, current one lit and labelled); a three-step arm

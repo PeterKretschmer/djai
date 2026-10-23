@@ -314,8 +314,6 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 .energy i.on { background: var(--c); }
 
 .takeover-ctl { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
-.fader { display: flex; align-items: center; gap: var(--sp-2); font: 700 16px var(--text); flex: 1 1 200px; }
-.fader input { flex: 1; height: var(--hit); accent-color: var(--c); }
 
 /* A taken-over deck shows its controls where the phrase and energy were, so
  * the deck row keeps its height and nothing below it moves. */
@@ -323,12 +321,14 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 
 /* ---------------- mixer ---------------- */
 
-/* What the AI (or a takeover) is doing to each channel. Knobs point where
- * the EQ and filter sit, the fader shows the channel level, and the meters
- * show what each channel and the master are putting out. */
+/* What the AI (or a takeover) is doing to each channel: EQ and filter knobs,
+ * the channel fader, the meters, and the crossfader across the bottom. A
+ * channel under a takeover is outlined in amber and its lamp says MANUAL. */
 #mixer {
-  display: flex;
-  gap: var(--sp-3);
+  display: grid;
+  grid-template-columns: auto auto auto;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: var(--sp-2) var(--sp-3);
   min-height: 0;
   padding: var(--sp-2) var(--sp-3);
   background: var(--s1);
@@ -337,62 +337,136 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 .strip {
   --c: var(--a);
   display: grid;
-  grid-template-columns: auto 26px 14px;
+  grid-template-columns: auto 34px 12px;
   grid-template-rows: auto minmax(0, 1fr);
   gap: var(--sp-1) var(--sp-2);
   min-height: 0;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
 }
 .strip[data-deck="b"] { --c: var(--b); }
-.strip-id { grid-column: 1 / -1; font: 800 22px/1 var(--display); color: var(--c); text-align: center; }
-.knobs { display: flex; flex-direction: column; justify-content: space-between; gap: 2px; min-height: 0; }
-.knob { display: flex; flex-direction: column; align-items: center; font-size: 11px; }
+.strip.hands-on, .xfader-row.hands-on { border-color: var(--warn); }
+.strip-head { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.strip-id { font: 800 20px/1 var(--display); color: var(--c); }
+/* Who has the channel: the AI, or the operator. */
+.strip-mode {
+  padding: 0 5px;
+  font: 700 10px/1.6 var(--text);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #000;
+  background: var(--ai);
+  border-radius: var(--r-1);
+}
+.strip.hands-on .strip-mode { background: var(--warn); }
+
+/* Knobs: a bevelled cap, a pointer, and an arc lit from the centre detent to
+ * the pointer -- cut to the left, boost to the right -- over a 270 degree
+ * scale. app.js sets --ang, and --a0 / --aw for the arc. */
+/* The label sits beside its knob, not under it, so four knobs fit the
+ * strip's height without spilling into the crossfader. */
+.knobs { display: flex; flex-direction: column; justify-content: space-between; min-height: 0; }
+.knob { display: flex; flex-direction: row-reverse; align-items: center; gap: 2px; font-size: 10px; touch-action: none; border-radius: var(--r-2); }
+.knob span { width: 3.6em; text-align: right; }
 .knob i {
   position: relative;
-  width: clamp(24px, 3.4vh, 36px);
+  flex: none;
+  width: clamp(20px, 3vh, 34px);
   aspect-ratio: 1;
-  background: var(--s2);
-  border: 2px solid var(--line-2);
+  margin: 4px;
   border-radius: 50%;
+  background: radial-gradient(circle at 50% 30%, #3d3d3d, #161616 72%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 3px #000;
+}
+.knob i::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background:
+    conic-gradient(from var(--a0, 0deg), var(--c) 0 var(--aw, 0deg), transparent 0),
+    conic-gradient(from -135deg, var(--line-2) 0 270deg, transparent 0);
+  -webkit-mask: radial-gradient(closest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+  mask: radial-gradient(closest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
 }
 .knob i::after {
   content: "";
   position: absolute;
-  left: calc(50% - 1.5px);
+  left: calc(50% - 1px);
   top: 2px;
-  width: 3px;
+  width: 2px;
   height: calc(50% - 2px);
-  background: var(--ink-2);
-  border-radius: 2px;
+  background: var(--ink);
+  border-radius: 1px;
   transform-origin: 50% 100%;
   transform: rotate(var(--ang, 0deg));
 }
-.knob.moved i { border-color: var(--c); }
 .knob.moved i::after { background: var(--c); }
-.vfader { position: relative; margin-top: var(--sp-1); background: #000; border: 1px solid var(--line-2); border-radius: var(--r-2); }
+.strip.hands-on .knob { cursor: ns-resize; color: var(--ink); }
+.strip.hands-on .knob i { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 2px 3px #000, 0 0 0 1px var(--ink-3); }
+
+/* Channel fader: a slotted track with ticks either side, the slot filled to
+ * the level, and a ridged cap. The cap's size is DragMath.THUMB_ALONG_AXIS:
+ * 20 px along a vertical travel, 34 px along a horizontal one. */
+.vfader { position: relative; min-height: 0; }
 .vfader::before {
   content: "";
   position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: 0;
-  height: calc(var(--g, 1) * 100%);
-  background: color-mix(in srgb, var(--c) 45%, transparent);
+  inset: 10px 0;
+  background:
+    repeating-linear-gradient(to bottom, var(--line-2) 0 1px, transparent 1px 12.5%) left / 6px 100% no-repeat,
+    repeating-linear-gradient(to bottom, var(--line-2) 0 1px, transparent 1px 12.5%) right / 6px 100% no-repeat;
 }
-.vfader i {
+.vfader::after {
+  content: "";
   position: absolute;
-  left: -4px;
-  right: -4px;
-  bottom: calc(var(--g, 1) * (100% - 12px));
-  height: 12px;
-  background: var(--ink);
-  border-radius: var(--r-1);
-  box-shadow: 0 0 0 2px #000;
+  left: calc(50% - 3px);
+  top: 10px;
+  bottom: 10px;
+  width: 6px;
+  background: linear-gradient(to top, color-mix(in srgb, var(--c) 70%, transparent) calc(var(--g, 1) * 100%), #000 0);
+  border: 1px solid var(--line-2);
+  border-radius: 3px;
 }
+.vfader input {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  writing-mode: vertical-lr;
+  direction: rtl;
+}
+.vfader input, #xfader {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  touch-action: none;
+  cursor: grab;
+}
+.vfader input:disabled, #xfader:disabled { cursor: default; }
+.vfader input::-webkit-slider-runnable-track { width: 100%; height: 100%; background: transparent; }
+.vfader input::-webkit-slider-thumb, #xfader::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 34px;
+  height: 20px;
+  border: 1px solid #000;
+  border-radius: 3px;
+  background: linear-gradient(#000, #000) center / 100% 2px no-repeat, linear-gradient(#f2f2f2, #b5b5b5);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.8);
+}
+.vfader input:disabled::-webkit-slider-thumb, #xfader:disabled::-webkit-slider-thumb {
+  background: linear-gradient(#000, #000) center / 100% 2px no-repeat, linear-gradient(#9a9a9a, #6e6e6e);
+}
+.vfader input:focus-visible, #xfader:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
 /* Segments from -36 dBFS: the channel colour, then amber from -6 dB, red
  * in the top 1.5 dB. The white line holds the last peak. */
 .meter {
   position: relative;
-  margin-top: var(--sp-1);
   background: repeating-linear-gradient(to top, #1a1a1a 0 6px, #000 6px 8px);
   border-radius: var(--r-1);
   overflow: hidden;
@@ -413,9 +487,48 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
   justify-items: center;
   gap: var(--sp-1);
   min-height: 0;
+  padding-top: 24px;
 }
-.master-strip .meter { width: 18px; height: 100%; }
+.master-strip .meter { width: 16px; height: 100%; }
+.master-strip .cap { font-size: 10px; }
 #limit.on { color: var(--ink); background: var(--danger); border-color: var(--danger); }
+
+/* Crossfader: A to B, a centre detent mark, and the curve it follows. */
+.xfader-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 2px var(--sp-1);
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+}
+.xf-end { font: 800 18px/1 var(--display); color: var(--a); }
+.xf-end[data-deck="b"] { color: var(--b); }
+#xfader {
+  height: 26px;
+  margin: 0;
+  background: linear-gradient(var(--ink-3), var(--ink-3)) center / 2px 100% no-repeat;
+}
+#xfader::-webkit-slider-runnable-track { height: 6px; background: #000; border: 1px solid var(--line-2); border-radius: 3px; }
+#xfader::-webkit-slider-thumb {
+  margin-top: -8px;
+  background: linear-gradient(#000, #000) center / 2px 100% no-repeat, linear-gradient(#f2f2f2, #b5b5b5);
+}
+#xfader:disabled::-webkit-slider-thumb {
+  background: linear-gradient(#000, #000) center / 2px 100% no-repeat, linear-gradient(#9a9a9a, #6e6e6e);
+}
+.xf-curve {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font: 700 9px/1.1 var(--text);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+.xf-curve svg { width: 28px; height: 14px; fill: none; stroke: var(--ink-2); stroke-width: 2; }
 
 /* ---------------- AI panel: timeline and overrides ---------------- */
 
@@ -658,6 +771,7 @@ body.panicking .panic { background: var(--danger); animation: hold 1.2s ease-in-
   #timeline .held { position: absolute; right: var(--sp-3); bottom: var(--sp-2); width: 55%; }
   #timeline.is-held .when-side { visibility: hidden; }
   .btn.big { min-height: 48px; font-size: 17px; }
+  .knob i { width: 2.6vh; margin: 3px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
