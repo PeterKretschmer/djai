@@ -1,42 +1,25 @@
 <!doctype html>
 <!-- djai booth screen. Vanilla JS + Canvas, no build step.
 
-     Read at arm's length in a dark booth: the two waveforms run full width so
-     the beat grids line up by eye; below them, the decks sit either side of
-     a mixer that shows what the AI is doing to each channel; the AI's next
-     move and the controls that overrule it sit beside the library. PANIC is
-     the biggest thing on the screen and never scrolls away. -->
+     Read at arm's length in a dark booth. Zones, top to bottom (DESIGN.md):
+     the decks either side of a mixer that shows what the AI is doing to each
+     channel; the two waveforms full width, so the beat grids line up by eye;
+     the AI's next move and the controls that overrule it, the queue and
+     library, and PANIC, which is the biggest control and never scrolls away;
+     then the line to talk to the AI. -->
 <html lang="en">
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>djai</title>
 <link rel="icon" href="data:," />
 <link rel="preload" href="/static/fonts/big-shoulders-latin.woff2" as="font" type="font/woff2" crossorigin />
+<link rel="preload" href="/static/fonts/atkinson-mono-latin.woff2" as="font" type="font/woff2" crossorigin />
 <link rel="stylesheet" href="/static/style.css" />
 
 <body>
 <div id="app">
 
-  <!-- Waveforms: same number of beats across both, so a matched pair lines up. -->
-  <section id="waves">
-    <div class="wave" data-deck="a">
-      <span class="wave-id">A</span>
-      <div class="wave-wrap"><canvas id="wave-a"></canvas></div>
-      <div class="ov-wrap"><canvas id="ov-a"></canvas></div>
-    </div>
-    <div class="wave" data-deck="b">
-      <span class="wave-id">B</span>
-      <div class="wave-wrap"><canvas id="wave-b"></canvas></div>
-      <div class="ov-wrap"><canvas id="ov-b"></canvas></div>
-    </div>
-    <div id="wave-tools">
-      <span id="s-drift" class="drift">Drift --</span>
-      <button class="btn small" id="zoom-out" aria-label="Show more bars">−</button>
-      <span id="zoom-lbl">16 bars</span>
-      <button class="btn small" id="zoom-in" aria-label="Show fewer bars">+</button>
-    </div>
-  </section>
-
+  <!-- Performance row: deck A | mixer | deck B, as on every two-deck screen. -->
   <main id="main">
 
     <!-- ============ deck A ============ -->
@@ -134,14 +117,30 @@
       </div>
     </section>
 
-    <!-- ============ PANIC: the biggest thing on the screen ============ -->
-    <div id="panic-col">
-      <button class="panic" id="btn-panic">PANIC<small>Hold this track</small></button>
-      <div class="panic-small">
-        <button class="btn small" id="btn-cut">Cut</button>
-        <button class="btn small" id="btn-stop">Stop</button>
-      </div>
+  </main>
+
+  <!-- Waveforms: same number of beats across both, so a matched pair lines up. -->
+  <section id="waves">
+    <div class="wave" data-deck="a">
+      <span class="wave-id">A</span>
+      <div class="wave-wrap"><canvas id="wave-a"></canvas></div>
+      <div class="ov-wrap"><canvas id="ov-a"></canvas></div>
     </div>
+    <div class="wave" data-deck="b">
+      <span class="wave-id">B</span>
+      <div class="wave-wrap"><canvas id="wave-b"></canvas></div>
+      <div class="ov-wrap"><canvas id="ov-b"></canvas></div>
+    </div>
+    <div id="wave-tools">
+      <span id="s-drift" class="drift">Drift --</span>
+      <button class="btn small" id="zoom-out" aria-label="Show more bars">−</button>
+      <span id="zoom-lbl">16 bars</span>
+      <button class="btn small" id="zoom-in" aria-label="Show fewer bars">+</button>
+    </div>
+  </section>
+
+  <!-- What happens next, and how to stop it. -->
+  <section id="lower">
 
     <!-- ============ the AI's next move ============ -->
     <section id="center">
@@ -190,7 +189,16 @@
       <div class="lib-cols" aria-hidden="true"><span>Track</span><span>BPM</span><span>Key</span><span></span></div>
       <ol id="lib-rows" class="rows"></ol>
     </aside>
-  </main>
+    <!-- ============ PANIC: the biggest thing on the screen ============ -->
+    <div id="panic-col">
+      <button class="panic" id="btn-panic">PANIC<small>Hold this track</small></button>
+      <div class="panic-small">
+        <button class="btn small" id="btn-cut">Cut</button>
+        <button class="btn small" id="btn-stop">Stop</button>
+      </div>
+    </div>
+
+  </section>
 
   <!-- Talk to the AI. Its reply is one line of status, not a chat log. -->
   <footer id="command">

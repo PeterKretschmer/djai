@@ -1,4 +1,6 @@
-/* djai booth screen. One palette, read once by app.js for the canvases. */
+/* djai booth screen. The design system is DESIGN.md; its tokens live in
+ * :root below, and app.js reads the deck and band colours from here for the
+ * canvases. */
 
 @font-face {
   font-family: "Big Shoulders";
@@ -12,37 +14,93 @@
   font-weight: 400 800;
   font-display: swap;
 }
+@font-face {
+  font-family: "Atkinson Mono";
+  src: url("fonts/atkinson-mono-latin.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: block;
+}
 
 :root {
+  /* Surfaces: true black and neutral greys, no tint. */
   --bg: #000;
-  --panel: #0e1216;
-  --raise: #171d24;
-  --line: #2b333c;
-  --ink: #fff;
-  --ink-2: #c8d0d8;
-  --a: #22e0ff;
-  --b: #ff8a1a;
-  --panic: #ff2b2b;
-  --panic-fill: #c8101a;
-  --held: #ffd400;
+  --s1: #0c0c0c;
+  --s2: #151515;
+  --s3: #1f1f1f;
+  --line: #2c2c2c;
+  --line-2: #454545;
+  --ink: #f4f4f4;
+  --ink-2: #a6a6a6;
+  --ink-3: #7d7d7d;
+  /* Functional accents: each means one thing. */
+  --go: #2fe07a;
+  --warn: #ffb020;
+  --danger: #ff3b30;
+  --danger-fill: #b0141b;
+  --ai: #a98bff;
+  /* Deck identity, never state. */
+  --a: #4aa8ff;
+  --b: #ff5cc6;
+  /* Waveform bands, warm low to cool high. */
+  --band-low: #ff6a3d;
+  --band-mid: #f2d36b;
+  --band-high: #8fd8ff;
+  /* Type. */
   --display: "Big Shoulders", "Arial Narrow", sans-serif;
   --text: "Atkinson Next", "Segoe UI", sans-serif;
+  --mono: "Atkinson Mono", "Cascadia Mono", Consolas, monospace;
+  /* Space and shape. */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --r-1: 2px;
+  --r-2: 4px;
+  --r-3: 6px;
   --hit: 44px;
   color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); }
-body { font: 500 18px/1.25 var(--text); overflow: hidden; }
+body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 [hidden] { display: none !important; }
-h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
 
+/* Small uppercase labels: the captions under every readout. */
+.cap, .next-cap, .lib-cols, .knob, .energy .lbl {
+  font: 700 12px/1.2 var(--text);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+
+/* ---------------- zones ---------------- */
+
+/* Top to bottom: decks and mixer; the waveforms; the AI's next move, the
+ * queue and PANIC; the line to talk to the AI. The grid tracks cap their
+ * automatic minimum (minmax(0, ...)) so the canvases can never push them. */
 #app {
   height: 100vh;
   display: grid;
-  grid-template-rows: minmax(0, 30vh) minmax(0, 1fr) auto;
-  gap: 8px;
-  padding: 8px;
+  grid-template-rows: minmax(0, 33fr) minmax(0, 27fr) minmax(0, 40fr) auto;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+}
+
+#main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: var(--sp-1);
+  min-height: 0;
+}
+
+#lower {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) clamp(170px, 13vw, 240px);
+  gap: var(--sp-1);
+  min-height: 0;
 }
 
 /* ---------------- buttons ---------------- */
@@ -50,23 +108,24 @@ h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
 .btn {
   min-height: var(--hit);
   min-width: var(--hit);
-  padding: 0 16px;
-  font: 700 20px var(--text);
+  padding: 0 var(--sp-4);
+  font: 700 18px var(--text);
   color: var(--ink);
-  background: var(--raise);
-  border: 2px solid var(--line);
-  border-radius: 8px;
+  background: var(--s2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
   cursor: pointer;
 }
-.btn.small { font-size: 18px; padding: 0 12px; }
-.btn:disabled { opacity: 0.35; cursor: not-allowed; }
-.btn.big { min-height: 64px; font-size: 22px; }
+.btn.small { font-size: 16px; padding: 0 var(--sp-3); }
+.btn:disabled { color: var(--ink-3); border-color: var(--line); cursor: not-allowed; }
+.btn.big { min-height: 56px; font-size: 19px; }
+.btn:hover:not(:disabled) { background: var(--s3); }
 .btn:active { transform: translateY(1px); }
 .btn:focus-visible, .chip:focus-visible, .panic:focus-visible, input:focus-visible {
-  outline: 3px solid var(--ink);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
-.btn[aria-pressed="true"] { background: var(--held); border-color: var(--held); color: #000; }
+.btn[aria-pressed="true"] { background: var(--warn); border-color: var(--warn); color: #000; }
 .btn.deck-a[aria-pressed="true"] { background: var(--a); border-color: var(--a); }
 .btn.deck-b[aria-pressed="true"] { background: var(--b); border-color: var(--b); }
 .btn.flash { border-color: var(--ink); }
@@ -77,24 +136,24 @@ h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
   position: relative;
   display: grid;
   grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 6px;
+  gap: var(--sp-1);
   min-height: 0;
 }
 .wave {
   position: relative;
   display: grid;
-  grid-template-columns: 40px minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) 32px;
+  grid-template-columns: 32px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) 24px;
   min-height: 0;
-  background: var(--panel);
-  border-radius: 8px;
+  background: var(--s1);
+  border-radius: var(--r-3);
   overflow: hidden;
 }
 .wave-id {
   grid-row: 1 / span 2;
   display: grid;
   place-items: center;
-  font: 800 30px var(--display);
+  font: 800 26px var(--display);
   color: #000;
 }
 .wave[data-deck="a"] .wave-id { background: var(--a); }
@@ -104,66 +163,52 @@ h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
 .wave-wrap, .ov-wrap { position: relative; min-height: 0; }
 .wave-wrap canvas, .ov-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 /* The whole track: sections, the AI's mix points, how much has played. */
-.ov-wrap { border-top: 2px solid #000; background: #06080a; }
+.ov-wrap { border-top: 1px solid #000; background: #050505; }
 
+/* Over the played part of deck B's view (the left), never over what is coming. */
 #wave-tools {
   position: absolute;
-  right: 8px;
-  /* Top right of deck B's zoomed view: clear of deck A's overview strip. */
-  top: calc(50% + 7px);
+  left: 40px;
+  top: calc(50% + 6px);
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
+  gap: var(--sp-2);
+  padding: 2px var(--sp-2);
   background: rgba(0, 0, 0, 0.85);
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
 }
-#zoom-lbl { font: 700 18px var(--text); min-width: 72px; text-align: center; }
-.drift { font: 700 18px var(--text); margin-right: 8px; }
-.drift.warn { color: var(--held); }
-.drift.bad { color: var(--panic); }
+#wave-tools .btn { min-height: 32px; min-width: 32px; padding: 0 var(--sp-2); }
+#zoom-lbl { font: 700 14px var(--mono); min-width: 64px; text-align: center; }
+.drift { font: 700 14px var(--mono); margin-right: var(--sp-1); }
+.drift.warn { color: var(--warn); }
+.drift.bad { color: var(--danger); }
 
-/* ---------------- main row ---------------- */
-
-/* A two-deck DJ screen: decks either side of the mixer, the library under
- * deck B, the AI's next move under deck A and the mixer, and PANIC down the
- * right edge, the biggest thing on the screen. */
-#main {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) clamp(170px, 12vw, 240px);
-  grid-template-rows: auto minmax(0, 1fr);
-  grid-template-areas:
-    "deck-a mixer   deck-b  panic"
-    "center center  library panic";
-  gap: 8px;
-  min-height: 0;
-}
-#deck-a { grid-area: deck-a; }
-#deck-b { grid-area: deck-b; }
+/* ---------------- decks ---------------- */
 
 .deck {
   --c: var(--a);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--sp-2);
   min-height: 0;
-  padding: 12px 14px;
-  background: var(--panel);
-  border-top: 6px solid var(--c);
-  border-radius: 8px;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--s1);
+  border-top: 4px solid var(--c);
+  border-radius: var(--r-3);
   overflow: hidden;
+  container-type: inline-size;
 }
 #deck-b { --c: var(--b); }
-.deck.live { box-shadow: inset 0 0 0 2px var(--c); }
+.deck.live { box-shadow: inset 0 0 0 1px var(--c); }
 
-.deck-head { display: flex; gap: 14px; align-items: center; min-width: 0; }
+.deck-head { display: flex; gap: var(--sp-3); align-items: center; min-width: 0; }
 .art {
   position: relative;
   flex: 0 0 auto;
-  width: clamp(56px, 4.6vw, 88px);
+  width: clamp(48px, 4vw, 72px);
   aspect-ratio: 1;
-  border-radius: 6px;
+  border-radius: var(--r-2);
   overflow: hidden;
   background: var(--c);
 }
@@ -173,7 +218,7 @@ h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
   inset: 0;
   display: grid;
   place-items: center;
-  font: 900 clamp(30px, 2.6vw, 48px) var(--display);
+  font: 900 clamp(26px, 2.2vw, 40px) var(--display);
   color: #000;
 }
 /* Title and the deck's lamps on one line, the artist under them. */
@@ -184,98 +229,195 @@ h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
   grid-template-columns: minmax(0, 1fr) auto;
   grid-template-areas: "title badges" "artist artist";
   align-items: center;
-  column-gap: 10px;
+  column-gap: var(--sp-2);
 }
 .title {
   grid-area: title;
-  font: 800 clamp(24px, 1.8vw, 36px)/1 var(--display);
-  display: -webkit-box;
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
+  font: 800 clamp(24px, 2vw, 40px)/1 var(--display);
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 .artist {
   grid-area: artist;
-  font-size: 20px;
+  font-size: 16px;
   color: var(--ink-2);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.deck { container-type: inline-size; }
-.nums { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.nums { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); }
 .nums > div { display: flex; flex-direction: column; min-width: 0; }
 .num {
-  font: 800 clamp(30px, 11.5cqi, 88px)/0.95 var(--display);
+  font: 700 clamp(28px, 9cqi, 64px)/1 var(--mono);
+  letter-spacing: -0.02em;
   white-space: nowrap;
 }
-/* Big Shoulders has no tabular figures, so app.js puts each digit in a fixed
- * cell: a countdown must not shuffle sideways as its digits change. */
-.dg { display: inline-block; width: 0.54em; text-align: center; }
-.num.low { color: var(--panic); }
-.cap { font: 700 17px var(--text); color: var(--ink-2); white-space: nowrap; }
+.num.low { color: var(--danger); }
+.cap { white-space: nowrap; }
 /* Tempo against the track's own BPM, beside the BPM caption, as on a deck. */
-.cap .tempo { margin-left: 6px; color: var(--ink); font-weight: 800; }
+.cap .tempo { margin-left: var(--sp-1); color: var(--ink); font: 700 13px var(--mono); letter-spacing: 0; }
 /* Lit when on: the deck that sets the clock, and key lock. */
-.badges { grid-area: badges; display: flex; gap: 6px; }
+.badges { grid-area: badges; display: flex; gap: var(--sp-1); }
 .badge {
-  padding: 1px 8px;
-  font: 700 14px/1.4 var(--text);
-  color: var(--ink-2);
-  border: 2px solid var(--line);
-  border-radius: 4px;
+  padding: 1px 6px;
+  font: 700 12px/1.5 var(--text);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-1);
   white-space: nowrap;
 }
 .badge.on { color: #000; background: var(--c); border-color: var(--c); }
 
 /* Where the deck is in its 8-bar phrase: the number, and the lit cell. */
-.deck-foot { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 16px; align-items: center; }
-.phrase { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: center; }
-.phrase .num { font-size: clamp(26px, 6.5cqi, 48px); min-width: 2.2em; }
-.phrase .cells { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 4px; }
-.phrase .cells i { height: 26px; border-radius: 3px; background: var(--line); }
-.phrase .cells i.past { background: color-mix(in srgb, var(--c) 35%, var(--line)); }
+.deck-foot { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: var(--sp-3); align-items: center; }
+.phrase { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--sp-2); align-items: center; }
+.phrase .num { font-size: clamp(18px, 4.5cqi, 30px); min-width: 2.6em; }
+.phrase .cells { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 3px; }
+.phrase .cells i { height: 18px; border-radius: var(--r-1); background: var(--s3); }
+.phrase .cells i.past { background: color-mix(in srgb, var(--c) 35%, var(--s3)); }
 .phrase .cells i.on { background: var(--c); }
-.energy { display: grid; grid-template-columns: auto repeat(10, minmax(0, 1fr)); gap: 4px; align-items: center; }
-.energy .lbl { font: 700 17px var(--text); color: var(--ink-2); margin-right: 6px; white-space: nowrap; }
-.energy i { height: 22px; border-radius: 3px; background: var(--line); }
+.energy { display: grid; grid-template-columns: auto repeat(10, minmax(0, 1fr)); gap: 3px; align-items: center; }
+.energy .lbl { margin-right: var(--sp-1); white-space: nowrap; }
+.energy i { height: 16px; border-radius: var(--r-1); background: var(--s3); }
 .energy i.on { background: var(--c); }
 
-.takeover-ctl { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: auto; }
-.fader { display: flex; align-items: center; gap: 10px; font: 700 18px var(--text); flex: 1 1 200px; }
+.takeover-ctl { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
+.fader { display: flex; align-items: center; gap: var(--sp-2); font: 700 16px var(--text); flex: 1 1 200px; }
 .fader input { flex: 1; height: var(--hit); accent-color: var(--c); }
 
-/* ---------------- centre: timeline, overrides, panic ---------------- */
+/* A taken-over deck shows its controls where the phrase and energy were, so
+ * the deck row keeps its height and nothing below it moves. */
+.deck:has(.takeover-ctl:not([hidden])) .deck-foot { display: none; }
+
+/* ---------------- mixer ---------------- */
+
+/* What the AI (or a takeover) is doing to each channel. Knobs point where
+ * the EQ and filter sit, the fader shows the channel level, and the meters
+ * show what each channel and the master are putting out. */
+#mixer {
+  display: flex;
+  gap: var(--sp-3);
+  min-height: 0;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--s1);
+  border-radius: var(--r-3);
+}
+.strip {
+  --c: var(--a);
+  display: grid;
+  grid-template-columns: auto 26px 14px;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: var(--sp-1) var(--sp-2);
+  min-height: 0;
+}
+.strip[data-deck="b"] { --c: var(--b); }
+.strip-id { grid-column: 1 / -1; font: 800 22px/1 var(--display); color: var(--c); text-align: center; }
+.knobs { display: flex; flex-direction: column; justify-content: space-between; gap: 2px; min-height: 0; }
+.knob { display: flex; flex-direction: column; align-items: center; font-size: 11px; }
+.knob i {
+  position: relative;
+  width: clamp(24px, 3.4vh, 36px);
+  aspect-ratio: 1;
+  background: var(--s2);
+  border: 2px solid var(--line-2);
+  border-radius: 50%;
+}
+.knob i::after {
+  content: "";
+  position: absolute;
+  left: calc(50% - 1.5px);
+  top: 2px;
+  width: 3px;
+  height: calc(50% - 2px);
+  background: var(--ink-2);
+  border-radius: 2px;
+  transform-origin: 50% 100%;
+  transform: rotate(var(--ang, 0deg));
+}
+.knob.moved i { border-color: var(--c); }
+.knob.moved i::after { background: var(--c); }
+.vfader { position: relative; margin-top: var(--sp-1); background: #000; border: 1px solid var(--line-2); border-radius: var(--r-2); }
+.vfader::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: calc(var(--g, 1) * 100%);
+  background: color-mix(in srgb, var(--c) 45%, transparent);
+}
+.vfader i {
+  position: absolute;
+  left: -4px;
+  right: -4px;
+  bottom: calc(var(--g, 1) * (100% - 12px));
+  height: 12px;
+  background: var(--ink);
+  border-radius: var(--r-1);
+  box-shadow: 0 0 0 2px #000;
+}
+/* Segments from -36 dBFS: the channel colour, then amber from -6 dB, red
+ * in the top 1.5 dB. The white line holds the last peak. */
+.meter {
+  position: relative;
+  margin-top: var(--sp-1);
+  background: repeating-linear-gradient(to top, #1a1a1a 0 6px, #000 6px 8px);
+  border-radius: var(--r-1);
+  overflow: hidden;
+}
+.meter .fill {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to top, var(--c) 0 83.3%, var(--warn) 83.3% 95.8%, var(--danger) 95.8%);
+  -webkit-mask: repeating-linear-gradient(to top, #000 0 6px, transparent 6px 8px);
+  mask: repeating-linear-gradient(to top, #000 0 6px, transparent 6px 8px);
+  clip-path: inset(calc((1 - var(--lvl, 0)) * 100%) 0 0 0);
+}
+.meter .hold { position: absolute; left: 0; right: 0; bottom: calc(var(--hold, 0) * 100%); height: 2px; background: var(--ink); }
+.master-strip {
+  --c: var(--go);
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto auto;
+  justify-items: center;
+  gap: var(--sp-1);
+  min-height: 0;
+}
+.master-strip .meter { width: 18px; height: 100%; }
+#limit.on { color: var(--ink); background: var(--danger); border-color: var(--danger); }
+
+/* ---------------- AI panel: timeline and overrides ---------------- */
 
 #center {
-  grid-area: center;
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
-  gap: 8px;
+  gap: var(--sp-1);
   min-height: 0;
 }
 
 #timeline {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--sp-2);
   min-height: 0;
-  padding: 14px 16px;
-  background: var(--panel);
-  border-radius: 8px;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--s1);
+  border-radius: var(--r-3);
   overflow: hidden;
 }
 .held {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 6px 6px 6px 14px;
-  background: var(--held);
+  gap: var(--sp-3);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
+  background: var(--warn);
   color: #000;
-  border-radius: 6px;
-  font: 800 22px var(--text);
+  border-radius: var(--r-2);
+  font: 800 20px var(--text);
 }
 /* Held, no new mix can start: the banner takes the ribbon's place at the
  * bottom, so the timeline never outgrows its panel. */
@@ -283,38 +425,38 @@ h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
 #timeline .held { order: 9; }
 #held-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .held .btn { background: #000; color: var(--ink); border-color: #000; white-space: nowrap; }
-.held.panic-held { background: var(--panic); color: var(--ink); }
+.held.panic-held { background: var(--danger); color: var(--ink); }
 
 /* One line, always: a wrapped line ran into the countdown under it. The
  * details give way first, then the title takes an ellipsis. */
-.next { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
-.next-cap { flex: none; font: 700 18px var(--text); color: var(--ink-2); }
+.next { display: flex; align-items: baseline; gap: var(--sp-3); min-width: 0; }
+.next-cap { flex: none; }
 .next-title {
-  font: 800 clamp(26px, 2.3vw, 42px)/1 var(--display);
+  font: 800 clamp(24px, 2vw, 36px)/1.05 var(--display);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 0 1 auto;
   min-width: 0;
 }
-.next-meta { flex: 0 1000 auto; min-width: 0; font-size: 20px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.next-meta { flex: 0 1000 auto; min-width: 0; font-size: 16px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.when { display: flex; align-items: center; gap: 20px; min-height: 0; }
-.count { font: 900 clamp(48px, min(7.2vw, 12vh), 140px)/0.85 var(--display); white-space: nowrap; }
-.when-side { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.technique { font: 800 clamp(28px, 2.4vw, 44px)/1 var(--display); overflow-wrap: anywhere; }
-.when-sub { font-size: 20px; color: var(--ink-2); }
+.when { display: flex; align-items: center; gap: var(--sp-4); min-height: 0; }
+.count { font: 700 clamp(40px, min(5vw, 9vh), 88px)/1 var(--mono); letter-spacing: -0.03em; white-space: nowrap; }
+.when-side { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.technique { font: 800 clamp(24px, 2vw, 36px)/1 var(--display); overflow-wrap: anywhere; }
+.when-sub { font-size: 16px; color: var(--ink-2); }
 #timeline.mixing .count { color: var(--next-c, var(--ink)); }
 
 /* The crossfade ribbon: the live deck's lane falls away across the blend
  * while the next deck's lane rises. app.js sets the clip-paths and colours. */
 .ribbon {
   position: relative;
-  flex: 1 1 72px;
-  min-height: 56px;
-  max-height: 140px;
-  background: #06080a;
-  border-radius: 6px;
+  flex: 1 1 48px;
+  min-height: 32px;
+  max-height: 96px;
+  background: #050505;
+  border-radius: var(--r-2);
   overflow: hidden;
 }
 .lane { position: absolute; left: 0; right: 0; height: 50%; }
@@ -332,192 +474,97 @@ h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
 #overrides {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
+  gap: var(--sp-1);
 }
-#overrides .btn { padding: 0 8px; }
+#overrides .btn { padding: 0 var(--sp-2); }
 
-#panic-col { grid-area: panic; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+/* ---------------- PANIC: the biggest control ---------------- */
+
+#panic-col { display: flex; flex-direction: column; gap: var(--sp-1); min-height: 0; }
 .panic {
   flex: 1;
-  min-height: 160px;
+  min-height: 140px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  font: 900 clamp(44px, 4vw, 76px)/0.9 var(--display);
-  letter-spacing: 0.02em;
+  gap: var(--sp-2);
+  font: 900 clamp(40px, 3.6vw, 68px)/0.9 var(--display);
+  letter-spacing: 0.03em;
   color: var(--ink);
-  background: var(--panic-fill);
-  border: 4px solid var(--panic);
-  border-radius: 10px;
+  background: var(--danger-fill);
+  border: 3px solid var(--danger);
+  border-radius: var(--r-3);
   cursor: pointer;
 }
-.panic small { font: 700 20px var(--text); letter-spacing: 0; }
+.panic small { font: 700 16px var(--text); letter-spacing: 0; }
 .panic:active { transform: scale(0.98); }
-body.panicking .panic { background: var(--panic); animation: hold 1.2s ease-in-out infinite; }
-@keyframes hold { 50% { box-shadow: 0 0 0 8px rgba(255, 43, 43, 0.35); } }
-.panic-small { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+body.panicking .panic { background: var(--danger); animation: hold 1.2s ease-in-out infinite; }
+@keyframes hold { 50% { box-shadow: 0 0 0 6px rgba(255, 59, 48, 0.35); } }
+.panic-small { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-1); }
 
-/* ---------------- library: always on screen ---------------- */
+/* ---------------- queue and library ---------------- */
 
 #library {
-  grid-area: library;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sp-2);
   min-height: 0;
-  padding: 10px;
-  background: var(--panel);
-  border-radius: 8px;
+  padding: var(--sp-2);
+  background: var(--s1);
+  border-radius: var(--r-3);
 }
-.lib-next { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 10px; align-items: center; }
-.lib-next .rows li { min-height: var(--hit); }
-.plan { list-style: none; margin: 0; padding: 0; display: flex; gap: 6px; overflow: hidden; }
+.lib-next { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--sp-1) var(--sp-2); align-items: center; }
+.lib-next .rows li { min-height: 40px; }
+.plan { list-style: none; margin: 0; padding: 0; display: flex; gap: var(--sp-1); overflow: hidden; }
 .plan li {
   flex: 0 1 auto;
   min-width: 0;
-  padding: 6px 12px;
-  font: 700 16px var(--text);
+  padding: var(--sp-1) var(--sp-2);
+  font: 700 14px var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  background: var(--raise);
-  border-radius: 16px;
+  background: var(--s2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
   cursor: grab;
 }
-.plan li.empty { background: none; color: var(--ink-2); padding: 0; cursor: default; }
+.plan li.empty { background: none; border: 0; color: var(--ink-2); padding: 0; cursor: default; }
 /* The browser's columns: track (title over artist), BPM, key, Queue. */
-.lib-cols, #lib-rows li { display: grid; grid-template-columns: minmax(0, 1fr) 64px 44px 92px; gap: 10px; align-items: center; }
-.lib-cols { padding: 0 8px 0 14px; font: 700 15px var(--text); color: var(--ink-2); }
+.lib-cols, #lib-rows li { display: grid; grid-template-columns: minmax(0, 1fr) 60px 40px 84px; gap: var(--sp-2); align-items: center; }
+.lib-cols { padding: 0 var(--sp-2) 0 var(--sp-3); }
 .lib-cols span:nth-child(2), .lib-cols span:nth-child(3) { text-align: right; }
 #lib-rows { flex: 1; min-height: 0; overflow-y: auto; }
-#lib-rows li .c { text-align: right; font: 800 22px/1 var(--display); }
-#lib-rows li .a { display: block; font: 500 15px var(--text); color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
+#lib-rows li .c { text-align: right; font: 700 16px/1 var(--mono); }
+#lib-rows li .a { display: block; font: 500 13px var(--text); color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
 #lib-rows li.empty { display: block; }
-.rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .rows li {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 52px;
-  padding: 6px 6px 6px 12px;
-  background: var(--raise);
-  border: 2px solid transparent;
-  border-radius: 6px;
+  gap: var(--sp-2);
+  min-height: 44px;
+  padding: 2px var(--sp-1) 2px var(--sp-3);
+  background: var(--s2);
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
 }
 .rows li[draggable="true"] { cursor: grab; }
 .rows li .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 700; }
 .rows li .m { color: var(--ink-2); white-space: nowrap; }
 .rows li.over, .rows.over { border-color: var(--ink); }
-.rows .empty { color: var(--ink-2); background: none; min-height: 0; padding: 4px 0; }
+.rows .empty { color: var(--ink-2); background: none; min-height: 0; padding: var(--sp-1) 0; }
 #lib-filter {
   width: 100%;
-  min-height: var(--hit);
-  padding: 0 12px;
-  font: 600 18px var(--text);
+  min-height: 40px;
+  padding: 0 var(--sp-3);
+  font: 600 16px var(--text);
   color: var(--ink);
   background: #000;
-  border: 2px solid var(--line);
-  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
 }
-
-/* ---------------- mixer ---------------- */
-
-/* Read-only: what the AI (or a takeover) is doing to each channel. Knobs
- * point where the EQ and filter sit, the fader shows the channel level, and
- * the meters show what each channel and the master are putting out. */
-#mixer {
-  grid-area: mixer;
-  display: flex;
-  gap: 14px;
-  min-height: 0;
-  padding: 10px 14px;
-  background: var(--panel);
-  border-radius: 8px;
-}
-.strip {
-  --c: var(--a);
-  display: grid;
-  grid-template-columns: auto 26px 16px;
-  grid-template-rows: auto minmax(0, 1fr);
-  gap: 6px 10px;
-  min-height: 0;
-}
-.strip[data-deck="b"] { --c: var(--b); }
-.strip-id { grid-column: 1 / -1; font: 800 24px/1 var(--display); color: var(--c); text-align: center; }
-.knobs { display: flex; flex-direction: column; justify-content: space-between; gap: 2px; min-height: 0; }
-.knob { display: flex; flex-direction: column; align-items: center; font: 700 13px/1.1 var(--text); color: var(--ink-2); }
-.knob i {
-  position: relative;
-  width: clamp(26px, 3.6vh, 40px);
-  aspect-ratio: 1;
-  background: #000;
-  border: 2px solid var(--line);
-  border-radius: 50%;
-}
-.knob i::after {
-  content: "";
-  position: absolute;
-  left: calc(50% - 1.5px);
-  top: 2px;
-  width: 3px;
-  height: calc(50% - 2px);
-  background: var(--ink-2);
-  border-radius: 2px;
-  transform-origin: 50% 100%;
-  transform: rotate(var(--ang, 0deg));
-}
-.knob.moved i { border-color: var(--c); }
-.knob.moved i::after { background: var(--c); }
-.vfader { position: relative; margin-top: 4px; background: #000; border: 2px solid var(--line); border-radius: 4px; }
-.vfader::before {
-  content: "";
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: 0;
-  height: calc(var(--g, 1) * 100%);
-  background: color-mix(in srgb, var(--c) 45%, transparent);
-}
-.vfader i {
-  position: absolute;
-  left: -4px;
-  right: -4px;
-  bottom: calc(var(--g, 1) * (100% - 12px));
-  height: 12px;
-  background: var(--ink);
-  border-radius: 3px;
-  box-shadow: 0 0 0 2px #000;
-}
-/* Segments from -36 dBFS: the channel colour, then amber from -6 dB, red
- * in the top 1.5 dB. The white line holds the last peak. */
-.meter {
-  position: relative;
-  margin-top: 4px;
-  background: repeating-linear-gradient(to top, #1b2229 0 7px, #000 7px 9px);
-  border-radius: 3px;
-  overflow: hidden;
-}
-.meter .fill {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(to top, var(--c) 0 83.3%, var(--held) 83.3% 95.8%, var(--panic) 95.8%);
-  -webkit-mask: repeating-linear-gradient(to top, #000 0 7px, transparent 7px 9px);
-  mask: repeating-linear-gradient(to top, #000 0 7px, transparent 7px 9px);
-  clip-path: inset(calc((1 - var(--lvl, 0)) * 100%) 0 0 0);
-}
-.meter .hold { position: absolute; left: 0; right: 0; bottom: calc(var(--hold, 0) * 100%); height: 3px; background: var(--ink); }
-.master-strip {
-  --c: #e8edf2;
-  display: grid;
-  grid-template-rows: minmax(0, 1fr) auto auto;
-  justify-items: center;
-  gap: 6px;
-  min-height: 0;
-}
-.master-strip .meter { width: 22px; height: 100%; }
-#limit.on { color: var(--ink); background: var(--panic); border-color: var(--panic); }
 
 /* ---------------- command bar ---------------- */
 
@@ -525,74 +572,64 @@ body.panicking .panic { background: var(--panic); animation: hold 1.2s ease-in-o
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   grid-template-rows: auto auto;
-  gap: 8px 12px;
-  padding: 10px;
-  background: var(--panel);
-  border-radius: 8px;
+  gap: var(--sp-1) var(--sp-3);
+  padding: var(--sp-2);
+  background: var(--s1);
+  border-radius: var(--r-3);
 }
-.chips { display: flex; gap: 8px; flex-wrap: wrap; }
+.chips { display: flex; gap: var(--sp-1); flex-wrap: wrap; }
 .chip {
   min-height: var(--hit);
-  padding: 0 18px;
-  font: 700 19px var(--text);
+  padding: 0 var(--sp-4);
+  font: 700 16px var(--text);
   color: var(--ink);
-  background: #000;
-  border: 2px solid var(--ink-2);
-  border-radius: 22px;
+  background: var(--s2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
   cursor: pointer;
 }
-#cmd-form { display: flex; gap: 8px; }
+.chip:hover { background: var(--s3); }
+#cmd-form { display: flex; gap: var(--sp-1); }
 #cmd {
   flex: 1;
   min-width: 0;
-  min-height: 56px;
-  padding: 0 16px;
-  font: 600 22px var(--text);
+  min-height: var(--hit);
+  padding: 0 var(--sp-3);
+  font: 600 18px var(--text);
   color: var(--ink);
   background: #000;
-  border: 2px solid var(--line);
-  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-2);
 }
-#cmd-form .btn { min-height: 56px; }
 .statusline {
   grid-column: 1 / -1;
   display: flex;
-  gap: 16px;
+  gap: var(--sp-4);
   align-items: baseline;
   min-width: 0;
-  font-size: 22px;
+  font-size: 18px;
 }
-.llm { color: var(--ink-2); white-space: nowrap; font-size: 18px; }
-.llm.down { color: var(--panic); }
+.llm { color: var(--ink-2); white-space: nowrap; font: 700 13px var(--mono); }
+.llm.down { color: var(--danger); }
 #status { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 700; }
 #status.quiet { color: var(--ink-2); font-weight: 500; }
 #status.pending { color: var(--ink-2); font-weight: 700; }
-#status.err { color: var(--panic); }
+#status.err { color: var(--danger); }
 
-/* A taken-over deck shows its controls where the phrase and energy were, so
- * the deck row keeps its height and nothing below it moves. */
-.deck:has(.takeover-ctl:not([hidden])) .deck-foot { display: none; }
-.takeover-ctl { margin-top: 0; }
-
-/* Short screens (a 768-line laptop): smaller waveforms, and the ribbon goes
- * -- the countdown and its line already say when the mix starts. */
+/* Short screens (a 768-line laptop): the ribbon goes -- the countdown and
+ * its line already say when the mix starts -- and the AI plan strip gives
+ * way so the browser keeps two rows. */
 @media (max-height: 820px) {
-  #app { grid-template-rows: minmax(0, 24vh) minmax(0, 1fr) auto; }
   .ribbon, .lib-cols { display: none; }
-  /* The AI plan strip gives way so the browser keeps two rows. */
   .lib-next .cap:nth-of-type(2), #plan-list { display: none; }
   /* An empty Up next is only a hint; it comes back with the first track. */
   .lib-next:has(#queue-list > li.empty:only-child) { display: none; }
   /* Held: no ribbon to replace here, so the banner sits over the line beside
    * the countdown, which says the same thing, instead of adding a row. */
   #timeline { position: relative; }
-  #timeline .held { position: absolute; right: 14px; bottom: 10px; width: 55%; }
+  #timeline .held { position: absolute; right: var(--sp-3); bottom: var(--sp-2); width: 55%; }
   #timeline.is-held .when-side { visibility: hidden; }
-  .deck { gap: 8px; padding: 10px 12px; }
-  #timeline { gap: 6px; padding: 10px 14px; }
-  .btn.big { min-height: 52px; font-size: 20px; }
-  #library { gap: 6px; padding: 8px; }
-  #command { padding: 8px; gap: 6px 12px; }
+  .btn.big { min-height: 48px; font-size: 17px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

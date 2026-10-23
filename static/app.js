@@ -57,6 +57,26 @@ function flash(btn) {
   setTimeout(() => btn.classList.remove("flash"), 250);
 }
 
+/* ---------------- formatting ---------------- */
+
+function fmt(s) {
+  if (s === null || s === undefined || !isFinite(s)) return "-:--";
+  s = Math.max(0, Math.round(s));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/* A number in fixed-width digit cells, rebuilt only when it changes. The text
+ * is always our own formatting (digits, ":", ".", "-"), never track data. */
+function setNum(el, text) {
+  if (el.dataset.v === text) return;
+  el.dataset.v = text;
+  el.innerHTML = text.replace(/\d/g, (d) => `<span class="dg">${d}</span>`);
+}
+
+/* ================================================================
+ * Actions: PANIC, overrides, takeover, the command bar
+ * ================================================================ */
+
 /* ---------------- panic: HTTP only, never the socket ---------------- */
 
 async function panic(action, btn) {
@@ -139,125 +159,9 @@ document.querySelectorAll(".chip").forEach((c) => {
   c.onclick = () => command(c.dataset.cmd || c.textContent, c.textContent);
 });
 
-/* ---------------- waveform zoom: one zoom for both decks ---------------- */
-
-const BAR_STEPS = [4, 8, 16, 32, 64];
-let zoomI = 2;
-function setZoom(i) {
-  zoomI = Math.max(0, Math.min(BAR_STEPS.length - 1, i));
-  $("zoom-lbl").textContent = `${BAR_STEPS[zoomI]} bars`;
-}
-$("zoom-in").onclick = () => setZoom(zoomI - 1);
-$("zoom-out").onclick = () => setZoom(zoomI + 1);
-
-/* ---------------- library: always on screen ---------------- */
-
-/* Drag a queue row to reorder it, or a plan / library row onto the queue to
- * pin it next. Native drag and drop: mouse and trackpad. */
-function dropOn(el, to) {
-  el.ondragover = (e) => { e.preventDefault(); el.classList.add("over"); };
-  el.ondragleave = () => el.classList.remove("over");
-  el.ondrop = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    el.classList.remove("over");
-    const what = JSON.parse(e.dataTransfer.getData("text/plain") || "{}");
-    const n = (state && state.cue_queue.length) || 0;
-    if (what.from) override("queue", `move ${what.from} ${Math.min(to || n, n)}`);
-    else if (what.track) override("cue", `${what.track} next`);
-  };
-}
-dropOn($("queue-list"), 0);
-
-function row(list, title, meta, drag) {
-  const li = document.createElement("li");
-  li.draggable = true;
-  li.ondragstart = (e) => e.dataTransfer.setData("text/plain", JSON.stringify(drag));
-  const t = document.createElement("span");
-  t.className = "t";
-  t.textContent = title;
-  li.appendChild(t);
-  if (meta) {
-    const m = document.createElement("span");
-    m.className = "m";
-    m.textContent = meta;
-    li.appendChild(m);
-  }
-  list.appendChild(li);
-  return li;
-}
-
-function empty(list, text) {
-  const li = document.createElement("li");
-  li.className = "empty";
-  li.textContent = text;
-  list.appendChild(li);
-}
-
-let queueKey = "";
-function renderQueue() {
-  const q = state.cue_queue || [];
-  // The next few of the AI's plan: enough to see where it is heading.
-  const plan = state.plan ? [...new Set(state.plan.near.concat(state.plan.mid))].slice(0, 4) : [];
-  // Rebuilt only when it changed, so a 20 Hz feed never yanks a row mid-drag.
-  const key = JSON.stringify([q.map((e) => [e.title, e.status]), plan]);
-  if (key === queueKey) return;
-  queueKey = key;
-
-  const ql = $("queue-list");
-  ql.replaceChildren();
-  q.forEach((e, i) => {
-    const li = row(ql, e.title, e.status === "needs_bridge" ? "Needs a bridge" : "", { from: i + 1 });
-    dropOn(li, i + 1);
-  });
-  if (!q.length) empty(ql, "Drag a track here to play it next");
-
-  const pl = $("plan-list");
-  pl.replaceChildren();
-  plan.forEach((title) => row(pl, title, "", { track: title }));
-  if (!plan.length) empty(pl, "The AI has no plan yet");
-}
-
-function renderLibrary() {
-  const needle = $("lib-filter").value.trim().toLowerCase();
-  const list = $("lib-rows");
-  list.replaceChildren();
-  const hits = library
-    .filter((t) => !needle || `${t.title} ${t.artist || ""}`.toLowerCase().includes(needle))
-    .slice(0, 80);
-  hits.forEach((t) => {
-    // Track (title over artist), BPM, key, Queue: the browser's columns.
-    const li = row(list, t.title, "", { track: t.track_id });
-    if (t.artist) {
-      const a = document.createElement("span");
-      a.className = "a";
-      a.textContent = t.artist;
-      li.querySelector(".t").appendChild(a);
-    }
-    for (const [cls, text] of [["c bpm", t.bpm.toFixed(1)], ["c key", t.camelot || "--"]]) {
-      const c = document.createElement("span");
-      c.className = cls;
-      c.textContent = text;
-      li.appendChild(c);
-    }
-    const b = document.createElement("button");
-    b.className = "btn small";
-    b.textContent = "Queue";
-    b.onclick = () => override("cue", `${t.track_id} next`, b);
-    li.appendChild(b);
-  });
-  if (!hits.length) empty(list, needle ? "No track matches" : "The library is empty");
-}
-$("lib-filter").oninput = renderLibrary;
-
-async function loadLibrary() {
-  try {
-    library = (await (await fetch("/api/library")).json()).tracks || [];
-    renderLibrary();
-  } catch (e) {
-    say(`Library failed to load: ${e}`, "err");
-  }
-}
+/* ================================================================
+ * Socket and render: state at the 20 Hz feed
+ * ================================================================ */
 
 /* ---------------- socket ---------------- */
 
@@ -301,28 +205,30 @@ function connect() {
   };
 }
 
-/* ---------------- render: numbers, at the 20 Hz feed ---------------- */
+let wasHeld = false;
+function render() {
+  // Resuming the AI hands every deck back. Only on the change: a takeover
+  // pressed a moment ago is waiting for the feed to say the AI is held.
+  const held = state.automation_held || state.frozen;
+  if (wasHeld && !held) takeover.a = takeover.b = false;
+  wasHeld = held;
+  DECKS.forEach(renderDeck);
+  renderTimeline();
+  renderQueue();
 
-function fmt(s) {
-  if (s === null || s === undefined || !isFinite(s)) return "-:--";
-  s = Math.max(0, Math.round(s));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  const llm = $("s-llm");
+  llm.textContent = state.llm.available ? `Model ${state.llm.model}` : "Model offline";
+  llm.classList.toggle("down", !state.llm.available);
+
+  const drift = state.drift_ms[OTHER[state.live_deck]];
+  const el = $("s-drift");
+  el.textContent = drift === null || drift === undefined ? "Drift --" : `Drift ${drift.toFixed(1)} ms`;
+  el.className = "drift" + (drift === null || drift === undefined ? "" : Math.abs(drift) < 10 ? "" : Math.abs(drift) < 30 ? " warn" : " bad");
 }
 
-/* A number in fixed-width digit cells, rebuilt only when it changes. The text
- * is always our own formatting (digits, ":", ".", "-"), never track data. */
-function setNum(el, text) {
-  if (el.dataset.v === text) return;
-  el.dataset.v = text;
-  el.innerHTML = text.replace(/\d/g, (d) => `<span class="dg">${d}</span>`);
-}
-
-const STYLE_NAME = { bass_swap: "EQ swap", lp_blend: "Low-pass blend", auto: "" };
-// Engine names carry build tags ("gen_filter_blend+preview"); the booth gets the move.
-const styleName = (raw) => {
-  const s = (raw || "").replace(/^gen_/, "").replace(/\+.*$/, "");
-  return s in STYLE_NAME ? STYLE_NAME[s] : s ? s[0].toUpperCase() + s.slice(1).replace(/_/g, " ") : "";
-};
+/* ================================================================
+ * Deck
+ * ================================================================ */
 
 function initials(title) {
   return (title || "").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
@@ -385,72 +291,95 @@ function renderDeck(d) {
   }
 }
 
-/* Where the AI is with the next mix: idle, cued, armed (counting down) or
- * mixing. Everything here is read from the feed. */
-function phase() {
-  if (state.transition.active) return "mixing";
-  if (state.timeline.starts_in_s !== null) return "armed";
-  return state.timeline.next ? "cued" : "idle";
+/* Bar 1-8 of the phrase, in the number and the row of cells. */
+function drawPhrase(d) {
+  const wave = waves[d];
+  const bar = wave && state.decks[d].title
+    ? WaveMath.phraseBar(wave.downbeats || [], wave.first_downbeat, playheadNow(d)) : 0;
+  const box = $(`phrase-${d}`);
+  if (box.dataset.bar === String(bar)) return;
+  box.dataset.bar = String(bar);
+  setNum($(`bar-${d}`), `${bar || "-"}/8`);
+  box.querySelectorAll(".cells i").forEach((cell, i) => {
+    cell.className = i + 1 === bar ? "on" : i + 1 < bar ? "past" : "";
+  });
 }
 
-const barSeconds = () => 240 / (state.master_bpm || 120);
-const sinceFeed = () => (performance.now() - stateAt) / 1000;
+/* ================================================================
+ * Mixer
+ * ================================================================ */
 
-function renderTimeline() {
-  const t = state.timeline, tr = state.transition, p = phase();
-  const live = state.live_deck, other = OTHER[live];
-  const box = $("timeline");
-  box.classList.toggle("mixing", p === "mixing");
-  box.style.setProperty("--next-c", COLOUR[other]);
-
-  const nxt = p === "mixing" ? state.decks[tr.to_deck || other] : t.next;
-  $("next-title").textContent = nxt && nxt.title ? nxt.title : "Picking the next track";
-  $("next-meta").textContent = nxt && nxt.title
-    ? [nxt.artist, `${(+nxt.bpm).toFixed(1)} BPM`, nxt.camelot, nxt.energy_level ? `energy ${nxt.energy_level}` : ""]
-        .filter(Boolean).join(", ")
-    : "";
-  $("technique").textContent = p === "armed" || p === "mixing"
-    ? styleName(t.technique || (p === "armed" ? tr.planned_style : tr.style)) : "";
-  const held = state.automation_held || state.frozen;
-  $("when-sub").textContent = held ? "AI held: no new mix until you resume"
-    : p === "armed" ? `Mix starts in ${Math.ceil(t.starts_in_s / barSeconds())} bars, blends over ${t.bars} bars`
-    : p === "mixing" ? `Mixing into deck ${(tr.to_deck || other).toUpperCase()}`
-    : p === "cued" ? "Waiting for the right phrase"
-    : "Time left on the live track";
-
-  const banner = $("held");
-  banner.hidden = !held;
-  box.classList.toggle("is-held", !!held);
-  banner.classList.toggle("panic-held", !!state.panic);
-  $("held-text").textContent = state.panic
-    ? "PANIC: held"
-    : "AI held";
-  document.body.classList.toggle("panicking", !!state.panic);
-  const lock = $("btn-lock");
-  lock.setAttribute("aria-pressed", String(lockedByLock()));
-  lock.textContent = lockedByLock() ? "Locked" : "Lock track";
+/* The mixer, as the AI is moving it: EQ and filter knobs, the channel fader,
+ * and level meters. Peaks arrive at 20 Hz; the meters fall back at a steady
+ * rate between them and hold the highest peak for a moment, like hardware. */
+const METER_FLOOR_DB = -36;   // the bottom of the meter
+const METER_FALL_DB_S = 24;   // fall-back speed
+const METER_HOLD_S = 1.5;     // how long the peak-hold line waits
+const meters = {};
+/* A CSS variable, written only when it changed: most knobs sit still for
+ * minutes, and a style write each frame would still cost a style pass. */
+function setVar(el, name, value) {
+  if (el[name] === value) return;
+  el[name] = value;
+  el.style.setProperty(name, value);
+}
+const toFrac = (peak) => {
+  const db = peak > 0 ? 20 * Math.log10(peak) : -Infinity;
+  return Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER_FLOOR_DB));
+};
+function drawMeter(id, peak, now) {
+  const m = meters[id] || (meters[id] = { shown: 0, hold: 0, holdAt: 0, at: now });
+  const target = toFrac(peak);
+  const fallen = m.shown - (METER_FALL_DB_S / -METER_FLOOR_DB) * ((now - m.at) / 1000);
+  m.shown = Math.max(target, fallen, 0);
+  m.at = now;
+  if (m.shown >= m.hold || now - m.holdAt > METER_HOLD_S * 1000) { m.hold = m.shown; m.holdAt = now; }
+  const el = $(id);
+  setVar(el, "--lvl", m.shown.toFixed(3));
+  setVar(el, "--hold", m.hold.toFixed(3));
 }
 
-let wasHeld = false;
-function render() {
-  // Resuming the AI hands every deck back. Only on the change: a takeover
-  // pressed a moment ago is waiting for the feed to say the AI is held.
-  const held = state.automation_held || state.frozen;
-  if (wasHeld && !held) takeover.a = takeover.b = false;
-  wasHeld = held;
-  DECKS.forEach(renderDeck);
-  renderTimeline();
-  renderQueue();
-
-  const llm = $("s-llm");
-  llm.textContent = state.llm.available ? `Model ${state.llm.model}` : "Model offline";
-  llm.classList.toggle("down", !state.llm.available);
-
-  const drift = state.drift_ms[OTHER[state.live_deck]];
-  const el = $("s-drift");
-  el.textContent = drift === null || drift === undefined ? "Drift --" : `Drift ${drift.toFixed(1)} ms`;
-  el.className = "drift" + (drift === null || drift === undefined ? "" : Math.abs(drift) < 10 ? "" : Math.abs(drift) < 30 ? " warn" : " bad");
+/* A knob's pointer angle: -135 deg is fully left, 0 is the centre detent. EQ
+ * gains are linear (1 flat, 0 kill, a little over 1 a boost); the filter runs
+ * -1 (low-pass) to 1 (high-pass). */
+const EQ_FULL_BOOST = 2;  // +6 dB at the right stop
+const eqAngle = (g) => (g <= 1 ? -135 * (1 - Math.max(0, g)) : 135 * Math.min(1, (g - 1) / (EQ_FULL_BOOST - 1)));
+function setKnob(id, angle, active) {
+  const k = $(id);
+  setVar(k, "--ang", `${angle.toFixed(1)}deg`);
+  k.classList.toggle("moved", active);
 }
+
+function drawMixer(now) {
+  for (const d of DECKS) {
+    const deck = state.decks[d];
+    const [low, mid, high] = deck.eq || [1, 1, 1];
+    for (const [band, g] of [["low", low], ["mid", mid], ["high", high]]) {
+      setKnob(`k-${band}-${d}`, eqAngle(g), Math.abs(g - 1) > 0.02);
+    }
+    const f = Math.max(-1, Math.min(1, deck.filter || 0));
+    setKnob(`k-filter-${d}`, 135 * f, Math.abs(f) > 0.02);
+    setVar($(`vf-${d}`), "--g", Math.max(0, Math.min(1, deck.gain)).toFixed(3));
+    drawMeter(`meter-${d}`, deck.level || 0, now);
+  }
+  drawMeter("meter-m", state.engine.peak || 0, now);
+  $("limit").classList.toggle("on", (state.engine.limiter_gain ?? 1) < 0.995);
+}
+
+/* ================================================================
+ * Waveform
+ * ================================================================ */
+
+/* ---------------- waveform zoom: one zoom for both decks ---------------- */
+
+const BAR_STEPS = [4, 8, 16, 32, 64];
+let zoomI = 2;
+function setZoom(i) {
+  zoomI = Math.max(0, Math.min(BAR_STEPS.length - 1, i));
+  $("zoom-lbl").textContent = `${BAR_STEPS[zoomI]} bars`;
+}
+$("zoom-in").onclick = () => setZoom(zoomI - 1);
+$("zoom-out").onclick = () => setZoom(zoomI + 1);
 
 /* ---------------- waveform data ---------------- */
 
@@ -685,75 +614,174 @@ function drawOverview(d) {
   g.fillRect(xp - dpr, 0, 2 * dpr, H);
 }
 
-/* Bar 1-8 of the phrase, in the number and the row of cells. */
-function drawPhrase(d) {
-  const wave = waves[d];
-  const bar = wave && state.decks[d].title
-    ? WaveMath.phraseBar(wave.downbeats || [], wave.first_downbeat, playheadNow(d)) : 0;
-  const box = $(`phrase-${d}`);
-  if (box.dataset.bar === String(bar)) return;
-  box.dataset.bar = String(bar);
-  setNum($(`bar-${d}`), `${bar || "-"}/8`);
-  box.querySelectorAll(".cells i").forEach((cell, i) => {
-    cell.className = i + 1 === bar ? "on" : i + 1 < bar ? "past" : "";
-  });
-}
+/* ================================================================
+ * CueQueue: up next, the AI plan, the library
+ * ================================================================ */
 
-/* The mixer, as the AI is moving it: EQ and filter knobs, the channel fader,
- * and level meters. Peaks arrive at 20 Hz; the meters fall back at a steady
- * rate between them and hold the highest peak for a moment, like hardware. */
-const METER_FLOOR_DB = -36;   // the bottom of the meter
-const METER_FALL_DB_S = 24;   // fall-back speed
-const METER_HOLD_S = 1.5;     // how long the peak-hold line waits
-const meters = {};
-/* A CSS variable, written only when it changed: most knobs sit still for
- * minutes, and a style write each frame would still cost a style pass. */
-function setVar(el, name, value) {
-  if (el[name] === value) return;
-  el[name] = value;
-  el.style.setProperty(name, value);
-}
-const toFrac = (peak) => {
-  const db = peak > 0 ? 20 * Math.log10(peak) : -Infinity;
-  return Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER_FLOOR_DB));
-};
-function drawMeter(id, peak, now) {
-  const m = meters[id] || (meters[id] = { shown: 0, hold: 0, holdAt: 0, at: now });
-  const target = toFrac(peak);
-  const fallen = m.shown - (METER_FALL_DB_S / -METER_FLOOR_DB) * ((now - m.at) / 1000);
-  m.shown = Math.max(target, fallen, 0);
-  m.at = now;
-  if (m.shown >= m.hold || now - m.holdAt > METER_HOLD_S * 1000) { m.hold = m.shown; m.holdAt = now; }
-  const el = $(id);
-  setVar(el, "--lvl", m.shown.toFixed(3));
-  setVar(el, "--hold", m.hold.toFixed(3));
-}
+/* ---------------- library: always on screen ---------------- */
 
-/* A knob's pointer angle: -135 deg is fully left, 0 is the centre detent. EQ
- * gains are linear (1 flat, 0 kill, a little over 1 a boost); the filter runs
- * -1 (low-pass) to 1 (high-pass). */
-const EQ_FULL_BOOST = 2;  // +6 dB at the right stop
-const eqAngle = (g) => (g <= 1 ? -135 * (1 - Math.max(0, g)) : 135 * Math.min(1, (g - 1) / (EQ_FULL_BOOST - 1)));
-function setKnob(id, angle, active) {
-  const k = $(id);
-  setVar(k, "--ang", `${angle.toFixed(1)}deg`);
-  k.classList.toggle("moved", active);
+/* Drag a queue row to reorder it, or a plan / library row onto the queue to
+ * pin it next. Native drag and drop: mouse and trackpad. */
+function dropOn(el, to) {
+  el.ondragover = (e) => { e.preventDefault(); el.classList.add("over"); };
+  el.ondragleave = () => el.classList.remove("over");
+  el.ondrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    el.classList.remove("over");
+    const what = JSON.parse(e.dataTransfer.getData("text/plain") || "{}");
+    const n = (state && state.cue_queue.length) || 0;
+    if (what.from) override("queue", `move ${what.from} ${Math.min(to || n, n)}`);
+    else if (what.track) override("cue", `${what.track} next`);
+  };
 }
+dropOn($("queue-list"), 0);
 
-function drawMixer(now) {
-  for (const d of DECKS) {
-    const deck = state.decks[d];
-    const [low, mid, high] = deck.eq || [1, 1, 1];
-    for (const [band, g] of [["low", low], ["mid", mid], ["high", high]]) {
-      setKnob(`k-${band}-${d}`, eqAngle(g), Math.abs(g - 1) > 0.02);
-    }
-    const f = Math.max(-1, Math.min(1, deck.filter || 0));
-    setKnob(`k-filter-${d}`, 135 * f, Math.abs(f) > 0.02);
-    setVar($(`vf-${d}`), "--g", Math.max(0, Math.min(1, deck.gain)).toFixed(3));
-    drawMeter(`meter-${d}`, deck.level || 0, now);
+function row(list, title, meta, drag) {
+  const li = document.createElement("li");
+  li.draggable = true;
+  li.ondragstart = (e) => e.dataTransfer.setData("text/plain", JSON.stringify(drag));
+  const t = document.createElement("span");
+  t.className = "t";
+  t.textContent = title;
+  li.appendChild(t);
+  if (meta) {
+    const m = document.createElement("span");
+    m.className = "m";
+    m.textContent = meta;
+    li.appendChild(m);
   }
-  drawMeter("meter-m", state.engine.peak || 0, now);
-  $("limit").classList.toggle("on", (state.engine.limiter_gain ?? 1) < 0.995);
+  list.appendChild(li);
+  return li;
+}
+
+function empty(list, text) {
+  const li = document.createElement("li");
+  li.className = "empty";
+  li.textContent = text;
+  list.appendChild(li);
+}
+
+let queueKey = "";
+function renderQueue() {
+  const q = state.cue_queue || [];
+  // The next few of the AI's plan: enough to see where it is heading.
+  const plan = state.plan ? [...new Set(state.plan.near.concat(state.plan.mid))].slice(0, 4) : [];
+  // Rebuilt only when it changed, so a 20 Hz feed never yanks a row mid-drag.
+  const key = JSON.stringify([q.map((e) => [e.title, e.status]), plan]);
+  if (key === queueKey) return;
+  queueKey = key;
+
+  const ql = $("queue-list");
+  ql.replaceChildren();
+  q.forEach((e, i) => {
+    const li = row(ql, e.title, e.status === "needs_bridge" ? "Needs a bridge" : "", { from: i + 1 });
+    dropOn(li, i + 1);
+  });
+  if (!q.length) empty(ql, "Drag a track here to play it next");
+
+  const pl = $("plan-list");
+  pl.replaceChildren();
+  plan.forEach((title) => row(pl, title, "", { track: title }));
+  if (!plan.length) empty(pl, "The AI has no plan yet");
+}
+
+function renderLibrary() {
+  const needle = $("lib-filter").value.trim().toLowerCase();
+  const list = $("lib-rows");
+  list.replaceChildren();
+  const hits = library
+    .filter((t) => !needle || `${t.title} ${t.artist || ""}`.toLowerCase().includes(needle))
+    .slice(0, 80);
+  hits.forEach((t) => {
+    // Track (title over artist), BPM, key, Queue: the browser's columns.
+    const li = row(list, t.title, "", { track: t.track_id });
+    if (t.artist) {
+      const a = document.createElement("span");
+      a.className = "a";
+      a.textContent = t.artist;
+      li.querySelector(".t").appendChild(a);
+    }
+    for (const [cls, text] of [["c bpm", t.bpm.toFixed(1)], ["c key", t.camelot || "--"]]) {
+      const c = document.createElement("span");
+      c.className = cls;
+      c.textContent = text;
+      li.appendChild(c);
+    }
+    const b = document.createElement("button");
+    b.className = "btn small";
+    b.textContent = "Queue";
+    b.onclick = () => override("cue", `${t.track_id} next`, b);
+    li.appendChild(b);
+  });
+  if (!hits.length) empty(list, needle ? "No track matches" : "The library is empty");
+}
+$("lib-filter").oninput = renderLibrary;
+
+async function loadLibrary() {
+  try {
+    library = (await (await fetch("/api/library")).json()).tracks || [];
+    renderLibrary();
+  } catch (e) {
+    say(`Library failed to load: ${e}`, "err");
+  }
+}
+
+/* ================================================================
+ * SetPanel: the AI's next move
+ * ================================================================ */
+
+const STYLE_NAME = { bass_swap: "EQ swap", lp_blend: "Low-pass blend", auto: "" };
+// Engine names carry build tags ("gen_filter_blend+preview"); the booth gets the move.
+const styleName = (raw) => {
+  const s = (raw || "").replace(/^gen_/, "").replace(/\+.*$/, "");
+  return s in STYLE_NAME ? STYLE_NAME[s] : s ? s[0].toUpperCase() + s.slice(1).replace(/_/g, " ") : "";
+};
+
+/* Where the AI is with the next mix: idle, cued, armed (counting down) or
+ * mixing. Everything here is read from the feed. */
+function phase() {
+  if (state.transition.active) return "mixing";
+  if (state.timeline.starts_in_s !== null) return "armed";
+  return state.timeline.next ? "cued" : "idle";
+}
+
+const barSeconds = () => 240 / (state.master_bpm || 120);
+const sinceFeed = () => (performance.now() - stateAt) / 1000;
+
+function renderTimeline() {
+  const t = state.timeline, tr = state.transition, p = phase();
+  const live = state.live_deck, other = OTHER[live];
+  const box = $("timeline");
+  box.classList.toggle("mixing", p === "mixing");
+  box.style.setProperty("--next-c", COLOUR[other]);
+
+  const nxt = p === "mixing" ? state.decks[tr.to_deck || other] : t.next;
+  $("next-title").textContent = nxt && nxt.title ? nxt.title : "Picking the next track";
+  $("next-meta").textContent = nxt && nxt.title
+    ? [nxt.artist, `${(+nxt.bpm).toFixed(1)} BPM`, nxt.camelot, nxt.energy_level ? `energy ${nxt.energy_level}` : ""]
+        .filter(Boolean).join(", ")
+    : "";
+  $("technique").textContent = p === "armed" || p === "mixing"
+    ? styleName(t.technique || (p === "armed" ? tr.planned_style : tr.style)) : "";
+  const held = state.automation_held || state.frozen;
+  $("when-sub").textContent = held ? "AI held: no new mix until you resume"
+    : p === "armed" ? `Mix starts in ${Math.ceil(t.starts_in_s / barSeconds())} bars, blends over ${t.bars} bars`
+    : p === "mixing" ? `Mixing into deck ${(tr.to_deck || other).toUpperCase()}`
+    : p === "cued" ? "Waiting for the right phrase"
+    : "Time left on the live track";
+
+  const banner = $("held");
+  banner.hidden = !held;
+  box.classList.toggle("is-held", !!held);
+  banner.classList.toggle("panic-held", !!state.panic);
+  $("held-text").textContent = state.panic
+    ? "PANIC: held"
+    : "AI held";
+  document.body.classList.toggle("panicking", !!state.panic);
+  const lock = $("btn-lock");
+  lock.setAttribute("aria-pressed", String(lockedByLock()));
+  lock.textContent = lockedByLock() ? "Locked" : "Lock track";
 }
 
 /* The crossfade ribbon and the countdown, interpolated between feed frames so
@@ -794,6 +822,10 @@ function drawTimeline() {
   $("lane-out").style.clipPath = `polygon(0% 0%, ${S}% 0%, ${E}% 100%, 0% 100%)`;
   $("lane-in").style.clipPath = `polygon(${S}% 100%, ${E}% 0%, 100% 0%, 100% 100%)`;
 }
+
+/* ================================================================
+ * Frame loop
+ * ================================================================ */
 
 /* Frame timing, measured by the page and reported every five seconds; the
  * server logs it, which is how "smooth at 60 fps" is checked on the night. */
