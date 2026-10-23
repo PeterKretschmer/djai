@@ -31,7 +31,7 @@
   --line-2: #454545;
   --ink: #f4f4f4;
   --ink-2: #a6a6a6;
-  --ink-3: #7d7d7d;
+  --ink-3: #858585;
   /* Functional accents: each means one thing. */
   --go: #2fe07a;
   --warn: #ffb020;
@@ -121,10 +121,12 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 .btn.big { min-height: 56px; font-size: 19px; }
 .btn:hover:not(:disabled) { background: var(--s3); }
 .btn:active { transform: translateY(1px); }
-.btn:focus-visible, .chip:focus-visible, .panic:focus-visible, input:focus-visible {
+:focus-visible {
   outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
+/* On the amber held banner a white ring would vanish. */
+.held :focus-visible { outline-color: #000; }
 .btn[aria-pressed="true"] { background: var(--warn); border-color: var(--warn); color: #000; }
 .btn.deck-a[aria-pressed="true"] { background: var(--a); border-color: var(--a); }
 .btn.deck-b[aria-pressed="true"] { background: var(--b); border-color: var(--b); }
@@ -461,7 +463,6 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 .vfader input:disabled::-webkit-slider-thumb, #xfader:disabled::-webkit-slider-thumb {
   background: linear-gradient(#000, #000) center / 100% 2px no-repeat, linear-gradient(#9a9a9a, #6e6e6e);
 }
-.vfader input:focus-visible, #xfader:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 
 /* Segments from -36 dBFS: the channel colour, then amber from -6 dB, red
  * in the top 1.5 dB. The white line holds the last peak. */
@@ -491,7 +492,7 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 }
 .master-strip .meter { width: 16px; height: 100%; }
 .master-strip .cap { font-size: 10px; }
-#limit.on { color: var(--ink); background: var(--danger); border-color: var(--danger); }
+#limit.on { color: #000; background: var(--danger); border-color: var(--danger); }
 
 /* Crossfader: A to B, a centre detent mark, and the curve it follows. */
 .xfader-row {
@@ -523,7 +524,7 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
   display: flex;
   align-items: center;
   gap: var(--sp-1);
-  font: 700 9px/1.1 var(--text);
+  font: 700 10px/1.1 var(--text);
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--ink-2);
@@ -566,7 +567,7 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 #timeline .held { order: 9; }
 #held-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .held .btn { background: #000; color: var(--ink); border-color: #000; white-space: nowrap; }
-.held.panic-held { background: var(--danger); color: var(--ink); }
+.held.panic-held { background: var(--danger); color: #000; }
 
 /* The AI's panel carries who is driving down its left edge: violet for the
  * AI, amber when the operator or Lock holds it, red under PANIC. */
@@ -678,7 +679,7 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 }
 .panic small { font: 700 16px var(--text); letter-spacing: 0; }
 .panic:active { transform: scale(0.98); }
-body.panicking .panic { background: var(--danger); animation: hold 1.2s ease-in-out infinite; }
+body.panicking .panic { color: #000; background: var(--danger); animation: hold 1.2s ease-in-out infinite; }
 @keyframes hold { 50% { box-shadow: 0 0 0 6px rgba(255, 59, 48, 0.35); } }
 .panic-small { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-1); }
 
@@ -720,6 +721,11 @@ body.panicking .panic { background: var(--danger); animation: hold 1.2s ease-in-
 #lib-rows li .a { display: block; font: 500 13px var(--text); color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
 #lib-rows li.empty { display: block; }
 .rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+#lib-rows { gap: 0; }
+#lib-rows li { min-height: 44px; background: none; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+#lib-rows li:hover { background: var(--s2); }
+#lib-rows .btn { min-height: 36px; background: none; }
+#lib-rows .btn:hover { background: var(--s3); }
 .rows li {
   display: flex;
   align-items: center;
@@ -811,6 +817,18 @@ body.panicking .panic { background: var(--danger); animation: hold 1.2s ease-in-
   #timeline.is-held .when-side { visibility: hidden; }
   .btn.big { min-height: 48px; font-size: 17px; }
   .knob i { width: 2.6vh; margin: 3px; }
+}
+
+/* A narrow deck (a 1024-wide screen): the lamps go under the title in one
+ * row, so the title keeps the width. */
+@container (max-width: 440px) {
+  .names { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title" "artist" "badges"; }
+  .badges { display: flex; flex-wrap: wrap; }
+  .lamp { order: -1; }
+  .artist:empty { display: none; }
+}
+@media (max-width: 1180px) {
+  #overrides .btn { padding: 0 var(--sp-1); font-size: 15px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

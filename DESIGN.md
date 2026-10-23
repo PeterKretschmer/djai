@@ -28,7 +28,11 @@ state that colour shows is also shown in words or in shape.
 | `--line-2` | `#454545` | stronger borders, grid lines on canvas |
 | `--ink` | `#f4f4f4` | primary text (19:1 on `--s1`) |
 | `--ink-2` | `#a6a6a6` | labels, captions (8.3:1 on `--s1`) |
-| `--ink-3` | `#7d7d7d` | disabled, hints (4.7:1 on `--s1`) |
+| `--ink-3` | `#858585` | disabled, unlit lamps and steps (5.2:1 on `--s1`, 4.9:1 on `--s2`) |
+
+Every text pair is at least 4.5:1, except the PANIC word, which is large
+display text on `--danger` (3.2:1, above the 3:1 large-text bar). Small
+text on `--danger` is black (5.8:1).
 
 ### Functional accents
 
