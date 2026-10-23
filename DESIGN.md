@@ -61,10 +61,12 @@ three colours.
 | `--band-mid` | `#f2d36b` | mid |
 | `--band-high` | `#8fd8ff` | high (hats, air) |
 
-Beat grid: thin `--line-2` lines at beats, white at 50% for downbeats, and
-solid white with a numbered flag for 8-bar phrases. Drops get a `--danger`
-outline flag with the word DROP. The colour is never the only cue. The
-playhead is a 3 px white line with notches top and bottom.
+Beat grid: short ticks at both edges for beats, a full-height line at 40%
+white for downbeats, and solid white with a flag carrying the bar number for
+8-bar phrases. Drops get a white flag with the word DROP at the foot of the
+view. The AI's armed mix start is a dashed `--ai` line with an "AI MIX" flag.
+The part already played is dimmed. The playhead is a 3 px white line with
+notches top and bottom, and the time to go sits in the top-right corner.
 
 ## Typography
 

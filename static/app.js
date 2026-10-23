@@ -17,6 +17,13 @@ const $ = (id) => document.getElementById(id);
 const DECKS = ["a", "b"];
 const CSSV = getComputedStyle(document.documentElement);
 const COLOUR = { a: CSSV.getPropertyValue("--a").trim(), b: CSSV.getPropertyValue("--b").trim() };
+const BAND = ["--band-low", "--band-mid", "--band-high"].map((v) => CSSV.getPropertyValue(v).trim());
+const AI_C = CSSV.getPropertyValue("--ai").trim();
+// Canvas labels use the mono face, so a label's width is its length times
+// one fixed advance (in em) and never needs measuring.
+const MONO_ADVANCE = 0.632;
+const monoFonts = {};
+const monoFont = (px, dpr) => monoFonts[px * dpr] || (monoFonts[px * dpr] = `700 ${px * dpr}px "Atkinson Mono", monospace`);
 const OTHER = { a: "b", b: "a" };
 
 let state = null;
@@ -462,7 +469,9 @@ function playheadNow(d) {
   return wave ? Math.min(t, wave.duration_s || t) : t;
 }
 
-const PLAYHEAD_AT = 0.3;  // of the width: more of what is coming than what has gone
+const PLAYHEAD_AT = 0.3;
+const BAND_SCALE = [1.0, 0.72, 0.44];  // low, mid, high: of the half-height
+let colLo = new Int32Array(0), colHi = new Int32Array(0);  // per-column point range, reused  // of the width: more of what is coming than what has gone
 
 function drawWave(d) {
   const c = $(`wave-${d}`);
@@ -479,67 +488,116 @@ function drawWave(d) {
   const view = [ph - span * PLAYHEAD_AT, ph + span * (1 - PLAYHEAD_AT)];
   const X = (t) => WaveMath.x(t, view, W);
   const mid = H / 2, half = H * 0.46;
+  const xp = X(ph);
 
-  // Bands: low in the deck's colour, mid and high in white over it.
+  // Bands, warm low under cool high, each a little shorter so all three
+  // show. Each column's point range is found once and reused by all three.
   const src = pickBands(d, W / span);
   if (src) {
-    const fills = [COLOUR[d], "rgba(255,255,255,0.45)", "rgba(255,255,255,0.9)"];
-    const scale = [1.0, 0.7, 0.4];
+    if (colLo.length < W) { colLo = new Int32Array(W); colHi = new Int32Array(W); }
+    for (let col = 0; col < W; col++) {
+      const [p0, p1] = WaveMath.bucket(col, view, W, src.pps);
+      colLo[col] = Math.max(0, p0);
+      colHi[col] = Math.min(src.n, p1);
+    }
     for (let band = 0; band < 3; band++) {
-      const rowAt = src.n * band, k = (half * scale[band]) / 255;
-      g.fillStyle = fills[band];
+      const rowAt = src.n * band, k = (half * BAND_SCALE[band]) / 255;
+      g.fillStyle = BAND[band];
       g.beginPath();
       for (let col = 0; col < W; col++) {
-        const [p0, p1] = WaveMath.bucket(col, view, W, src.pps);
-        const lo = Math.max(0, p0), hi = Math.min(src.n, p1);
         let peak = 0;
-        for (let p = lo; p < hi; p++) { const v = src.data[rowAt + p]; if (v > peak) peak = v; }
+        for (let p = colLo[col], hi = colHi[col]; p < hi; p++) { const v = src.data[rowAt + p]; if (v > peak) peak = v; }
         if (peak) { const h = peak * k; g.rect(col, mid - h, 1, 2 * h); }
       }
       g.fill();
     }
+    // Already played: dimmed, so what is coming reads brightest.
+    g.fillStyle = "rgba(0,0,0,0.5)";
+    g.fillRect(0, 0, Math.max(0, xp), H);
   }
 
-  // Grid: beats when there is room, downbeats, then 8-bar phrases on top.
-  const lines = (times, style, width, y0) => {
+  // Grid: beat ticks at both edges when there is room, downbeats full height,
+  // then 8-bar phrases on top with their bar number.
+  const lines = (times, style, width, segs) => {
     const [i0, i1] = WaveMath.inView(times, view);
     g.strokeStyle = style;
     g.lineWidth = width * dpr;
     g.beginPath();
-    for (let i = i0; i < i1; i++) { const x = X(times[i]); g.moveTo(x, y0); g.lineTo(x, H); }
+    for (let i = i0; i < i1; i++) {
+      const x = X(times[i]);
+      for (const [y0, y1] of segs) { g.moveTo(x, y0); g.lineTo(x, y1); }
+    }
     g.stroke();
     return [i0, i1];
   };
-  if (W / (span / (60 / wave.bpm)) >= 6 * dpr) lines(wave.beats || [], "rgba(255,255,255,0.2)", 1, H * 0.75);
-  lines(wave.downbeats || [], "rgba(255,255,255,0.5)", 1, 0);
+  if (W / (span / (60 / wave.bpm)) >= 6 * dpr) {
+    lines(wave.beats || [], "rgba(255,255,255,0.4)", 1, [[0, H * 0.1], [H * 0.9, H]]);
+  }
+  lines(wave.downbeats || [], "rgba(255,255,255,0.4)", 1, [[0, H]]);
   const phrases = wave.phrases || [];
-  const [q0, q1] = lines(phrases, "#fff", 2, 0);
-  g.fillStyle = "#fff";
+  const [q0, q1] = lines(phrases, "#fff", 2, [[0, H]]);
+  // Labels are sized from the mono face's fixed advance, not measured: a
+  // font set and a measure per label cost more than the bands themselves.
+  g.textBaseline = "top";
+  if (q1 > q0) g.font = monoFont(11, dpr);
   for (let i = q0; i < q1; i++) {
-    const x = X(phrases[i]);
-    g.beginPath(); g.moveTo(x - 7 * dpr, 0); g.lineTo(x + 7 * dpr, 0); g.lineTo(x, 10 * dpr); g.fill();
+    const x = X(phrases[i]), label = String(i * 8 + 1);
+    g.fillStyle = "#fff";
+    g.fillRect(x, 0, (label.length * MONO_ADVANCE * 11 + 6) * dpr, 14 * dpr);
+    g.fillStyle = "#000";
+    g.fillText(label, x + 3 * dpr, 2 * dpr);
   }
 
-  // Where the armed mix starts, drawn on the live deck in the incoming colour.
+  // Drops, where the analysis found one: a flag at the foot of the view.
+  let dropFont = false;
+  for (const s of wave.sections || []) {
+    if (s.label !== "drop") continue;
+    const x = X(s.start_s);
+    if (x < -60 * dpr || x > W) continue;
+    if (!dropFont) { g.font = monoFont(12, dpr); g.textBaseline = "bottom"; dropFont = true; }
+    g.fillStyle = "#fff";
+    g.fillRect(x, H - 16 * dpr, (4 * MONO_ADVANCE * 12 + 8) * dpr, 16 * dpr);
+    g.fillStyle = "#000";
+    g.fillText("DROP", x + 4 * dpr, H - 2 * dpr);
+  }
+
+  // Where the AI's armed mix starts, on the live deck, in the AI colour.
   const at = mixStartAt(d, ph);
   if (at !== null) {
     const x = X(at);
     if (x >= 0 && x <= W) {
-      g.strokeStyle = COLOUR[OTHER[d]];
-      g.lineWidth = 4 * dpr;
-      g.setLineDash([10 * dpr, 6 * dpr]);
+      g.strokeStyle = AI_C;
+      g.lineWidth = 3 * dpr;
+      g.setLineDash([8 * dpr, 5 * dpr]);
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke();
       g.setLineDash([]);
-      g.font = `800 ${20 * dpr}px "Big Shoulders", sans-serif`;
-      g.fillStyle = COLOUR[OTHER[d]];
-      g.fillText("Mix", x + 6 * dpr, H - 8 * dpr);
+      g.font = monoFont(12, dpr);
+      g.textBaseline = "top";
+      g.fillStyle = AI_C;
+      g.fillRect(x, 18 * dpr, (6 * MONO_ADVANCE * 12 + 8) * dpr, 18 * dpr);
+      g.fillStyle = "#000";
+      g.fillText("AI MIX", x + 4 * dpr, 21 * dpr);
     }
   }
 
-  // Playhead.
-  const x = X(ph);
+  // Playhead: a white line with notches top and bottom.
   g.fillStyle = "#fff";
-  g.fillRect(x - 1.5 * dpr, 0, 3 * dpr, H);
+  g.fillRect(xp - 1.5 * dpr, 0, 3 * dpr, H);
+  g.beginPath();
+  g.moveTo(xp - 6 * dpr, 0); g.lineTo(xp + 6 * dpr, 0); g.lineTo(xp, 7 * dpr); g.closePath();
+  g.moveTo(xp - 6 * dpr, H); g.lineTo(xp + 6 * dpr, H); g.lineTo(xp, H - 7 * dpr); g.closePath();
+  g.fill();
+
+  // Time to go, in the corner where the eye lands after the playhead.
+  const deck = state.decks[d];
+  const txt = `−${fmt(deck.remaining_s - (deck.playing ? sinceFeed() : 0))}`;
+  g.font = monoFont(16, dpr);
+  g.textBaseline = "top";
+  const tw = txt.length * MONO_ADVANCE * 16 * dpr;
+  g.fillStyle = "rgba(0,0,0,0.8)";
+  g.fillRect(W - tw - 12 * dpr, 4 * dpr, tw + 8 * dpr, 20 * dpr);
+  g.fillStyle = "#fff";
+  g.fillText(txt, W - tw - 8 * dpr, 6 * dpr);
 }
 
 /* Where the AI's armed mix starts, in the live track's own seconds. */
@@ -549,16 +607,23 @@ function mixStartAt(d, ph) {
 }
 
 /* The whole track under the zoomed view: sections on top, a quiet outline of
- * the track, the AI's mix-in and mix-out points, and what has already played. */
+ * the track, the AI's mix-in and mix-out points, and what has already played.
+ * The still parts are painted once per track and canvas size into an
+ * offscreen canvas; a frame copies it and adds only what moves. */
 const SECTION_FILL = { drop: 1, build: 0.55 };  // of the deck colour; the rest stay grey
-function drawOverview(d) {
-  const c = $(`ov-${d}`);
-  const dpr = fitCanvas(c);
-  const g = c.getContext("2d");
-  const W = c.width, H = c.height;
-  g.clearRect(0, 0, W, H);
-  const wave = waves[d];
-  if (!wave || !wave.duration_s) return;
+const ovStill = { a: null, b: null };
+
+/* A mix point: a line, labelled right of it, or left of it near the end. */
+function ovMark(g, x, colour, label, W, H, lane, dpr) {
+  g.fillStyle = colour;
+  g.fillRect(x - dpr, lane, 2 * dpr, H - lane);
+  g.font = `800 ${13 * dpr}px "Big Shoulders", sans-serif`;
+  g.textBaseline = "bottom";
+  const w = g.measureText(label).width;
+  g.fillText(label, x + 3 * dpr + w <= W ? x + 3 * dpr : x - 3 * dpr - w, H - dpr);
+}
+
+function paintOverviewStill(g, d, wave, src, W, H, dpr) {
   const view = [0, wave.duration_s];
   const X = (t) => WaveMath.x(t, view, W);
   const lane = Math.round(14 * dpr);
@@ -570,21 +635,20 @@ function drawOverview(d) {
     const x0 = X(s.start_s), x1 = X(s.end_s);
     const k = SECTION_FILL[s.label];
     g.globalAlpha = k || 1;
-    g.fillStyle = k ? COLOUR[d] : "#2b333c";
+    g.fillStyle = k ? COLOUR[d] : "#262626";
     g.fillRect(x0, 0, Math.max(1, x1 - x0 - dpr), lane);
     g.globalAlpha = 1;
     const name = s.label[0].toUpperCase() + s.label.slice(1);
     if (x1 - x0 > g.measureText(name).width + 8 * dpr) {
-      g.fillStyle = k ? "#000" : "#c8d0d8";
+      g.fillStyle = k ? "#000" : "#c4c4c4";
       g.fillText(name, x0 + 4 * dpr, lane / 2 + dpr);
     }
   }
 
   // The track's outline, from the overview band level.
-  const src = bands[d] && bands[d].loaded.overview;
   if (src) {
     const mid = lane + (H - lane) / 2, half = (H - lane) / 2 - dpr;
-    g.fillStyle = "rgba(200,208,216,0.55)";
+    g.fillStyle = "rgba(210,210,210,0.55)";
     g.beginPath();
     for (let col = 0; col < W; col++) {
       const [p0, p1] = WaveMath.bucket(col, view, W, src.pps);
@@ -598,26 +662,40 @@ function drawOverview(d) {
     g.fill();
   }
 
+  // The AI's mix points, in and out, in white.
+  for (const [t, label] of [[wave.mix_in, "In"], [wave.mix_out, "Out"]]) {
+    if (t !== null && t !== undefined) ovMark(g, X(t), "#fff", label, W, H, lane, dpr);
+  }
+}
+
+function drawOverview(d) {
+  const c = $(`ov-${d}`);
+  const dpr = fitCanvas(c);
+  const g = c.getContext("2d");
+  const W = c.width, H = c.height;
+  g.clearRect(0, 0, W, H);
+  const wave = waves[d];
+  if (!wave || !wave.duration_s) return;
+  const src = bands[d] && bands[d].loaded.overview;
+  const key = `${wave.track_id} ${W}x${H} ${src ? 1 : 0}`;
+  if (!ovStill[d] || ovStill[d].key !== key) {
+    const off = document.createElement("canvas");
+    off.width = W;
+    off.height = H;
+    paintOverviewStill(off.getContext("2d"), d, wave, src, W, H, dpr);
+    ovStill[d] = { key, off };
+  }
+  g.drawImage(ovStill[d].off, 0, 0);
+
   // Already played: dimmed, so the time left reads as the bright part.
+  const X = (t) => WaveMath.x(t, [0, wave.duration_s], W);
   const ph = playheadNow(d), xp = X(ph);
   g.fillStyle = "rgba(0,0,0,0.6)";
   g.fillRect(0, 0, xp, H);
 
-  // The AI's mix points: in and out in white, an armed start in the incoming colour.
-  const mark = (t, colour, label) => {
-    if (t === null || t === undefined) return;
-    const x = X(t);
-    g.fillStyle = colour;
-    g.fillRect(x - dpr, lane, 2 * dpr, H - lane);
-    g.font = `800 ${13 * dpr}px "Big Shoulders", sans-serif`;
-    g.textBaseline = "bottom";
-    const w = g.measureText(label).width;
-    // Right of the line, or left of it near the end, never across it.
-    g.fillText(label, x + 3 * dpr + w <= W ? x + 3 * dpr : x - 3 * dpr - w, H - dpr);
-  };
-  mark(wave.mix_in, "#fff", "In");
-  mark(wave.mix_out, "#fff", "Out");
-  mark(mixStartAt(d, ph), COLOUR[OTHER[d]], "Mix");
+  // An armed mix start, in the AI colour.
+  const at = mixStartAt(d, ph);
+  if (at !== null) ovMark(g, X(at), AI_C, "AI mix", W, H, Math.round(14 * dpr), dpr);
 
   g.fillStyle = "#fff";
   g.fillRect(xp - dpr, 0, 2 * dpr, H);
