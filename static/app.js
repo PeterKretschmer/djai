@@ -246,9 +246,18 @@ function renderDeck(d) {
   $(`tempo-${d}`).textContent = pct === null ? "" : `${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(1)}%`;
   $(`master-${d}`).classList.toggle("on", !!deck.title && !!deck.master);
   $(`keylock-${d}`).classList.toggle("on", !!deck.title && !!deck.key_lock);
+  $(`stretch-${d}`).classList.toggle("on", !!deck.title && !!deck.stretched);
+  // On air is the deck the room hears; the glyph carries it without colour.
+  const lamp = $(`transport-${d}`);
+  const ts = !deck.title ? "empty" : deck.playing ? "playing" : "paused";
+  lamp.dataset.state = ts;
+  lamp.textContent = ts === "empty" ? "Empty" : ts === "paused" ? "❚❚ Paused" : deck.live ? "▶ On air" : "▶ Playing";
   const left = $(`left-${d}`);
-  setNum(left, deck.title ? fmt(deck.remaining_s) : "-:--");
-  left.classList.toggle("low", deck.playing && deck.remaining_s < 30);
+  setNum(left, deck.title ? `−${fmt(deck.remaining_s)}` : "-:--");
+  // Red only when the room is about to run out with nothing armed: an armed
+  // or running mix is the AI handling it, not trouble.
+  const handled = deck.live && ["armed", "mixing"].includes(phase());
+  left.classList.toggle("low", deck.playing && deck.remaining_s < 30 && !handled);
 
   const e = $(`energy-${d}`);
   const lvl = deck.energy_level || 0;

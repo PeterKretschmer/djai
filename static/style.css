@@ -84,7 +84,7 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 #app {
   height: 100vh;
   display: grid;
-  grid-template-rows: minmax(0, 33fr) minmax(0, 27fr) minmax(0, 40fr) auto;
+  grid-template-rows: minmax(0, 30fr) minmax(0, 30fr) minmax(0, 40fr) auto;
   gap: var(--sp-1);
   padding: var(--sp-1);
 }
@@ -202,8 +202,21 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
 #deck-b { --c: var(--b); }
 .deck.live { box-shadow: inset 0 0 0 1px var(--c); }
 
-.deck-head { display: flex; gap: var(--sp-3); align-items: center; min-width: 0; }
+.deck-head { display: flex; gap: var(--sp-3); align-items: stretch; min-width: 0; }
+/* The deck letter, in the deck colour, as on the waveform beside it. */
+.deck-id {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  margin: calc(-1 * var(--sp-2)) 0 0 calc(-1 * var(--sp-3));
+  font: 900 28px/1 var(--display);
+  color: #000;
+  background: var(--c);
+  border-radius: 0 0 var(--r-2) 0;
+}
 .art {
+  align-self: center;
   position: relative;
   flex: 0 0 auto;
   width: clamp(48px, 4vw, 72px);
@@ -221,19 +234,22 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
   font: 900 clamp(26px, 2.2vw, 40px) var(--display);
   color: #000;
 }
-/* Title and the deck's lamps on one line, the artist under them. */
+/* Title over artist, the deck's lamps stacked beside them. */
 .names {
   flex: 1;
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: "title badges" "artist artist";
+  grid-template-areas: "title badges" "artist badges";
   align-items: center;
-  column-gap: var(--sp-2);
+  align-self: center;
+  column-gap: var(--sp-3);
+  row-gap: 2px;
 }
 .title {
   grid-area: title;
-  font: 800 clamp(24px, 2vw, 40px)/1 var(--display);
+  font: 800 clamp(26px, 2.5vw, 44px)/1 var(--display);
+  letter-spacing: 0.01em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -247,30 +263,42 @@ body { font: 500 16px/1.25 var(--text); overflow: hidden; }
   text-overflow: ellipsis;
 }
 
-.nums { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); }
-.nums > div { display: flex; flex-direction: column; min-width: 0; }
+/* BPM, key, time to go: the same size, so the eye reads them as one row.
+ * Time to go is right-aligned, at the deck's outer edge, where it is
+ * glanced at most. */
+.nums { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1.1fr); gap: var(--sp-3); }
+.nums > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.nums > div + div { padding-left: var(--sp-3); border-left: 1px solid var(--line); }
+.nums > div:last-child { align-items: flex-end; }
 .num {
-  font: 700 clamp(28px, 9cqi, 64px)/1 var(--mono);
-  letter-spacing: -0.02em;
+  font: 700 clamp(28px, 9.4cqi, 68px)/1 var(--mono);
+  letter-spacing: -0.03em;
   white-space: nowrap;
 }
 .num.low { color: var(--danger); }
-.cap { white-space: nowrap; }
+.cap { display: flex; align-items: center; gap: var(--sp-2); white-space: nowrap; }
 /* Tempo against the track's own BPM, beside the BPM caption, as on a deck. */
-.cap .tempo { margin-left: var(--sp-1); color: var(--ink); font: 700 13px var(--mono); letter-spacing: 0; }
-/* Lit when on: the deck that sets the clock, and key lock. */
-.badges { grid-area: badges; display: flex; gap: var(--sp-1); }
-.badge {
+.cap .tempo { color: var(--ink); font: 700 14px var(--mono); letter-spacing: 0; }
+/* Lamps, lit (white) when on: the deck that sets the clock, time-stretch,
+ * key lock. Lit is white, not the deck colour: deck colour means which
+ * deck, never a state. */
+.badges { grid-area: badges; display: grid; grid-template-columns: auto auto; gap: var(--sp-1); justify-items: stretch; }
+.badge, .lamp {
   padding: 1px 6px;
   font: 700 12px/1.5 var(--text);
   letter-spacing: 0.06em;
   text-transform: uppercase;
+  text-align: center;
   color: var(--ink-3);
   border: 1px solid var(--line-2);
   border-radius: var(--r-1);
   white-space: nowrap;
 }
-.badge.on { color: #000; background: var(--c); border-color: var(--c); }
+.badge.on { color: #000; background: var(--ink); border-color: var(--ink); }
+/* Transport: green with a play glyph when it plays, white bars when paused. */
+.lamp { grid-column: 1 / -1; font-size: 13px; }
+.lamp[data-state="playing"] { color: #000; background: var(--go); border-color: var(--go); }
+.lamp[data-state="paused"] { color: var(--ink); border-color: var(--ink-2); }
 
 /* Where the deck is in its 8-bar phrase: the number, and the lit cell. */
 .deck-foot { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: var(--sp-3); align-items: center; }

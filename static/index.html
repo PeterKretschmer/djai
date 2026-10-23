@@ -12,9 +12,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>djai</title>
 <link rel="icon" href="data:," />
-<link rel="preload" href="/static/fonts/big-shoulders-latin.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="preload" href="/static/fonts/atkinson-mono-latin.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="stylesheet" href="/static/style.css" />
+<link rel="preload" href="/static/fonts/big-shoulders-latin.woff2" as="font" type="font/woff2" crossorigin /><link rel="stylesheet" href="/static/style.css" />
 
 <body>
 <div id="app">
@@ -25,20 +23,23 @@
     <!-- ============ deck A ============ -->
     <section class="deck" id="deck-a" data-deck="a">
       <div class="deck-head">
+        <span class="deck-id" aria-hidden="true">A</span>
         <div class="art" id="art-a"><img alt="" hidden /><span class="art-tile">A</span></div>
         <div class="names">
           <div class="title" id="title-a">Empty</div>
           <div class="artist" id="artist-a"></div>
           <div class="badges">
+            <span class="lamp" id="transport-a" data-state="empty">Empty</span>
             <span class="badge" id="master-a">Master</span>
-            <span class="badge" id="keylock-a">Key lock</span>
+            <span class="badge" id="stretch-a" title="Time-stretched to the master tempo">Stretch</span>
           </div>
         </div>
       </div>
+      <!-- The readouts every deck screen shares: tempo, key, time to go. -->
       <div class="nums">
         <div><span class="num" id="bpm-a">--</span><span class="cap">BPM <b class="tempo" id="tempo-a"></b></span></div>
-        <div><span class="num" id="key-a">--</span><span class="cap">Key</span></div>
-        <div><span class="num" id="left-a">-:--</span><span class="cap">Left</span></div>
+        <div><span class="num" id="key-a">--</span><span class="cap">Key <span class="badge" id="keylock-a">Key lock</span></span></div>
+        <div><span class="num" id="left-a">-:--</span><span class="cap">Remain</span></div>
       </div>
       <div class="deck-foot">
         <div class="phrase" id="phrase-a" aria-label="Bar in the 8-bar phrase">
@@ -88,20 +89,23 @@
     <!-- ============ deck B ============ -->
     <section class="deck" id="deck-b" data-deck="b">
       <div class="deck-head">
+        <span class="deck-id" aria-hidden="true">B</span>
         <div class="art" id="art-b"><img alt="" hidden /><span class="art-tile">B</span></div>
         <div class="names">
           <div class="title" id="title-b">Empty</div>
           <div class="artist" id="artist-b"></div>
           <div class="badges">
+            <span class="lamp" id="transport-b" data-state="empty">Empty</span>
             <span class="badge" id="master-b">Master</span>
-            <span class="badge" id="keylock-b">Key lock</span>
+            <span class="badge" id="stretch-b" title="Time-stretched to the master tempo">Stretch</span>
           </div>
         </div>
       </div>
+      <!-- The readouts every deck screen shares: tempo, key, time to go. -->
       <div class="nums">
         <div><span class="num" id="bpm-b">--</span><span class="cap">BPM <b class="tempo" id="tempo-b"></b></span></div>
-        <div><span class="num" id="key-b">--</span><span class="cap">Key</span></div>
-        <div><span class="num" id="left-b">-:--</span><span class="cap">Left</span></div>
+        <div><span class="num" id="key-b">--</span><span class="cap">Key <span class="badge" id="keylock-b">Key lock</span></span></div>
+        <div><span class="num" id="left-b">-:--</span><span class="cap">Remain</span></div>
       </div>
       <div class="deck-foot">
         <div class="phrase" id="phrase-b" aria-label="Bar in the 8-bar phrase">
