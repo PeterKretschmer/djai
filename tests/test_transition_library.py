@@ -42,21 +42,25 @@ def test_an_unknown_style_is_refused_rather_than_defaulted():
 
 
 def test_the_precomputed_bass_swap_matches_the_original_curve():
-    """The shape is unchanged; only where it is evaluated moved.
+    """The faders are unchanged; only where they are evaluated moved.
 
-    bass_swap is specified as untouched, so the array has to agree with
-    `gains_at` at every block rather than merely look similar.
+    The array has to agree with `gains_at` at every block rather than merely
+    look similar. The low band is the one deliberate change (to-do 4.8,
+    2026-10-24): it hands over on the phrase line nearest the midpoint,
+    :func:`djai.transition.bass_swap_bar`, not exactly at the midpoint.
     """
     total = SAMPLE_RATE * 12
     env = tr.build_envelope("bass_swap", total, BLOCK)
     rows = total // BLOCK
+    swap = tr.bass_swap_bar(tr.TRANSITION_BARS)
     for i in range(rows):
         t = (i * BLOCK) / total
         expected = tr.gains_at(t * tr.TRANSITION_BARS, tr.TRANSITION_BARS)
+        swapped = t * tr.TRANSITION_BARS >= swap
         assert env[i, tr.FROM_GAIN] == pytest.approx(expected.from_gain, abs=1e-6)
         assert env[i, tr.TO_GAIN] == pytest.approx(expected.to_gain, abs=1e-6)
-        assert env[i, tr.FROM_LOW] == pytest.approx(expected.from_low, abs=1e-6)
-        assert env[i, tr.TO_LOW] == pytest.approx(expected.to_low, abs=1e-6)
+        assert env[i, tr.FROM_LOW] == pytest.approx(0.0 if swapped else 1.0, abs=1e-6)
+        assert env[i, tr.TO_LOW] == pytest.approx(1.0 if swapped else 0.0, abs=1e-6)
 
 
 def test_every_style_ends_handed_over():

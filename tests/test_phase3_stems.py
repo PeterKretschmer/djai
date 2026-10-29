@@ -1030,10 +1030,17 @@ def test_a_transcript_pause_the_stem_still_sings_through_is_no_line_end(session,
     assert [round(e, 2) for e, _p, _n in session._line_breaks(words, a)] == [10.5, 14.5, 15.4]
 
 
-def test_a_short_exit_keeps_deck_a_whole_and_deck_bs_voice_returns_as_it_leaves(session, tmp_path):
+@pytest.mark.parametrize("line_start", [False, True])
+def test_a_short_exit_keeps_deck_a_whole_and_deck_bs_voice_returns_as_it_leaves(
+        session, tmp_path, monkeypatch, line_start):
     """7b D29: under a short spin deck A plays whole (#9 "watery", ear check
     #2); deck B's voice comes back as deck A leaves -- waiting for its next
-    line left it out "until later" (ear check #3) -- between two words."""
+    line left it out "until later" (ear check #3) -- between two words.
+    Round 4 (TRANSITION_VOICE_AT_LINE_START): the word across deck A's exit
+    starts a sung line here (silence before it), so the voice comes back at
+    that line's start instead, not in the gap after it."""
+    from djai import config
+    monkeypatch.setattr(config, "TRANSITION_VOICE_AT_LINE_START", line_start)
     live, a, plan, start_bar = _live_clash(session, tmp_path)
     b = session._cued.analysis
     object.__setattr__(b, "vocal_bars", [[0, 40]])
@@ -1044,7 +1051,8 @@ def test_a_short_exit_keeps_deck_a_whole_and_deck_bs_voice_returns_as_it_leaves(
     assert not [m for m in session._pending_stem_moves if m["deck"] == session.live_deck]
     b_moves = [m for m in session._pending_stem_moves if m["deck"] == session.cued_deck()]
     assert [m["mix"] for m in b_moves] == ["instrumental", "original"]
-    assert b_moves[1]["deck_frame"] / SAMPLE_RATE == pytest.approx(end + 0.5 - session.VOICE_LEAD_S, abs=1e-3)
+    back = (end - 0.6) if line_start else (end + 0.5)
+    assert b_moves[1]["deck_frame"] / SAMPLE_RATE == pytest.approx(back - session.VOICE_LEAD_S, abs=1e-3)
 
 
 def test_the_incoming_voice_comes_back_between_two_words(session, tmp_path):

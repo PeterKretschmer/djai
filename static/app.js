@@ -3,7 +3,8 @@
  * Three channels, deliberately separate:
  *   - plain HTTP POSTs for PANIC / CUT / STOP
  *   - plain HTTP POSTs for the overrides (lock, skip, redo, resume, queue)
- *   - a WebSocket carrying 20 Hz state, chat, and the takeover gestures
+ *   - a WebSocket carrying 20 Hz state, chat, the takeover gestures, and
+ *     every deck and mixer control
  *
  * The panic buttons never touch the socket, so they still work when the model
  * is wedged, the socket is dead, and the numbers on screen are stale.
@@ -102,20 +103,124 @@ function send(msg) {
   else say("Not connected to djai", "err");
 }
 
+/* Taking a deck holds the AI; handing it back leaves the hold to Resume AI.
+ * A hand on any of a deck's controls takes it over the same way. */
+function takeOver(d) {
+  if (takeover[d]) return;
+  takeover[d] = true;
+  send({ type: "automation", held: true });
+  if (state) render();
+}
 DECKS.forEach((d) => {
   $(`take-${d}`).onclick = () => {
-    takeover[d] = !takeover[d];
-    // Taking a deck holds the AI; handing it back leaves the hold to Resume AI.
-    if (takeover[d]) send({ type: "automation", held: true });
-    if (state) render();
+    if (takeover[d]) { takeover[d] = false; if (state) render(); } else takeOver(d);
   };
   $(`play-${d}`).onclick = () => {
     const deck = state && state.decks[d];
-    if (deck && deck.title) send({ type: "transport", deck: d, playing: !deck.playing });
+    if (!deck || !deck.title) return;
+    takeOver(d);
+    send({ type: "transport", deck: d, playing: !deck.playing });
   };
-  $(`cuept-${d}`).onclick = () => send({ type: "cue_point", deck: d });
-  $(`fader-${d}`).oninput = (e) => send({ type: "level", deck: d, gain: +e.target.value });
+  // CDJ CUE: paused, it sets the cue point here; playing, it goes back there and stops.
+  $(`cuept-${d}`).onclick = () => { takeOver(d); send({ type: "cue", deck: d }); };
 });
+
+/* ---------------- the mixer: hands on, through the socket ---------------- */
+
+/* Each control is an <input type="range"> laid invisibly over its drawing, so
+ * value, step, the arrow keys, focus and `disabled` come with it. A drag is
+ * the grab value plus the pointer's travel (DragMath), never the cursor's
+ * position, so a handle does not jump when it is touched. */
+const SEND_MS = 33;          // at most ~30 sends a second per control while it moves
+const ECHO_MS = 600;         // the feed's echo trails a move; it must not yank the handle back
+const KNOB_TRAVEL_PX = 180;  // a vertical drag this long turns a knob stop to stop
+const EQ_FULL_BOOST = 2;     // +6 dB at the right stop
+// EQ knobs run -1..1 with the detent at 0; the engine's band gain is 1 flat, 0 kill.
+const eqGain = (p) => +(p <= 0 ? 1 + p : 1 + p * (EQ_FULL_BOOST - 1)).toFixed(4);
+const eqPos = (g) => (g <= 1 ? Math.max(0, g) - 1 : Math.min(1, (g - 1) / (EQ_FULL_BOOST - 1)));
+// The master fader runs -24 dB (bottom) to 0 dB (top): the range `volume` takes.
+const MASTER_FLOOR_DB = -24;
+const masterDb = (v) => +(MASTER_FLOOR_DB * (1 - v)).toFixed(2);
+const masterPos = (lin) => Math.max(0, Math.min(1, 1 - (20 * Math.log10(Math.max(lin, 1e-6))) / MASTER_FLOOR_DB));
+
+/* A hand is on it: mid-drag, or its last move's echo may still be in flight. */
+const busy = (el) => el.dragging || performance.now() < (el.heldUntil || 0);
+
+function wire(el, decks, out, reset) {
+  const min = +el.min, max = +el.max, step = +el.step;
+  const box = el.parentElement;
+  let last = 0, timer = 0, grab = null;
+  // Throttled, and the last value always goes: a trailing send, and one on release.
+  const emit = (final) => {
+    clearTimeout(timer);
+    el.heldUntil = performance.now() + ECHO_MS;
+    const wait = SEND_MS - (performance.now() - last);
+    if (!final && wait > 0) { timer = setTimeout(() => emit(true), wait); return; }
+    last = performance.now();
+    out(+el.value);
+  };
+  const set = (v, final) => {
+    el.value = DragMath.quantize(v, min, max, step);
+    emit(final);
+  };
+  const touch = () => decks.forEach(takeOver);
+  // The native slider would jump to the cursor on mousedown: the drag is ours.
+  el.addEventListener("mousedown", (e) => e.preventDefault());
+  el.addEventListener("pointerdown", (e) => {
+    if (el.disabled || e.button !== 0) return;
+    e.preventDefault();
+    el.setPointerCapture(e.pointerId);
+    el.dragging = true;
+    box.classList.add("active");
+    grab = { x: e.clientX, y: e.clientY, v: +el.value, rect: el.getBoundingClientRect() };
+    touch();
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (!grab) return;
+    const knob = box.classList.contains("knob");
+    set(DragMath.valueFromDrag({
+      grabValue: grab.v, originX: grab.x, originY: grab.y, clientX: e.clientX, clientY: e.clientY,
+      min, max, step, vertical: !box.classList.contains("xf-slot"),
+      rect: knob ? { width: 0, height: KNOB_TRAVEL_PX } : grab.rect,
+      thumb: knob ? 0 : box.querySelector("i").getBoundingClientRect()[box.classList.contains("xf-slot") ? "width" : "height"],
+    }), false);
+  });
+  const end = () => {
+    if (!grab) return;
+    grab = null;
+    el.dragging = false;
+    box.classList.remove("active");
+    emit(true);
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+  el.addEventListener("lostpointercapture", end);
+  // Arrow keys, Page Up/Down, Home/End: the input moves itself and says so.
+  el.addEventListener("input", () => { if (!grab) { touch(); emit(false); } });
+  el.addEventListener("wheel", (e) => {
+    if (el.disabled) return;
+    e.preventDefault();
+    touch();
+    set(+el.value + (e.deltaY < 0 ? 1 : -1) * (max - min) / 40, false);
+  }, { passive: false });
+  if (reset !== undefined) el.addEventListener("dblclick", () => { touch(); set(reset, true); });
+}
+
+DECKS.forEach((d) => {
+  for (const band of ["high", "mid", "low"]) {
+    wire($(`in-${band}-${d}`), [d], (v) => send({ type: "eq", deck: d, [band]: eqGain(v) }), 0);
+  }
+  wire($(`in-filter-${d}`), [d], (v) => send({ type: "filter", deck: d, position: v }), 0);
+  wire($(`fader-${d}`), [d], (v) => send({ type: "level", deck: d, gain: v }));
+});
+wire($("xfader"), DECKS, (v) => send({ type: "crossfader", x: v }));
+wire($("master-fader"), [], (v) => send({ type: "master", db: masterDb(v) }));
+
+/* The feed's value into a control, unless a hand is on it. */
+function feed(fader, v) {
+  if (busy(fader) || Math.abs(+fader.value - v) < +fader.step / 2) return;
+  if (document.activeElement !== fader) fader.value = v;
+}
 
 /* ---------------- command bar ---------------- */
 
@@ -138,6 +243,25 @@ $("cmd-form").onsubmit = (e) => {
 document.querySelectorAll(".chip").forEach((c) => {
   c.onclick = () => command(c.dataset.cmd || c.textContent, c.textContent);
 });
+
+/* ---------------- status strip: slim unless opened ---------------- */
+
+/* The choice is remembered per browser. Storage can be missing or refused (a
+ * private window, blocked site data); the strip then starts closed. */
+const STATUS_KEY = "djai.statusOpen";
+function openStatus(open) {
+  $("statusbar").classList.toggle("open", open);
+  $("status-toggle").setAttribute("aria-expanded", String(open));
+  $("status-toggle").textContent = open ? "Less" : "More";
+}
+let statusOpen = false;
+try { statusOpen = localStorage.getItem(STATUS_KEY) === "1"; } catch (e) { /* closed */ }
+openStatus(statusOpen);
+$("status-toggle").onclick = () => {
+  statusOpen = !statusOpen;
+  openStatus(statusOpen);
+  try { localStorage.setItem(STATUS_KEY, statusOpen ? "1" : "0"); } catch (e) { /* not kept */ }
+};
 
 /* ---------------- waveform zoom: one zoom for both decks ---------------- */
 
@@ -168,6 +292,40 @@ function dropOn(el, to) {
   };
 }
 dropOn($("queue-list"), 0);
+
+/* Drop a library, plan or Up next row on a deck to load it there. The server
+ * parks it on a stopped deck; on a playing one it swaps the track in at the
+ * next phrase, replacing what that deck plays -- so a playing deck asks first,
+ * on the deck itself: a confirm() dialog would freeze the page, PANIC too. */
+function trackIdOf(what) {
+  if (what.from) { const e = state && state.cue_queue[what.from - 1]; return e && e.track_id; }
+  // ponytail: plan rows carry titles only; a duplicate title loads the first match.
+  const t = library.find((x) => x.track_id === what.track) || library.find((x) => x.title === what.track);
+  return t && t.track_id;
+}
+DECKS.forEach((d) => {
+  const deck = $(`deck-${d}`), ask = deck.querySelector(".load-ask");
+  const load = (id) => { ask.hidden = true; send({ type: "load", deck: d, track_id: id }); };
+  // The deck, and its waveform lane: the lane is where a drop lands while
+  // both decks are empty and the waveforms are one short strip.
+  for (const el of [deck, document.querySelector(`.wave[data-deck="${d}"]`)]) {
+    el.ondragover = (e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; el.classList.add("dragover"); };
+    el.ondragleave = (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove("dragover"); };
+    el.ondrop = (e) => {
+      e.preventDefault();
+      el.classList.remove("dragover");
+      const id = trackIdOf(JSON.parse(e.dataTransfer.getData("text/plain") || "{}"));
+      if (!id) { say("That track is not in the library", "err"); return; }
+      if (!(state && state.decks[d].playing)) { load(id); return; }
+      const t = library.find((x) => x.track_id === id);
+      ask.querySelector("span").textContent =
+        `This will cut the live track: ${state.decks[d].title} gives way to ${t ? t.title : id} at the next phrase.`;
+      ask.querySelector(".yes").onclick = () => load(id);
+      ask.hidden = false;
+    };
+  }
+  ask.querySelector(".no").onclick = () => { ask.hidden = true; };
+});
 
 function row(list, title, meta, drag) {
   const li = document.createElement("li");
@@ -234,10 +392,12 @@ function renderLibrary() {
       a.textContent = t.artist;
       li.querySelector(".t").appendChild(a);
     }
+    // Digit cells, so the column lines up: Big Shoulders has no tabular figures.
     for (const [cls, text] of [["c bpm", t.bpm.toFixed(1)], ["c key", t.camelot || "--"]]) {
       const c = document.createElement("span");
       c.className = cls;
-      c.textContent = text;
+      if (cls === "c key" && !/^\d{1,2}[AB]$/.test(text)) c.textContent = text;
+      else setNum(c, text);
       li.appendChild(c);
     }
     const b = document.createElement("button");
@@ -282,6 +442,7 @@ function connect() {
     }
     if (msg.type === "ack") {
       if (!msg.ok) say(msg.error || msg.text || "Refused", "err");
+      else if (msg.when) say(`Deck ${msg.deck.toUpperCase()}: ${msg.title} loads ${msg.when}`);  // a load
       return;
     }
     if (msg.type === "library") return;
@@ -331,15 +492,21 @@ function initials(title) {
 function renderDeck(d) {
   const deck = state.decks[d];
   $(`deck-${d}`).classList.toggle("live", !!deck.live && deck.playing);
+  $(`deck-${d}`).classList.toggle("empty", !deck.title);
   $(`title-${d}`).textContent = deck.title || "Empty";
   $(`artist-${d}`).textContent = deck.artist || "";
   setNum($(`bpm-${d}`), deck.title ? deck.bpm.toFixed(1) : "--");
-  $(`key-${d}`).textContent = deck.camelot || deck.key || "--";
+  // Camelot keys go in digit cells like the other numbers; a key name, which
+  // is track data, only ever as text.
+  const key = deck.camelot || deck.key || "--";
+  if (/^\d{1,2}[AB]$/.test(key)) setNum($(`key-${d}`), key);
+  else { $(`key-${d}`).dataset.v = ""; $(`key-${d}`).textContent = key; }
   // Tempo against the track's own BPM, and the deck's clock and key-lock state.
   const pct = deck.title ? deck.pitch_percent || 0 : null;
   $(`tempo-${d}`).textContent = pct === null ? "" : `${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(1)}%`;
   $(`master-${d}`).classList.toggle("on", !!deck.title && !!deck.master);
   $(`keylock-${d}`).classList.toggle("on", !!deck.title && !!deck.key_lock);
+  setNum($(`time-${d}`), deck.title ? fmt(deck.position_s) : "-:--");
   const left = $(`left-${d}`);
   setNum(left, deck.title ? fmt(deck.remaining_s) : "-:--");
   left.classList.toggle("low", deck.playing && deck.remaining_s < 30);
@@ -348,7 +515,8 @@ function renderDeck(d) {
   const lvl = deck.energy_level || 0;
   if (e.dataset.lvl !== String(lvl)) {
     e.dataset.lvl = String(lvl);
-    e.innerHTML = `<span class="lbl">Energy ${lvl || "--"}</span>` +
+    setNum($(`elvl-${d}`), lvl ? String(lvl) : "--");
+    e.querySelector(".cells").innerHTML =
       Array.from({ length: 10 }, (_, i) => `<i class="${i < lvl ? "on" : ""}"></i>`).join("");
   }
 
@@ -368,14 +536,32 @@ function renderDeck(d) {
 
   $(`ctl-${d}`).hidden = !takeover[d];
   $(`take-${d}`).setAttribute("aria-pressed", String(takeover[d]));
-  $(`play-${d}`).textContent = deck.playing ? "Pause" : "Play";
-  // CUE stops the deck and parks it at its mix-in. On the deck the room is
-  // hearing that is one tap from silence, so it is off until the deck is not.
+  // With no track, Play has nothing to start: say so rather than ignore a click.
+  const play = $(`play-${d}`);
+  play.textContent = deck.playing ? "Pause" : "Play";
+  play.classList.toggle("on", !!deck.playing);
+  play.disabled = !deck.title;
+  play.title = play.disabled ? "No track on this deck: drag one here first"
+    : deck.playing ? "Pause this deck. The AI is held." : "Play this deck from here";
+  // CUE while playing stops the deck at its cue point. On the deck the room
+  // is hearing that is one tap from silence, so it is off until the deck is not.
+  // An empty deck hides its transport with the rest of its readouts.
   const cue = $(`cuept-${d}`);
   cue.disabled = !!(deck.live && deck.playing);
-  cue.title = cue.disabled ? "Cue is off on the live deck while it plays" : "";
+  cue.title = cue.disabled ? "Cue is off on the live deck while it plays"
+    : deck.playing ? "Back to the cue point, and stop there"
+    : "Set the cue point here";
+  $(`deck-${d}`).classList.toggle("manual", takeover[d]);
+  document.querySelector(`.strip[data-deck="${d}"]`).classList.toggle("manual", takeover[d]);
+
+  // The mixer follows the engine, except a control a hand is on.
+  const [low, mid, high] = deck.eq || [1, 1, 1];
+  for (const [band, g] of [["low", low], ["mid", mid], ["high", high]]) feed($(`in-${band}-${d}`), eqPos(g));
+  feed($(`in-filter-${d}`), Math.max(-1, Math.min(1, deck.filter || 0)));
   const fader = $(`fader-${d}`);
-  if (document.activeElement !== fader) fader.value = deck.gain;
+  if (!busy(fader)) {
+    if (document.activeElement !== fader) fader.value = deck.gain;
+  }
 
   if (deck.track_id !== wanted[d]) {
     wanted[d] = deck.track_id;
@@ -401,6 +587,7 @@ function renderTimeline() {
   const live = state.live_deck, other = OTHER[live];
   const box = $("timeline");
   box.classList.toggle("mixing", p === "mixing");
+  box.classList.toggle("armed", p === "armed");
   box.style.setProperty("--next-c", COLOUR[other]);
 
   const nxt = p === "mixing" ? state.decks[tr.to_deck || other] : t.next;
@@ -416,7 +603,7 @@ function renderTimeline() {
     : p === "armed" ? `Mix starts in ${Math.ceil(t.starts_in_s / barSeconds())} bars, blends over ${t.bars} bars`
     : p === "mixing" ? `Mixing into deck ${(tr.to_deck || other).toUpperCase()}`
     : p === "cued" ? "Waiting for the right phrase"
-    : "Time left on the live track";
+    : "";
 
   const banner = $("held");
   banner.hidden = !held;
@@ -439,6 +626,10 @@ function render() {
   if (wasHeld && !held) takeover.a = takeover.b = false;
   wasHeld = held;
   DECKS.forEach(renderDeck);
+  // No track on either deck: the waveforms fold to a short drop strip.
+  $("app").classList.toggle("no-tracks", !state.decks.a.title && !state.decks.b.title);
+  feed($("xfader"), DragMath.crossfaderFromGains(state.decks.a.gain, state.decks.b.gain));
+  feed($("master-fader"), masterPos(state.engine.master_level ?? 1));
   renderTimeline();
   renderQueue();
 
@@ -446,10 +637,23 @@ function render() {
   llm.textContent = state.llm.available ? `Model ${state.llm.model}` : "Model offline";
   llm.classList.toggle("down", !state.llm.available);
 
-  const drift = state.drift_ms[OTHER[state.live_deck]];
-  const el = $("s-drift");
-  el.textContent = drift === null || drift === undefined ? "Drift --" : `Drift ${drift.toFixed(1)} ms`;
-  el.className = "drift" + (drift === null || drift === undefined ? "" : Math.abs(drift) < 10 ? "" : Math.abs(drift) < 30 ? " warn" : " bad");
+  // Phase 7c: the tempo mode, quiet in the strip like the model.
+  const t = state.tempo || {};
+  const tempoText = {
+    hold: `Tempo hold ${Math.round(state.master_bpm)}`,
+    home: `Tempo to ${Math.round(t.target ?? 0)}`,
+    curve: t.curve ? `Tempo ${Math.round(t.curve[0])}→${Math.round(t.curve[1])}` : "Tempo curve",
+  }[t.mode] ?? "Tempo ride";
+  $("s-tempo").textContent = tempoText;
+
+  // Drift belongs to the incoming deck, under its tempo; the live deck is the clock.
+  for (const d of DECKS) {
+    const drift = d === state.live_deck ? null : state.drift_ms[d];
+    const el = $(`s-drift-${d}`);
+    const none = drift === null || drift === undefined || !state.decks[d].title;
+    el.textContent = none ? "" : `Drift ${drift.toFixed(1)} ms`;
+    el.className = "drift" + (none ? "" : Math.abs(drift) < 10 ? "" : Math.abs(drift) < 30 ? " warn" : " bad");
+  }
 }
 
 /* ---------------- waveform data ---------------- */
@@ -612,7 +816,7 @@ function mixStartAt(d, ph) {
 
 /* The whole track under the zoomed view: sections on top, a quiet outline of
  * the track, the AI's mix-in and mix-out points, and what has already played. */
-const SECTION_FILL = { drop: 1, build: 0.55 };  // of the deck colour; the rest stay grey
+const SECTION_FILL = { drop: 1, build: 0.7 };  // of the deck colour, dark enough under black labels; the rest stay grey
 function drawOverview(d) {
   const c = $(`ov-${d}`);
   const dpr = fitCanvas(c);
@@ -679,6 +883,8 @@ function drawOverview(d) {
   };
   mark(wave.mix_in, "#fff", "In");
   mark(wave.mix_out, "#fff", "Out");
+  const cueAt = state.decks[d].cue_s;
+  if (cueAt !== null && Math.abs(cueAt - wave.mix_in) > 0.05) mark(cueAt, COLOUR[d], "Cue");
   mark(mixStartAt(d, ph), COLOUR[OTHER[d]], "Mix");
 
   g.fillStyle = "#fff";
@@ -729,29 +935,29 @@ function drawMeter(id, peak, now) {
   setVar(el, "--hold", m.hold.toFixed(3));
 }
 
-/* A knob's pointer angle: -135 deg is fully left, 0 is the centre detent. EQ
- * gains are linear (1 flat, 0 kill, a little over 1 a boost); the filter runs
- * -1 (low-pass) to 1 (high-pass). */
-const EQ_FULL_BOOST = 2;  // +6 dB at the right stop
-const eqAngle = (g) => (g <= 1 ? -135 * (1 - Math.max(0, g)) : 135 * Math.min(1, (g - 1) / (EQ_FULL_BOOST - 1)));
-function setKnob(id, angle, active) {
+/* Drawn from the controls' own values, which follow the feed (see feed()):
+ * -135 deg is fully left, 0 the centre detent. */
+function setKnob(id, v) {
   const k = $(id);
-  setVar(k, "--ang", `${angle.toFixed(1)}deg`);
-  k.classList.toggle("moved", active);
+  setVar(k, "--ang", `${(135 * v).toFixed(1)}deg`);
+  k.classList.toggle("moved", Math.abs(v) > 0.02);
+}
+function setFader(id, v, moved) {
+  const vf = $(id);
+  setVar(vf, "--g", v.toFixed(3));
+  vf.classList.toggle("moved", moved);
 }
 
 function drawMixer(now) {
   for (const d of DECKS) {
-    const deck = state.decks[d];
-    const [low, mid, high] = deck.eq || [1, 1, 1];
-    for (const [band, g] of [["low", low], ["mid", mid], ["high", high]]) {
-      setKnob(`k-${band}-${d}`, eqAngle(g), Math.abs(g - 1) > 0.02);
-    }
-    const f = Math.max(-1, Math.min(1, deck.filter || 0));
-    setKnob(`k-filter-${d}`, 135 * f, Math.abs(f) > 0.02);
-    setVar($(`vf-${d}`), "--g", Math.max(0, Math.min(1, deck.gain)).toFixed(3));
-    drawMeter(`meter-${d}`, deck.level || 0, now);
+    for (const band of ["high", "mid", "low", "filter"]) setKnob(`k-${band}-${d}`, +$(`in-${band}-${d}`).value);
+    const gain = +$(`fader-${d}`).value;
+    setFader(`vf-${d}`, gain, gain < 0.98);
+    drawMeter(`meter-${d}`, state.decks[d].level || 0, now);
   }
+  const m = +$("master-fader").value;
+  setFader("vf-m", m, m < 0.98);
+  setVar($("xf"), "--x", (+$("xfader").value).toFixed(3));
   drawMeter("meter-m", state.engine.peak || 0, now);
   $("limit").classList.toggle("on", (state.engine.limiter_gain ?? 1) < 0.995);
 }

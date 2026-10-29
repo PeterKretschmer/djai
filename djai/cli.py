@@ -64,6 +64,7 @@ from djai.commands import (
     SetPitch,
     StartTransition,
     Stop,
+    SetTrim,
     SwapStems,
     SyncDeck,
 )
@@ -314,6 +315,9 @@ class Session:
         #: Where the set is taking the tempo, in BPM, or None to stay where it
         #: is. The journey rides toward it a track at a time; nothing jumps.
         self.tempo_target: float | None = None
+        #: Phase 7c: a planned tempo move, ``(from_bpm, to_bpm, start_frame,
+        #: frames)`` on the engine's clock; the target walks along it.
+        self.tempo_curve: tuple[float, float, int, int] | None = None
         #: How strictly key steers the next pick: one of
         #: selector.HARMONIC_MODES. "boost" lasts one cue, then the mode it
         #: replaced comes back (an energy boost "in moderation").
@@ -335,6 +339,8 @@ class Session:
         #: until :mod:`djai.feedback` has something to say.
         self.selector_weights: dict[str, float] = {}
         self.critic_weights: dict[str, float] = {}
+        #: Learned per-family weights for generated transitions (to-do 5.3).
+        self.family_weights: dict[str, float] = {}
         #: What the logs said when the weights were last learned, for the UI.
         self.feedback_summary: dict[str, Any] = {}
         #: Bars added to (or taken off) every blend's planned length, learned
@@ -1595,6 +1601,35 @@ class Session:
             return "Cue off."
         title = self.engine.deck_state(deck_name).title or "nothing loaded"
         return f"Cue: deck {deck_name} ({title}) on {self.engine.cue_mode}."
+
+    @property
+    def tempo_mode(self) -> str:
+        """Phase 7c: ``hold`` (the clock locked), ``curve`` (a target moving
+        over time), ``home`` (a target the journey steers toward), else
+        ``ride`` -- the clock glides to each track's own tempo."""
+        if self.master_tempo_locked:
+            return "hold"
+        if self.tempo_curve is not None:
+            return "curve"
+        return "home" if self.tempo_target is not None else "ride"
+
+    def _advance_tempo_curve(self) -> None:
+        """Move the tempo target along its curve. Control thread, each tick.
+
+        Linear in BPM against the engine's own clock, rounded to a tenth, so the
+        journey re-plans as the target moves; at the end the curve becomes a
+        plain home target at its last BPM.
+        """
+        curve = self.tempo_curve
+        if curve is None:
+            return
+        start_bpm, end_bpm, start, frames = curve
+        k = min(1.0, max(0.0, (self.engine.frames_played - start) / max(1, frames)))
+        self.tempo_target = round(start_bpm + (end_bpm - start_bpm) * k, 1)
+        if k >= 1.0:
+            self.tempo_curve = None
+            self.session_log.write("tempo_curve", trigger="curve finished",
+                                   action=f"holding the target at {end_bpm:.1f} BPM")
 
     def set_master_tempo_lock(self, on: bool) -> str:
         """Hold the beat clock still, or let it follow each track's own tempo.
@@ -3098,6 +3133,7 @@ class Session:
         eff = feedback_mod.effective(self._stable_model, night, self.persona)
         self.selector_weights = dict(eff["selector"])
         self.critic_weights = dict(eff["critic"])
+        self.family_weights = dict(eff.get("family") or {})
         self.timing_bias_bars = int(eff["timing_bias_bars"])
         summary = dict(night.get("summary") or {})
         stable = self._stable_model or {}
@@ -3505,7 +3541,7 @@ class Session:
             return ok is not None, why
 
         generated = transition.generate_transition(
-            ctx, mode, seed, self.shape_history, accept
+            ctx, mode, seed, self.shape_history, accept, family_weights=self.family_weights
         )
         if generated is None:
             return preset, "preset", f"{note}; no generated shape passed the supervisor"
@@ -3900,6 +3936,31 @@ class Session:
     # --- transitions ---------------------------------------------------------
 
     @staticmethod
+    def _drop_at_handover(track_b, entry_frame_b: float, bars: float) -> int | None:
+        """An earlier entry, when deck B would enter on a real drop.
+
+        Round 2 (R1). Deck B enters a whole number of 8-bar phrases before
+        that drop -- as many as the blend and the track's own start allow --
+        so the drop lands at the hand-over, or, when the intro is shorter than
+        the blend, on a phrase line inside it (Animals: 16 bars of intro in a
+        24-bar blend puts its drop on bar 16, the bass swap's bar). None when
+        the entry is not within a bar of a real drop, less than 8 bars fit
+        before it, or ``config.TRANSITION_DROP_AT_HANDOVER`` is off.
+        """
+        if not config.TRANSITION_DROP_AT_HANDOVER or bars <= 0 or track_b.bpm <= 0:
+            return None
+        bar_frames = 4 * 60.0 / track_b.bpm * SAMPLE_RATE
+        first = float(track_b.first_downbeat) * SAMPLE_RATE
+        for drop in Session._drop_frames(track_b):
+            if abs(drop - entry_frame_b) > bar_frames or not Session._is_real_drop(track_b, drop):
+                continue
+            room = (drop - first) / bar_frames + 1e-6
+            lead = min(float(bars), 8.0 * math.floor(room / 8.0))
+            lead = 8.0 * math.floor(lead / 8.0)
+            return int(round(drop - lead * bar_frames)) if lead >= 8.0 else None
+        return None
+
+    @staticmethod
     def _drop_entry_frame(track_b, lead_bars: float) -> int | None:
         """Where deck B enters so its drop lands ``lead_bars`` into the window.
 
@@ -4230,6 +4291,7 @@ class Session:
                 lambda prm: (
                     prm.length_bars <= at_bars and self.supervisor.validate_transition_params(
                         prm.to_schema(), incoming.analysis, outgoing)[0] is not None, ""),
+                family_weights=self.family_weights,
             )
             params = short.params if short else transition.preset_params("echo_out")
             source, design_note = "play_now", (short.rule if short else "echo_out preset")
@@ -4348,6 +4410,9 @@ class Session:
         # been checked against the cues this track actually has.
         entry_frame_b = plan.entry_frame_b
         entry_note = "its mix_in"
+        #: Why this placement may leave the two decks' phrases out of step
+        #: (round 4): set by every rule that moves a deck on purpose.
+        phrase_break = None
         designed_cue = None if drop_aligned else params.hot_cue_index()
         cue_index = designed_cue
         if drop_aligned:
@@ -4365,6 +4430,7 @@ class Session:
             )
             if cue is not None:
                 entry_frame_b = int(cue["sample_position"])
+                phrase_break = "a hot cue entry"
                 entry_note = (
                     f"hot cue {cue['index']} ({cue.get('label', '')}) at "
                     f"{entry_frame_b / SAMPLE_RATE:.1f}s"
@@ -4379,6 +4445,13 @@ class Session:
         if (choice.style != "cut" and bars > 0 and not drop_aligned and designed_cue is None
                 and not at_bars and not at_next_phrase):
             aligned = self._gesture_entry(params, incoming.analysis, bars)
+            if (aligned is None and config.TRANSITION_CUT_INTO_DROP
+                    and params.name in transition.CUT_STYLES):
+                # Round 3: a gesture that cuts lands deck B on its strongest
+                # drop, operator's named style or not.
+                entry = Session._drop_entry_frame(incoming.analysis, float(bars))
+                if entry is not None:
+                    aligned = (int(entry), "its strongest drop")
             if aligned is not None:
                 entry_frame_b, what = aligned
                 entry_note = (f"{entry_frame_b / SAMPLE_RATE:.1f}s, so {what} lands as "
@@ -4386,12 +4459,46 @@ class Session:
                 gesture_aligned = True
                 self.session_log.write("gesture_aligned", trigger=params.name, action=entry_note)
 
+        # Round 2 (R1): deck B entering ON one of its drops spends the drop
+        # under deck A and, by the time deck A has gone, is often into the
+        # breakdown after it -- Low into Animals, bass_swap: "the first track
+        # fades out before the drop on the second track". Enter that many bars
+        # earlier instead, in the build, so the drop lands on the hand-over.
+        drop_handover = False
+        #: Round 9: a shortened blend whose hand-over is deck B's drop plays as a drop swap.
+        drop_swap = False
+        #: Round 12: ... unless deck B is clearly calmer: a deliberate cool-down instead.
+        cool_down = False
+        if (choice.style != "cut" and bars > 0 and not drop_aligned and not gesture_aligned
+                and designed_cue is None and not at_bars and not at_next_phrase):
+            earlier = self._drop_at_handover(incoming.analysis, entry_frame_b, bars)
+            if earlier is not None:
+                entry_frame_b = earlier
+                drop_handover = True
+                phrase_break = None  # off any cue: matched below like any entry
+                entry_note = (f"{entry_frame_b / SAMPLE_RATE:.1f}s, so its drop lands on "
+                              f"the hand-over, not under deck {self.live_deck.upper()}")
+                self.session_log.write("drop_at_handover", trigger=params.name, action=entry_note)
+
+        # Phase 7c: deck B whose entry brings nothing -- no voice, no drop in the
+        # blend or just after it -- enters so its hook is the hand-over.
+        if (choice.style != "cut" and bars > 0 and not drop_aligned and not gesture_aligned
+                and not drop_handover and designed_cue is None and not at_bars and not at_next_phrase):
+            hooked = self._hook_entry_frame(incoming.analysis, entry_frame_b, bars)
+            if hooked is not None:
+                entry_frame_b = hooked
+                phrase_break = "a hook entry"
+                entry_note = (f"{entry_frame_b / SAMPLE_RATE:.1f}s, so its hook lands on the "
+                              f"hand-over (its entry had no voice and no drop)")
+                self.session_log.write("hook_entry", trigger=params.name, action=entry_note)
+
         # Phase 7b D30: deck B whose bass would arrive after the designed swap
         # enters that much later, so its bass lands on the swap while deck A's
         # is still in the mix. Waiting for it instead (D24) let deck A's fader
         # take its bass away first, and Club Can't Handle Me's then arrived
         # into nothing (ear check #2, #3).
         if (choice.style != "cut" and bars > 0 and not drop_aligned and not gesture_aligned
+                and not drop_handover
                 and designed_cue is None and not at_bars and not at_next_phrase):
             later = self._bass_entry_shift(params, live.track.analysis, plan.start_frame,
                                            incoming.analysis, entry_frame_b, bars,
@@ -4399,6 +4506,7 @@ class Session:
             if later:
                 entry_frame_b += int(round(later * 4 * incoming.analysis.beat_period * SAMPLE_RATE))
                 moved = f"deck B enters {later} bar(s) later, so its bass lands on the swap"
+                phrase_break = "deck B's bass on the swap"
                 entry_note = f"{entry_frame_b / SAMPLE_RATE:.1f}s ({moved})"
                 design_note = f"{design_note}; {moved}"
                 self.session_log.write("bass_aligned", trigger=params.name, action=moved)
@@ -4418,13 +4526,123 @@ class Session:
                 design_note = f"{design_note}; {held}"
                 self.session_log.write("hand_off_held", trigger=params.name, action=held)
 
+        # Round 3 (#9, "3 bars later fits best"): a short exit gesture over a
+        # singer who does not pause cuts them mid-word; slide the window, up
+        # to 3 bars, until its cut-out falls between deck A's words.
+        if (choice.style != "cut" and bars > 0 and not drop_aligned and not at_bars
+                and not at_next_phrase and self._short_exit(params, bars)):
+            later = self._slide_to_pause(live.track.analysis, plan.start_frame, bars,
+                                         params, int(total_frames), bpm)
+            if later:
+                analysis_a = live.track.analysis
+                plan = dataclasses.replace(plan, start_frame=int(round(phrase.frame_at_bar(
+                    analysis_a, phrase.bar_at_frame(analysis_a, plan.start_frame) + later))))
+                execute_at = self._engine_frame_at(live, plan.start_frame)
+                moved = f"exit {later} bar(s) later, so it cuts between deck A's words"
+                phrase_break = "the exit between deck A's words"
+                design_note = f"{design_note}; {moved}"
+                self.session_log.write("exit_on_pause", trigger=params.name, action=moved)
+
+        # Round 8 (#11, operator: "the transition needs to happen faster in
+        # order for no gap to exist"): a blend that runs into deck A losing
+        # its bass ends there instead.
+        if (choice.style != "cut" and bars > 0 and not drop_aligned and not gesture_aligned
+                and not at_bars and not at_next_phrase):
+            shorter = self._end_before_the_break(live.track.analysis, plan.start_frame, bars,
+                                                 incoming.analysis, entry_frame_b)
+            if shorter:
+                # Round 9 (#11: "dead space increased"): ended at the break,
+                # 8 bars still ran deck A's fade over I'm Good's breakdown.
+                # The overlap is the last BREAK_BLEND_BARS before the
+                # hand-over: deck A whole until then, deck B straight into
+                # its drop.
+                quick_bars = min(shorter, self.BREAK_BLEND_BARS)
+                later = shorter - quick_bars
+                quick = (f"blend {bars:g} -> {quick_bars} bars, handing over at bar {shorter} "
+                         "before deck A's music loses its bass")
+                if later:
+                    analysis_a = live.track.analysis
+                    plan = dataclasses.replace(plan, start_frame=int(round(phrase.frame_at_bar(
+                        analysis_a, phrase.bar_at_frame(analysis_a, plan.start_frame) + later))))
+                    execute_at = self._engine_frame_at(live, plan.start_frame)
+                bars = float(quick_bars)
+                plan = dataclasses.replace(plan, bars=bars)
+                total_frames = transition.transition_frames(bpm, SAMPLE_RATE, transition_bars=bars)
+                if params.name not in transition.STYLES:
+                    params = transition.fit_to_bars(params, bars)
+                    # Round 9: deck B takes the room at the break -- at the
+                    # break Rock My Body is only voice, and its instrumental
+                    # for the handoff was a 2 s hole (-27.5 dB) under a
+                    # low-passed deck B at 0.71.
+                    params = dataclasses.replace(
+                        params, curve="fast_in",
+                        filter_sweep="none" if params.filter_sweep == "lp_in" else params.filter_sweep)
+                # A quick hand-over out of deck A's music into deck B's intro
+                # still dropped the room: I'm Good's intro is 5 dB under Rock
+                # My Body's drop. Deck B enters so its next drop is the hand-over.
+                eb = phrase.bar_at_frame(incoming.analysis, entry_frame_b)
+                calmer = self._calmer_by(live.track.analysis, incoming.analysis)
+                if calmer is not None and calmer >= self.COOL_DOWN_DELTA:
+                    # Round 12 (#11: I'm Good is 0.105 calmer than Rock My Body;
+                    # landing its drop on Rock My Body's put "the emotional peak
+                    # of the lyric" at "the dynamic low point"). Not a drop
+                    # swap: a cool-down -- deck A's last bars thrown into an
+                    # echo over deck B's own entry, untrimmed.
+                    cool_down = True
+                    if params.name not in transition.STYLES:
+                        params = dataclasses.replace(params, echo_bars=min(self.COOL_DOWN_ECHO_BARS, int(bars)))
+                    quick = (f"{quick}; deck B is {calmer:.2f} calmer: a cool-down, deck A echoed out "
+                             f"over deck B's entry")
+                drop = None if cool_down else next((float(s["start_bar"]) for s in sorted(
+                    incoming.analysis.sections or [], key=lambda s: float(s["start_bar"]))
+                    if s.get("label") == "drop" and float(s["start_bar"]) > eb + 1e-6), None)
+                if drop is not None and eb < drop - bars <= eb + self.BREAK_INTRO_SKIP_BARS:
+                    entry_frame_b = int(round(phrase.frame_at_bar(incoming.analysis, drop - bars)))
+                    quick = f"{quick}; deck B enters at its bar {drop - bars:g}, so its drop is the hand-over"
+                    # Round 9: a drop swap -- deck A whole, voice and all, to
+                    # the hand-over, deck B's instrumental under it, deck B's
+                    # voice at its drop. Handed over at deck A's break both
+                    # decks were on instrumentals and the room heard a hole.
+                    drop_swap = True
+                design_note = f"{design_note}; {quick}"
+                self.session_log.write("blend_shortened", trigger=params.name, action=quick)
+
+        # Round 4 (operator: "keep phrase matching as a general rule for a
+        # smooth transition, but don't make it necessary"): the two decks'
+        # phrases line up unless a rule above moved one on purpose -- drops
+        # lined up, a gesture cut into deck B's drop, the exit slid off a
+        # word, a cue, a bass entry, or "play now". Deck B's entry moves
+        # by up to 4 bars; Rock My Body entered 2 bars off its phrase (#1).
+        if drop_aligned:
+            phrase_break = "the drops lined up"
+        elif gesture_aligned:
+            phrase_break = "the gesture lands on deck B's drop"
+        elif at_bars or at_next_phrase:
+            phrase_break = "play now"
+        if (config.TRANSITION_PHRASE_MATCH and choice.style != "cut" and bars > 0
+                and phrase_break is None):
+            off = phrase.phrase_offset_bars(live.track.analysis, plan.start_frame,
+                                            incoming.analysis, entry_frame_b)
+            bar_b = 4 * incoming.analysis.beat_period * SAMPLE_RATE
+            if off and entry_frame_b + off * bar_b < 0:
+                off += phrase.ENTRY_PHRASE_BARS
+            if off:
+                entry_frame_b = int(round(entry_frame_b + off * bar_b))
+                matched = f"deck B enters {off:+d} bar(s), so the two decks' phrases line up"
+                entry_note = f"{entry_frame_b / SAMPLE_RATE:.1f}s ({matched})"
+                design_note = f"{design_note}; {matched}"
+                self.session_log.write("phrase_matched", trigger=params.name, action=matched)
+        elif phrase_break is not None:
+            self.session_log.write("phrase_break", trigger=params.name,
+                                   action=f"phrases may be out of step: {phrase_break}")
+
         # Two vocals over each other is refused by the supervisor, whatever
         # asked for the transition. A vocal-aware design first tries to move
         # out of the way -- deck A starting earlier, or deck B entering later --
         # and only if nothing works does the mix fall back to a cut.
         swap_at = None
         if choice.style != "cut" and bars > 0:
-            if drop_aligned:
+            if drop_aligned or drop_swap:
                 # Held through its build (D23) before the vocal check, so the
                 # check hears deck A as it will play.
                 params, _held = self._hold_to_the_drop(params, bars)
@@ -4436,6 +4654,21 @@ class Session:
             clash = self._clash(live, incoming, plan.start_frame, entry_frame_b,
                                 bars, env, params.name, log=True)
             if clash is not None:
+                later = self._wait_for_the_voice(live.track.analysis, plan.start_frame, bars,
+                                                 incoming.analysis, entry_frame_b)
+                if later:
+                    analysis_a = live.track.analysis
+                    start_frame = int(round(phrase.frame_at_bar(
+                        analysis_a, phrase.bar_at_frame(analysis_a, plan.start_frame) + later)))
+                    moved = (f"blend starts {later} bars later, so deck B's singer is not "
+                             "cut in mid-line at deck A's drop exit")
+                    plan = phrase.TransitionPlan(
+                        start_frame=start_frame, bars=plan.bars, entry_frame_b=entry_frame_b,
+                        reason=f"{plan.reason + '; ' if plan.reason else ''}{moved}",
+                    )
+                    execute_at = self._engine_frame_at(live, plan.start_frame)
+                    design_note = f"{design_note}; {moved}"
+                    self.session_log.write("vocal_wait_for_drop", trigger=params.name, action=moved)
                 # Stems first: dropping deck A's vocals for the blend removes
                 # the clash without moving the placement or falling back to a
                 # cut, which is what the brief asks for.
@@ -4500,8 +4733,14 @@ class Session:
         # Presets keep their own builders so they stay bit-identical to what
         # they have always produced; only designed shapes go the other way.
         if params.name in transition.STYLES:
+            delay, word = (self._roll_on_a_word(live.track.analysis, plan.start_frame)
+                           if params.name == "loop_roll_out" else (0, 0.0))
+            if word:
+                design_note = f"{design_note}; roll loops one word, from beat {delay + 1}"
+            elif delay:
+                design_note = f"{design_note}; roll starts on beat {delay + 1}, where a word starts"
             armed_style = self.engine.arm_transition_plan(
-                params.name, total_frames, bpm
+                params.name, total_frames, bpm, loop_delay_beats=delay, loop_word_beats=word
             )
         else:
             if source != "operator" and getattr(params, "loop_out_bars", 0) > 0:
@@ -4511,15 +4750,25 @@ class Session:
                 design_note = f"{design_note}; loop removed (autopilot never loops)"
                 self.session_log.write("design_trimmed", trigger=params.name,
                                        action="loop removed: the autopilot never loops")
+            if source != "operator" and getattr(params, "beat_repeat_division", 0) > 0:
+                # Nor stutters (round 2: "beat repeat doesn't really make any
+                # sense here"); the operator still can.
+                params = dataclasses.replace(params, beat_repeat_division=0)
+                design_note = f"{design_note}; stutter removed (autopilot never stutters)"
+                self.session_log.write("design_trimmed", trigger=params.name,
+                                       action="stutter removed: the autopilot never stutters")
             params, swap_note = self._swap_before_the_voice(
                 params, incoming.analysis, entry_frame_b, bars, int(total_frames), bpm)
             if swap_note:
                 design_note = f"{design_note}; {swap_note}"
             a_level, b_level = self._floor_levels(
                 live.track.analysis, plan.start_frame, incoming.analysis, entry_frame_b, bars)
+            a_bass, b_bass = self._bass_bars(live.track.analysis, plan.start_frame,
+                                             incoming.analysis, entry_frame_b, bars,
+                                             params.length_bars)
             params, floor_note = transition.repair_floor(
                 params, int(total_frames), self.engine.blocksize, bpm, SAMPLE_RATE,
-                a_level=a_level, b_level=b_level,
+                a_level=a_level, b_level=b_level, a_bass=a_bass, b_bass=b_bass,
             )
             if floor_note:
                 design_note = f"{design_note}; {floor_note}"
@@ -4532,6 +4781,17 @@ class Session:
             if bass_note:
                 design_note = f"{design_note}; {bass_note}"
                 self.session_log.write("bass_handover", trigger=params.name, action=bass_note)
+            # Round 7: deck B up in full where deck A's music thins early, and
+            # deck A whole until its voice hands over.
+            start_bar_a = phrase.bar_at_frame(live.track.analysis, plan.start_frame)
+            exits = [phrase.bar_at_frame(live.track.analysis, m["deck_frame"]) - start_bar_a
+                     for m in self._pending_stem_moves
+                     if m["deck"] == self.live_deck and m["mix"] == "instrumental"]
+            params, carry_note = transition.carry_when_a_thins(
+                params, a_bass, b_bass, voice_exit_bar=min(exits) if exits else None)
+            if carry_note:
+                design_note = f"{design_note}; {carry_note}"
+                self.session_log.write("deck_b_carries", trigger=params.name, action=carry_note)
             # On a phrase line. The envelope builder applies the same rule;
             # doing it here as well puts the bar the room hears in the log.
             params, line_note = transition.phrase_swap(params)
@@ -4539,7 +4799,7 @@ class Session:
                 design_note = f"{design_note}; {line_note}"
                 self.session_log.write("bass_swap_on_phrase", trigger=params.name,
                                        action=line_note)
-            if drop_aligned:
+            if drop_aligned or drop_swap:
                 params, held_note = self._hold_to_the_drop(params, bars)
                 if held_note:
                     design_note = f"{design_note}; {held_note}"
@@ -4680,6 +4940,24 @@ class Session:
         except Exception as exc:  # noqa: BLE001 - the transition stands
             self._pending_stem_moves = []
             log.warning("stem move planning failed: %s", exc)
+        # Round 11: deck B's drop meets the one it replaces, then eases back.
+        if choice.style != "cut" and bars > 0 and not cool_down:
+            # Measured as the room will hear it, after the stem moves are planned
+            # (round 12): I'm Good's first bar after the drop is its instrumental.
+            lift = self._hand_over_trim_db(live.track, plan.start_frame, bars, incoming,
+                                           entry_frame_b, float(load.rate),
+                                           moves=self.stem_moves or [],
+                                           decks=(self.live_deck, idle_name))
+            if lift:
+                ease = int(round(self.TRIM_EASE_BARS * 4 * 60.0 / bpm * SAMPLE_RATE))
+                self.scheduler.submit(SetTrim(deck=idle_name, trim=10.0 ** (lift / 20.0),
+                                              execute_at=execute_at, origin=origin))
+                self.scheduler.submit(SetTrim(deck=idle_name, trim=1.0, frames=ease,
+                                              execute_at=execute_at + int(total_frames), origin=origin))
+                trimmed = (f"deck B +{lift:.1f} dB at the hand-over, so its music meets deck A's; "
+                           f"back to its own level over {self.TRIM_EASE_BARS} bars")
+                design_note = f"{design_note}; {trimmed}"
+                self.session_log.write("hand_over_trim", trigger=params.name, action=trimmed)
         if plan.reason:
             self.notify(f"[autopilot] {plan.reason}")
         self.session_log.write(
@@ -4875,7 +5153,7 @@ class Session:
             # check #4).
             half = self._fader_under(env, bars, 0.5) if env is not None else None
             when = bars if half is None else half
-            back = self._word_gap_near(b_an, float(entry_frame_b + when * bar_b), bar_b / 2.0)
+            back = self._voice_back(b_an, float(entry_frame_b + when * bar_b), bar_b, float(entry_frame_b))
             self._pending_stem_moves.append({
                 "deck": self.cued_deck(), "mix": "instrumental", "deck_frame": float(entry_frame_b),
                 "reason": "short exit: the incoming voice waits until deck A has gone",
@@ -4942,8 +5220,8 @@ class Session:
                 exit_bar = (min(four)[1] if four
                             else (math.floor(start_bar / 4.0) + 1) * 4)
                 how = "on a 4-bar line, faded over its last bar"
-        k = exit_bar - start_bar  # bars into the blend
         fade_start, fade = line_fade if line_fade is not None else self._vocal_exit(a, exit_bar, fade)
+        k = exit_bar - start_bar  # bars into the blend
         self._pending_stem_moves.append({
             "deck": self.live_deck, "mix": "instrumental",
             "deck_frame": fade_start, "fade": [fade_start, fade],
@@ -4973,7 +5251,7 @@ class Session:
                 })
                 # Phase 7b: between two of deck B's words within half a bar,
                 # not mid-word ("night", "ain't": ear check #2, #1 and #9).
-                back_frame = self._word_gap_near(b, float(entry_frame_b + back * bar_b), bar_b / 2.0)
+                back_frame = self._voice_back(b, float(entry_frame_b + back * bar_b), bar_b, float(entry_frame_b))
                 self._pending_stem_moves.append({
                     "deck": self.cued_deck(), "mix": "original", "deck_frame": back_frame,
                     "reason": f"vocal handoff: the incoming voice comes in at bar {round(back, 2):g}",
@@ -5035,6 +5313,24 @@ class Session:
         # already changes hands through the envelope's EQ swap (moved to the
         # incoming voice by D10). Deck A keeps its whole track unless a voice
         # or acapella move above needs a stem.
+        #
+        # STEMS_STRIP_DOWN brings it back, off by default (to-do 6.1): an
+        # experiment to judge it again on stems separated with more overlap
+        # and shifted passes. The Phase 7a shape: the bass leaves deck A at
+        # the swap bar, its drums four bars later.
+        if config.STEMS_STRIP_DOWN and have_a and self.live_deck not in a_moved and bars >= 8:
+            swap_bar = params.low_swap_bar if params.low_swap_bar is not None else bars / 2
+            moves.append({
+                "deck": self.live_deck, "mix": "no_bass",
+                "deck_frame": float(phrase.frame_at_bar(a, start_bar + swap_bar)),
+                "reason": f"clean bass hand-over at bar {swap_bar:.0f} of the blend",
+            })
+            if bars >= 12 and swap_bar + 4 < bars:
+                moves.append({
+                    "deck": self.live_deck, "mix": "vocals_and_other",
+                    "deck_frame": float(phrase.frame_at_bar(a, start_bar + swap_bar + 4)),
+                    "reason": "drum swap: the incoming groove carries from here",
+                })
 
         if not moves:
             self.stem_moves = []
@@ -5054,6 +5350,15 @@ class Session:
                     ),
                     "reason": "back to the master once the blend is over",
                 })
+                if any(m["deck"] == idle_name and str(m.get("reason", "")).startswith("held to the drop")
+                       for m in moves):
+                    # Round 10: at the drop, deck B's voice comes back at its
+                    # next line, not mid-line on the downbeat (#11).
+                    back = moves[-1]
+                    later = self._line_start_after(b, back["deck_frame"], 4 * b.beat_period * SAMPLE_RATE)
+                    if later is not None:
+                        back["deck_frame"] = float(later)
+                        back["reason"] = "back to the master at deck B's next sung line after the drop"
                 break
 
         moves = self._keep_the_floor(moves, a, b, plan, bars, start_bar, idle_name,
@@ -5137,8 +5442,13 @@ class Session:
             return ([(at_bar(m), m["mix"]) for m in ordered if m["deck"] == self.live_deck],
                     [(at_bar(m), m["mix"]) for m in ordered if m["deck"] != self.live_deck])
 
+        # Per bar of the blend: does each deck's music carry bass there? A deck
+        # whose music has none holds no floor (7b D24; carried to 7c).
+        bass = (self._bass_bars(a, phrase.frame_at_bar(a, start_bar), b, plan.entry_frame_b,
+                                bars, bars)
+                if config.TRANSITION_FLOOR_READS_BASS else (None, None))
         for _ in range(4 * int(bars) + 4):
-            bad = transition.floor_bars(env, bars, *sides())
+            bad = transition.floor_bars(env, bars, *sides(), *bass)
             if not bad:
                 break
             first = bad[0]
@@ -5544,6 +5854,45 @@ class Session:
     #: ... in a gap between two of its words at least this long.
     WORD_GAP_MIN_S: float = 0.1
 
+    #: The most bars :meth:`_wait_for_the_voice` starts a blend later.
+    VOICE_WAIT_MAX_BARS: int = 8
+
+    def _wait_for_the_voice(self, a, start_frame: float, bars: float, b,
+                            entry_frame_b: float) -> int:
+        """Bars to start a drop-exit blend later, so deck B's singer is not cut in (to-do 4.10).
+
+        Ear check #11 (Rock My Body -> I'm Good, "deck B starts mid-vocal"):
+        deck A's voice holds to its real drop late in the blend (7b D31), and
+        deck B's voice is kept back until A's has gone (D32) -- but B's intro
+        is shorter than that wait, so by the time its voice is let back in, B
+        is a line into its singing and the room hears it start mid-line. With
+        the blend started later on the same 4-bar grid, deck A's exit stays on
+        the same bar of its track and B's voice comes back before its first
+        line. Only when a D31 drop sets the exit, both decks have stems, deck
+        B has trusted words, at least 4 bars would be gained, and deck A's
+        mix-out still has room. 0 otherwise. Simulated across every ear-check
+        pair: only #11 qualifies.
+        """
+        if not config.TRANSITION_VOICE_WAITS_FOR_DROP or bars <= 0:
+            return 0
+        start_bar = phrase.bar_at_frame(a, start_frame)
+        drop = self._drop_in_blend(a, start_bar, bars)
+        if drop is None or not (self.stems_ready(a) and self.stems_ready(b)):
+            return 0
+        words = sorted(stems_mod.words(b.track_id, self.cache_dir) or [], key=lambda w: w["s"])
+        entry_s = entry_frame_b / SAMPLE_RATE
+        first = next((float(w["s"]) for w in words if float(w["s"]) >= entry_s), None)
+        if first is None:
+            return 0
+        sung = phrase.bar_at_frame(b, first * SAMPLE_RATE) - phrase.bar_at_frame(b, entry_frame_b)
+        gain = (drop - start_bar) - sung
+        if gain < 4:
+            return 0
+        later = int(min(self.VOICE_WAIT_MAX_BARS, 4 * math.floor(gain / 4)))
+        if start_bar + later + bars > float(a.mix_out_bar):
+            return 0
+        return later
+
     def _drop_in_blend(self, a, start_bar: float, bars: float) -> float | None:
         """Bar of deck A's first real drop in the blend's second half, or None (7b D31)."""
         for frame in Session._drop_frames(a):
@@ -5551,6 +5900,96 @@ class Session:
             if bars / 2.0 <= k <= bars and Session._is_real_drop(a, frame):
                 return start_bar + round(k)
         return None
+
+    #: Round 4: a breath before a sung line is at least this far under the
+    #: vocals stem's level around it ...
+    LINE_BREATH_DB: float = 4.0
+    #: ... measured over this hop, in the last this long before the word.
+    LINE_BREATH_HOP_S: float = 0.025
+    LINE_BREATH_LOOK_S: float = 0.1
+
+    def _voice_back(self, b, frame: float, bar_b: float, entry_frame_b: float) -> float:
+        """Where deck B's voice comes back, near ``frame``: at the start of the
+        sung line ``frame`` falls in, else between two words (:meth:`_word_gap_near`)."""
+        start = self._line_start_before(b, frame, bar_b)
+        if start is not None and start >= entry_frame_b:
+            return start
+        return self._word_gap_near(b, frame, bar_b / 2.0)
+
+    def _line_start_before(self, b, frame: float, bar_b: float) -> float | None:
+        """Start of deck B's sung line that ``frame`` falls in, or None.
+
+        Round 4 (#11, I'm Good: "the second track vocals come in mid
+        sentence"). A singer who never pauses still breathes before a line:
+        of the words starting in the bar before ``frame``, the one after the
+        deepest dip in the vocals stem, :data:`LINE_BREATH_DB` under the bar's
+        median at least. Whisper's own line breaks were no use there -- it
+        made a 0.48 s pause inside "night of my life". None when ``frame`` is
+        not inside a line (no word within :data:`LINE_END_GAP_S` before it),
+        without words or stems, or with no breath that deep.
+        ``config.TRANSITION_VOICE_AT_LINE_START`` off: None.
+
+        ponytail: the deepest breath in one bar; I'm Good's "Baby" beat the
+        comma before "for the ride" by 1.5 dB. A 2-bar line grid would tie-break.
+        """
+        if not config.TRANSITION_VOICE_AT_LINE_START:
+            return None
+        words = sorted(stems_mod.words(b.track_id, self.cache_dir) or [], key=lambda w: w["s"])
+        t = frame / SAMPLE_RATE
+        before = [w for w in words if float(w["s"]) <= t]
+        if not before or (self._word_across(words, frame) is None
+                          and t - max(float(w["e"]) for w in before) >= self.LINE_END_GAP_S):
+            return None
+        return self._breath_line_start(b, words, t - bar_b / SAMPLE_RATE, t)
+
+    def _line_start_after(self, b, frame: float, bar_b: float) -> float | None:
+        """Start of deck B's next sung line within 1.5 bars after ``frame``, if
+        ``frame`` falls inside a line; None otherwise.
+
+        Round 10 (#11: the room heard I'm Good's voice come back on its drop
+        mid-line, "...yeah, I'm feeling alright"). A voice that comes back at a
+        drop cannot go earlier -- deck A is still singing -- so it waits for
+        the next line's breath ("Baby, I'm gonna have...", a bar later).
+        """
+        if not config.TRANSITION_VOICE_AT_LINE_START:
+            return None
+        words = sorted(stems_mod.words(b.track_id, self.cache_dir) or [], key=lambda w: w["s"])
+        t = frame / SAMPLE_RATE
+        before = [w for w in words if float(w["s"]) <= t]
+        if not before or (self._word_across(words, frame) is None
+                          and t - max(float(w["e"]) for w in before) >= self.LINE_END_GAP_S):
+            return None
+        return self._breath_line_start(b, words, t + 1e-3, t + 1.5 * bar_b / SAMPLE_RATE)
+
+    def _breath_line_start(self, b, words, lo: float, hi: float) -> float | None:
+        """Frame just before the word starting in ``[lo, hi]`` seconds that
+        follows the deepest dip in deck B's vocals stem, :data:`LINE_BREATH_DB`
+        under the window's median at least; None without one."""
+        hop = self.LINE_BREATH_HOP_S
+        n = int(round((hi - lo + self.LINE_BREATH_LOOK_S) / hop))
+        bounds = [(lo - self.LINE_BREATH_LOOK_S + k * hop) * SAMPLE_RATE for k in range(n + 1)]
+        try:
+            levels = stems_mod.vocal_levels(b.track_id, self.cache_dir, bounds)
+        except Exception:  # noqa: BLE001 - no stem, no breath to find
+            levels = None
+        if not levels:
+            return None
+        median = float(np.median(levels))
+        best, depth = None, self.LINE_BREATH_DB
+        for w in words:
+            s = float(w["s"])
+            if not lo <= s <= hi:
+                continue
+            i1 = int((s - (lo - self.LINE_BREATH_LOOK_S)) / hop)
+            i0 = max(0, i1 - int(round(self.LINE_BREATH_LOOK_S / hop)))
+            if i1 <= i0:
+                continue
+            dip = median - min(levels[i0:i1])
+            if dip >= depth:
+                best, depth = s, dip
+        if best is None:
+            return None
+        return (best - self.VOICE_LEAD_S) * SAMPLE_RATE
 
     def _word_gap_near(self, b, frame: float, window: float) -> float:
         """``frame`` moved off a word of deck B's, if it falls in one: to just
@@ -5746,10 +6185,261 @@ class Session:
     #: Phase 7b D29: a showy exit this short keeps deck A whole.
     SHORT_EXIT_BARS: float = 8.0
 
+    #: Round 3 (#9): the most bars a short exit slides toward a vocal pause.
+    EXIT_SLIDE_MAX_BARS: int = 3
+
+    def _slide_to_pause(self, a, start_frame: float, bars: float, params,
+                        total_frames: int, bpm: float) -> int:
+        """Whole bars to move a short exit so it cuts between deck A's words.
+
+        The cut-out is where deck A's fader first falls under half. 0 when it
+        already falls between words, deck A has no trusted words, no slide up
+        to :data:`EXIT_SLIDE_MAX_BARS` finds a gap, or the window would run
+        past deck A's mix-out. ``config.TRANSITION_EXIT_ON_PAUSE`` off: 0.
+        """
+        if not config.TRANSITION_EXIT_ON_PAUSE or a.bpm <= 0 or not total_frames:
+            return 0
+        words = sorted(stems_mod.words(a.track_id, self.cache_dir) or [], key=lambda w: w["s"])
+        if not words:
+            return 0
+        env = self._envelope_for(params, int(total_frames), float(bpm))
+        under = np.nonzero(env[:, transition.FROM_GAIN] < 0.5)[0]
+        if not under.size:
+            return 0
+        at = lambda row: float(start_frame) + float(row) / env.shape[0] * float(total_frames)
+        points = [at(under[0])]
+        # Round 4 (operator, Wild Ones: "backspin timing doesn't make any
+        # sense"): the spin set off inside Sia's "wild ... ones". Where deck A
+        # leaves normal play -- its rate or fader moves -- is between words too.
+        moved = np.nonzero((np.abs(env[:, transition.RATE_A] - 1.0) > 1e-3)
+                           | (env[:, transition.FROM_GAIN] < 0.99))[0]
+        if moved.size and moved[0] < under[0]:
+            points.append(at(moved[0]))
+        bar_frames = 4 * 60.0 / a.bpm * SAMPLE_RATE
+        end = float(start_frame) + float(total_frames)
+        mix_out = float(a.mix_out) * SAMPLE_RATE if a.mix_out else float("inf")
+        for k in range(self.EXIT_SLIDE_MAX_BARS + 1):
+            if end + k * bar_frames > mix_out:
+                return 0
+            if all(self._word_across(words, p + k * bar_frames) is None for p in points):
+                return k
+        return 0
+
+    #: Round 11: the hand-over trim -- the most it lifts deck B, the least
+    #: difference it acts on, the bars measured either side, the bars it eases back over.
+    TRIM_MAX_DB: float = 3.0
+    TRIM_MIN_DB: float = 1.0
+    TRIM_MEASURE_BARS: int = 4
+    TRIM_EASE_BARS: int = 16
+
+    def _hand_over_trim_db(self, live_track, start_frame: float, bars: float, incoming,
+                           entry_frame_b: float, rate_b: float, moves=(), decks=("a", "b")) -> float:
+        """dB to lift deck B by at the hand-over, 0 for none.
+
+        Round 11 (#11, a DJ's-ear review: "the emotional peak of the lyric is
+        also the dynamic low point ... a soft landing right where the track
+        should be hitting hardest"). Tracks are matched on their whole-track
+        loudness, and I'm Good's drop sits 3 dB under Rock My Body's. A DJ
+        trims the incoming channel to meet it: deck A's last
+        :data:`TRIM_MEASURE_BARS` before the hand-over against deck B's first
+        that many after it, both as loaded (normalised), the difference if
+        deck B is at least :data:`TRIM_MIN_DB` quieter, at most
+        :data:`TRIM_MAX_DB`. ``config.TRANSITION_HAND_OVER_TRIM`` off: 0.
+        """
+        if not config.TRANSITION_HAND_OVER_TRIM or live_track is None or incoming is None:
+            return 0.0
+        a, b = live_track.analysis, incoming.analysis
+        if a.beat_period <= 0 or b.beat_period <= 0:
+            return 0.0
+        start_bar = phrase.bar_at_frame(a, start_frame)
+        b_bar = phrase.bar_at_frame(b, entry_frame_b) + float(bars)
+        n = self.TRIM_MEASURE_BARS
+
+        def level(track, an, lo_bar, hi_bar, deck=None):
+            lo = max(0, int(phrase.frame_at_bar(an, lo_bar)))
+            hi = max(0, int(phrase.frame_at_bar(an, hi_bar)))
+            if hi <= lo:
+                return None
+            # What the deck plays there: its stem moves split the window,
+            # each part the mix that is in by then (round 12).
+            mine = sorted((m for m in moves if m.get("deck") == deck), key=lambda m: m["deck_frame"])
+            cuts = [lo] + [int(m["deck_frame"]) for m in mine if lo < m["deck_frame"] < hi] + [hi]
+            energy, count = 0.0, 0
+            for p0, p1 in zip(cuts, cuts[1:]):
+                mix = next((m["mix"] for m in reversed(mine) if int(m["deck_frame"]) <= p0), "original")
+                seg = self._mix_window(track, mix, p0, p1)
+                energy += float(np.sum(seg.astype(np.float64) ** 2))
+                count += seg.size
+            return 10.0 * math.log10(energy / count + 1e-12) if count else None
+
+        # What the room had from deck A: the louder of its last bars before
+        # the blend and before the hand-over -- #11's last two bars before the
+        # hand-over are Rock My Body's bass-less build, its drop is before it.
+        ends = [v for v in (level(live_track, a, start_bar - n, start_bar, decks[0]),
+                            level(live_track, a, start_bar + float(bars) - n, start_bar + float(bars),
+                                  decks[0]))
+                if v is not None]
+        la = max(ends) if ends else None
+        lb = level(incoming, b, b_bar, b_bar + n, decks[1])
+        if la is None or lb is None:
+            return 0.0
+        gap = la - lb
+        return round(min(self.TRIM_MAX_DB, gap), 2) if gap >= self.TRIM_MIN_DB else 0.0
+
+    def _mix_window(self, track, mix: str, lo: int, hi: int):
+        """``track``'s ``mix`` over frames ``lo``..``hi``, as loaded (normalised).
+
+        The full track for "original" or a mix without stems on disk; else the
+        named stems summed, at the track's loudness gain like load_mix."""
+        names = stems_mod.MIXES.get(mix)
+        if mix in ("original", "full") or not names or stems_mod.cached(
+                track.analysis.track_id, self.cache_dir) is None:
+            return track.audio[lo:hi]
+        import soundfile as sf
+
+        out = None
+        for name in names:
+            data, _sr = sf.read(str(stems_mod.stems_dir(track.analysis.track_id, self.cache_dir)
+                                    / f"{name}.flac"), start=lo, stop=hi, dtype="float32",
+                                always_2d=True)
+            out = data if out is None else out[:len(data)] + data[:len(out)]
+        gain = float(getattr(track.analysis, "track_gain_db", 0.0) or 0.0)
+        return out * np.float32(10.0 ** (gain / 20.0)) if out is not None else track.audio[lo:hi]
+
+    #: Phase 7c: the most of deck B's intro a hook entry skips, and how far past
+    #: the hand-over its entry is judged for a voice or a drop.
+    HOOK_SKIP_MAX_BARS: int = 32
+    HOOK_LOOK_AFTER_BARS: int = 8
+
+    def _hook_entry_frame(self, b, entry_frame_b: float, bars: float) -> int | None:
+        """Deck B's frame to enter on so its hook is the hand-over, or None.
+
+        Phase 7c (operator Q3, after 7b's D27 hook entries were reverted).
+        Only when the entry as placed brings nothing: no sung bar and no drop
+        from the entry to :data:`HOOK_LOOK_AFTER_BARS` past the hand-over --
+        an intro handing over into more intro. The first of deck B's hook bars
+        (``vocal_cues["hook_bars"]``) it can reach by skipping at most
+        :data:`HOOK_SKIP_MAX_BARS` of it. ``config.TRANSITION_HOOK_ENTRY``
+        off, or no hook bars: None.
+        """
+        if not config.TRANSITION_HOOK_ENTRY:
+            return None
+        hooks = sorted(float(h) for h in (getattr(b, "vocal_cues", None) or {}).get("hook_bars") or [])
+        if not hooks:
+            return None
+        eb = phrase.bar_at_frame(b, entry_frame_b)
+        end = eb + float(bars) + self.HOOK_LOOK_AFTER_BARS
+        drops = [float(s["start_bar"]) for s in (b.sections or []) if s.get("label") == "drop"]
+        if b.has_vocals_between(eb, end) or any(eb <= d < end for d in drops):
+            return None
+        for h in hooks:
+            at = phrase.bar_at_frame(b, h * SAMPLE_RATE) - float(bars)
+            if eb < at <= eb + self.HOOK_SKIP_MAX_BARS:
+                return int(round(phrase.frame_at_bar(b, at)))
+        return None
+
+    #: Round 12: deck B this much calmer (intensity, 0..1) than deck A turns a
+    #: drop hand-over into a cool-down, with deck A's last bars echoed out.
+    COOL_DOWN_DELTA: float = 0.1
+    COOL_DOWN_ECHO_BARS: int = 2
+
+    @staticmethod
+    def _calmer_by(a, b) -> float | None:
+        """How much calmer deck B's track is than deck A's (intensity), or None.
+        ``config.TRANSITION_COOL_DOWN`` off: None."""
+        ia, ib = getattr(a, "intensity", None), getattr(b, "intensity", None)
+        if not config.TRANSITION_COOL_DOWN or ia is None or ib is None:
+            return None
+        return float(ia) - float(ib)
+
+    #: Round 8: deck A's bass gone this many bars running is a break to end before.
+    BREAK_RUN_BARS: int = 4
+    #: ... and deck B may skip this much of its intro to land its drop on the hand-over.
+    BREAK_INTRO_SKIP_BARS: int = 16
+    #: Round 9: how long the two overlap before that hand-over.
+    BREAK_BLEND_BARS: int = 4
+
+    def _end_before_the_break(self, a, start_frame: float, bars: float, b,
+                              entry_frame_b: float) -> int:
+        """Bars to shorten a blend to, so it ends before deck A's music loses
+        its bass; 0 to leave it.
+
+        Round 8 (#11, Rock My Body -> I'm Good: "the transition needs to happen
+        faster in order for no gap to exist"). The 24-bar blend ran on through
+        16 bars of Rock My Body's build, its bass gone and nearly all voice.
+        Where deck A's bass is gone :data:`BREAK_RUN_BARS` bars running inside
+        the blend, and deck B's music has bass from there, the blend ends on
+        the 4-bar line at or after the break starts -- at least
+        :data:`phrase.MIN_TRANSITION_BARS` -- and deck A's break is skipped.
+        ``config.TRANSITION_END_BEFORE_BREAK`` off, or without bass bars: 0.
+        """
+        if not config.TRANSITION_END_BEFORE_BREAK:
+            return 0
+        n = int(math.floor(bars))
+        a_bass = an.bass_present(a, phrase.bar_at_frame(a, start_frame), n)
+        b_bass = an.bass_present(b, phrase.bar_at_frame(b, entry_frame_b), n + self.BREAK_RUN_BARS)
+        if not a_bass or not b_bass:
+            return 0
+        run = self.BREAK_RUN_BARS
+        gap = next((k for k in range(1, n - run + 1) if not any(a_bass[k:k + run])), None)
+        if gap is None:
+            return 0
+        end = max(int(phrase.MIN_TRANSITION_BARS), int(math.ceil(gap / 4.0) * 4))
+        if end >= n or not all(b_bass[max(0, end - 1):end + run]):
+            return 0
+        return end
+
+    #: How far either side of a beat a word may start and still count as on it.
+    ROLL_WORD_SLACK_BEATS: float = 0.125
+
+    #: Round 5: the beats a word loop may wait into the window for its word.
+    ROLL_WORD_SEARCH_BEATS: int = 8
+
+    def _roll_on_a_word(self, a, start_frame: float) -> tuple[int, float]:
+        """``(beats into the window, slice in beats)`` for the loop roll.
+
+        Round 4 (operator: "looped words do also need to make sense"): the
+        roll loops from the beat it engages on, so that beat is what the room
+        hears stuttered. Round 5 ("enter the loop and not play anything after
+        it ... loop a specific word"): its first loops were a bar long and
+        carried the three beats sung after the word. Now the first beat in
+        the window's first :data:`ROLL_WORD_SEARCH_BEATS` on which one of deck
+        A's words starts, with no word running over it and nothing new sung
+        before the next beat -- Whisper's overlapping second reading of the
+        same word does not count -- is looped one beat long: that word. Else
+        round 4's beat, where a word starts, with the roll's own lengths
+        (slice 0). ``(0, 0.0)`` without trusted words.
+        """
+        words = sorted(stems_mod.words(a.track_id, self.cache_dir) or [], key=lambda w: w["s"])
+        if not words or a.beat_period <= 0:
+            return 0, 0.0
+        beat = a.beat_period * SAMPLE_RATE
+        slack = self.ROLL_WORD_SLACK_BEATS * beat
+        fallback = None
+        for k in range(self.ROLL_WORD_SEARCH_BEATS):
+            on = float(start_frame) + k * beat
+            starts = [w for w in words if abs(float(w["s"]) * SAMPLE_RATE - on) <= slack]
+            if not starts or self._word_across(words, on - slack) is not None:
+                continue
+            if fallback is None and k < 4:
+                fallback = k
+            # The word and every reading overlapping it, as one sung word.
+            end = max(float(w["e"]) for w in starts) * SAMPLE_RATE
+            for w in words:
+                if on - slack <= float(w["s"]) * SAMPLE_RATE < end:
+                    end = max(end, float(w["e"]) * SAMPLE_RATE)
+            nxt = [w for w in words if end <= float(w["s"]) * SAMPLE_RATE < on + beat - slack]
+            if end <= on + beat and not nxt:
+                return k, 1.0
+        return (fallback or 0), 0.0
+
     def _short_exit(self, params, bars: float) -> bool:
-        """A generated showy exit gesture of at most :data:`SHORT_EXIT_BARS`?"""
+        """A generated showy exit gesture of at most :data:`SHORT_EXIT_BARS`,
+        or the backspin preset (round 4: the operator's named spin cut Sia
+        mid-word)?"""
         name = str(getattr(params, "name", ""))
-        return (name.startswith("gen_") and transition.FAMILIES.get(name[4:]) == "showy"
+        return ((name == "backspin" or (name.startswith("gen_")
+                                        and transition.FAMILIES.get(name[4:]) == "showy"))
                 and float(bars) <= self.SHORT_EXIT_BARS and params.double_drop_bars <= 0)
 
     def _gesture_entry(self, params, track_b, bars: float):
@@ -5975,9 +6665,11 @@ class Session:
 
         a_level, b_level = self._floor_levels(
             live.track.analysis, armed["start_frame"], load.track.analysis, entry_frame, bars)
+        a_bass, b_bass = self._bass_bars(live.track.analysis, armed["start_frame"],
+                                         load.track.analysis, entry_frame, bars, new.length_bars)
         new, floor_note = transition.repair_floor(
             new, int(total_frames), self.engine.blocksize, armed["bpm"], SAMPLE_RATE,
-            a_level=a_level, b_level=b_level,
+            a_level=a_level, b_level=b_level, a_bass=a_bass, b_bass=b_bass,
         )
         if armed["drop_aligned"]:
             new, _held = self._hold_to_the_drop(new, bars)
@@ -6403,6 +7095,7 @@ class Session:
         # Before anything looks at the tempo: the clock follows a ride in
         # flight, so what the cue and the arm measure is where the mix is.
         self._follow_ride()
+        self._advance_tempo_curve()
         self._expire_phase()
         try:
             self._room_tick()
@@ -6921,32 +7614,96 @@ OVERRIDE_WORDS = {
 }
 
 
-def _handle_tempo(session: Session, rest: str) -> str:
-    """`tempo 128` aims the set at 128 BPM; `tempo off` stops steering it.
+def _tempo_bpm(word: str) -> float | None:
+    try:
+        bpm = float(word)
+    except (TypeError, ValueError):
+        return None
+    return bpm
 
-    The journey rides toward the target across tracks rather than jumping: a
-    set at 100 reaches 128 over several mixes, each one blendable, which is
-    the whole point of the planner.
+
+def _handle_tempo(session: Session, rest: str) -> str:
+    """How the set's tempo moves (Phase 7c tempo modes).
+
+    ``tempo ride`` (or ``off``): the clock glides to each track's own tempo.
+    ``tempo hold``: the clock stays where it is and every track is matched to
+    it; one too far to match plays at its own tempo and becomes the held one.
+    ``tempo home 126`` (or ``tempo 126``): the journey steers toward 126 a
+    track at a time. ``tempo curve 124 128 60`` (or ``tempo curve 128 60``,
+    from where the set is): the target moves there over 60 minutes.
+
+    The journey rides toward a target across tracks rather than jumping: a set
+    at 100 reaches 128 over several mixes, each one blendable, which is the
+    whole point of the planner.
     """
     text = (rest or "").strip().lower()
+    words = text.split()
+    now = session.engine.master_bpm
+
+    def ride() -> None:
+        session.tempo_target = None
+        session.tempo_curve = None
+        if session.master_tempo_locked:
+            session.set_master_tempo_lock(False)
+
     if not text or text in ("?", "what"):
+        mode = session.tempo_mode
+        if mode == "hold":
+            return f"Holding the set at {now:.0f} BPM."
+        if mode == "curve":
+            a, b, _start, frames = session.tempo_curve
+            return (f"Tempo curve {a:.0f} -> {b:.0f} BPM over {frames / SAMPLE_RATE / 60:.0f} min; "
+                    f"heading for {session.tempo_target:.0f} now.")
         if session.tempo_target:
             return f"Heading for {session.tempo_target:.0f} BPM."
-        return "No tempo target; say `tempo 128` to set one."
+        return "No tempo target; riding each track's own tempo. Say `tempo 128` to set one."
     if text in ("off", "none", "stop", "clear"):
-        session.tempo_target = None
-        session.session_log.write(
-            "tempo_target", trigger="operator", action="no tempo target",
-        )
+        ride()
+        session.session_log.write("tempo_target", trigger="operator", action="no tempo target")
         return "Tempo target cleared."
-    try:
-        target = float(text.split()[0])
-    except (TypeError, ValueError):
+    if words[0] == "ride":
+        ride()
+        session.session_log.write("tempo_mode", trigger="operator", action="ride")
+        return "Riding: the clock glides to each track's own tempo."
+    if words[0] == "hold":
+        session.tempo_target = None
+        session.tempo_curve = None
+        session.session_log.write("tempo_mode", trigger="operator", action=f"hold at {now:.1f} BPM")
+        session.set_master_tempo_lock(True)
+        where = f"at {now:.0f} BPM" if now > 0 else "at the first track's tempo"
+        return (f"Holding the set {where}: every track matched to it; one more than "
+                f"{config.MAX_STRETCH_RATIO:.0%} away becomes the new held tempo.")
+    if words[0] == "curve":
+        nums = [_tempo_bpm(w) for w in words[1:]]
+        if len(nums) not in (2, 3) or any(n is None for n in nums):
+            return "Say `tempo curve 124 128 60` or `tempo curve 128 60` (BPM, BPM, minutes)."
+        start, end, minutes = (nums if len(nums) == 3 else [now] + nums)
+        bad = next((b for b in (start, end) if not 60.0 <= b <= 200.0), None)
+        if bad is not None:
+            return f"{bad:.0f} BPM is outside 60-200."
+        if not 1.0 <= minutes <= 600.0:
+            return "A tempo curve runs 1-600 minutes."
+        if session.master_tempo_locked:
+            session.set_master_tempo_lock(False)
+        session.tempo_curve = (float(start), float(end), int(session.engine.frames_played),
+                               int(minutes * 60 * SAMPLE_RATE))
+        session.tempo_target = round(float(start), 1)
+        session.session_log.write("tempo_curve", trigger="operator",
+                                  action=f"{start:.1f} -> {end:.1f} BPM over {minutes:g} min")
+        return f"Tempo curve: {start:.0f} -> {end:.0f} BPM over {minutes:g} minutes, a track at a time."
+    if words[0] == "home":
+        words = words[1:]
+        if not words:
+            return "Say `tempo home 126`."
+    target = _tempo_bpm(words[0])
+    if target is None:
         return f"Say `tempo 128`, not `tempo {text}`."
     if not 60.0 <= target <= 200.0:
         return f"{target:.0f} BPM is outside 60-200."
+    session.tempo_curve = None
+    if session.master_tempo_locked:
+        session.set_master_tempo_lock(False)
     session.tempo_target = target
-    now = session.engine.master_bpm
     session.session_log.write(
         "tempo_target",
         trigger=f"operator: {target:.1f} BPM",
@@ -7644,6 +8401,9 @@ def cmd_render(args: argparse.Namespace) -> int:
                 f"({result.duration_s / max(elapsed, 1e-9):.0f}x realtime), "
                 f"deck B rate {result.rate_b:.5f}"
             )
+            if getattr(result, "drop_aligned", False):
+                print(f"  drops aligned: A from {result.placement['start_s']:.1f}s, "
+                      f"B from {result.placement['in_entry_s']:.1f}s")
             print(f"  {result.wav_path}")
             print(f"  {result.envelope_path}")
             print(f"  {result.grid_path}")
@@ -7796,6 +8556,47 @@ def cmd_import(args: argparse.Namespace) -> int:
         + ", ".join(f"{n} {status}" for status, n in sorted(counts.items()))
     )
     return 1 if counts.get("failed") else 0
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    """Score djai's key, BPM and downbeat against Rekordbox or Serato's (to-do 3.2)."""
+    from djai import library_import as li
+
+    rules = [tuple(r.split("=", 1)) for r in args.relocate if "=" in r]
+    source = Path(args.path)
+    if not source.exists():
+        print(f"No such file or folder: {source}", file=sys.stderr)
+        return 1
+    tracks = (li.parse_rekordbox_xml(source) if args.source == "rekordbox"
+              else li.parse_serato(source, Path(args.root) if args.root else None))
+    rows = li.score_reference(tracks, Path(args.cache), relocate_rules=rules)
+    for r in rows:
+        parts = [f"{r['status']:12s} {r['title'][:40]:40s}"]
+        if "key_ref" in r:
+            mark = "=" if r["key_exact"] else ("~" if r["key_compatible"] else "x")
+            parts.append(f"key {r['key']:>3s}{mark}{r['key_ref']:<3s}")
+        if "bpm_kind" in r:
+            parts.append(f"bpm {r['bpm']:.2f}/{r['bpm_ref']:.2f} {r['bpm_kind']}")
+        if "downbeat_ms" in r:
+            parts.append(f"downbeat {r['downbeat_ms']:.1f} ms {'ok' if r['downbeat_ok'] else 'off'}")
+        if r["skipped"]:
+            parts.append(f"[{'; '.join(r['skipped'])}]")
+        print("  ".join(parts))
+    t = li.score_totals(rows)
+
+    def pct(pair):
+        right, n = pair
+        return f"{right}/{n} ({100.0 * right / n:.0f}%)" if n else "none scored"
+
+    print(f"\nkey exact          {pct(t['key_exact'])}")
+    print(f"key compatible     {pct(t['key_compatible'])}")
+    print(f"bpm within {li.SCORE_BPM_TOLERANCE}    {pct(t['bpm'])}")
+    print(f"bpm octave errors  {pct(t['bpm_octave'])}   kinds: {t['bpm_kinds'] or '-'}")
+    print(f"downbeat <= {li.SCORE_DOWNBEAT_MS:.0f} ms  {pct(t['downbeat'])}")
+    print(f"constant offset    {t['downbeat_offset_ms']:+.1f} ms (djai minus reference; a "
+          f"decoder delay, not an analysis error)")
+    print(f"downbeat, offset taken out  {pct(t['downbeat_after_offset'])}")
+    return 0
 
 
 def cmd_devices(_: argparse.Namespace) -> int:
@@ -8180,6 +8981,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="only update tracks already in the cache; do not analyse new ones",
     )
     p_import.set_defaults(func=cmd_import)
+
+    p_score = sub.add_parser(
+        "score",
+        help="score djai's key, BPM and downbeat against Rekordbox XML or Serato (read-only)",
+    )
+    p_score.add_argument("source", choices=["rekordbox", "serato"])
+    p_score.add_argument("path", help="a Rekordbox XML export, or a _Serato_ folder or .crate file")
+    p_score.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_score.add_argument("--root", default=None, help="Serato: where its relative track paths start")
+    p_score.add_argument("--relocate", action="append", default=[], metavar="OLD=NEW",
+                         help="rewrite a path prefix, for a library that has moved (repeatable)")
+    p_score.set_defaults(func=cmd_score)
 
     p_stems = sub.add_parser(
         "stems", help="precompute drum/bass/vocal/other stems (offline, GPU)"

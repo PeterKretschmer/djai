@@ -138,7 +138,7 @@ The first listening pair was "Feels Great" and "Just A Dream", at 179.9965 and 1
 
 ### Scratch harnesses
 
-These live outside the repo, on the development machine:
+These live outside the repo, in `C:\Users\write_ibpgw0r\.claude\jobs\21feb98a\tmp\`:
 
 - `soak_p0.py`: real-time default-flags run.
 - `soak_offline_p1.py <tag> [minutes]`: offline audio-time run. Set `SOAK_STYLE=<style>` to force a transition style.

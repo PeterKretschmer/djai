@@ -110,27 +110,37 @@ def test_beat_repeat_in_stutters_only_the_final_bar():
 
 
 def test_backspin_goes_through_zero_into_reverse_over_the_last_bar():
+    # Round 2 (operator, 2026-10-26: 0.7 s at -1.4x was "way too short", not
+    # convincing): the hand yanks the record to BACKSPIN_PEAK_RATE and it then
+    # spins down under friction, so the rate no longer only falls and its
+    # floor is the peak, not BACKSPIN_END_RATE (which designs still use).
     env = _env("backspin")
     bars = _shape_bars(env)
     total = tr.style_bars("backspin")
     rate = env[:, tr.RATE_A]
     assert np.allclose(rate[bars < total - tr.BACKSPIN_BARS], 1.0)
-    assert float(rate[:-1].min()) == pytest.approx(tr.BACKSPIN_END_RATE, abs=0.05)
-    assert np.all(np.diff(rate[:-1]) <= 1e-6), "the spin only slows"
+    assert float(rate[:-1].min()) == pytest.approx(tr.BACKSPIN_PEAK_RATE, abs=0.1)
+    low = int(np.argmin(rate[:-1]))
+    assert np.all(np.diff(rate[:low + 1]) <= 1e-6), "into reverse, only faster"
+    assert np.all(np.diff(rate[low:-1]) >= -1e-6), "then only slowing"
     # And the gain decays with it rather than stopping dead.
     assert np.all(np.diff(env[:-1, tr.FROM_GAIN]) <= 1e-6)
 
 
 def test_double_drop_holds_both_decks_under_the_headroom():
+    # Round 2 (operator, 2026-10-26): deck A was heard "lowered" and leaving
+    # mid-drop at equal 0.62-0.69, so it now plays its whole 16-bar drop at
+    # 0.8 with deck B at a share of that, and the limiter may catch peaks.
+    # Summed power over one deck at unity is no longer required; the levels,
+    # their order and the single bassline still are.
     env = _env("double_drop")
     head = tr.DOUBLE_DROP_HEADROOM
     assert head < 1.0
     assert np.all(env[:-1, tr.FROM_GAIN] <= head + 1e-6)
-    shared = _shape_bars(env) < tr.DOUBLE_DROP_BARS * 0.75
+    shared = _shape_bars(env) < tr.DOUBLE_DROP_BARS - 1.0
     assert np.allclose(env[shared, tr.FROM_GAIN], head)
-    assert np.allclose(env[shared, tr.TO_GAIN], head)
-    # Summed power of the shared passage is under a single deck at unity.
-    assert np.all(env[shared, tr.FROM_GAIN] ** 2 + env[shared, tr.TO_GAIN] ** 2 < 1.0)
+    assert np.allclose(env[shared, tr.TO_GAIN], head * tr.DOUBLE_DROP_B_SHARE)
+    assert np.all(env[shared, tr.TO_GAIN] <= env[shared, tr.FROM_GAIN])
     assert np.all(env[:, tr.FROM_LOW] == 0.0), "never two basslines"
 
 
@@ -254,7 +264,10 @@ def test_the_engine_rolls_the_loop_down():
         done = target
         seen.append(eng.deck_a.loop_region)
     lengths = [round(length / frames_per_beat(), 3) for _, length in seen]
-    assert lengths == [16.0, 8.0, 4.0, 2.0]
+    # Round 2: 1, 1/2, 1/4, 1/8 bars (the operator heard the 4-bar first step
+    # play on without repeating); the halving itself is what is pinned.
+    assert lengths == [b * 4.0 for b in tr.LOOP_ROLL_BARS]
+    assert all(b == a / 2 for a, b in zip(lengths, lengths[1:]))
     assert len({round(s, 3) for s, _ in seen}) == 1, "the loop-in point moved"
 
 
@@ -441,13 +454,23 @@ def test_each_style_automates_continuously(renders, style):
     """No lane steps, and the automation arrives where it is going.
 
     A step is allowed on the transition's first block only: a double drop
-    slams deck A's bass out on the downbeat, which is the move.
+    slams deck A's bass out on the downbeat, which is the move. Round 3: a
+    cut style (tr.CUT_STYLES) also steps once, at the hand-over -- the
+    operator asked for "a direct cut to a high energy drop" -- and nowhere
+    else; the deck's one-block gain ramp declicks it. Round 4: the backspin's
+    deck B comes in a beat before the end ("it should already be running"), and round 5 a second more.
     """
     r = renders[style]
+    lead = int(round((60.0 / r.bpm_a + tr.BACKSPIN_LEAD_S) * SAMPLE_RATE / r.blocksize)) if style == "backspin" else 0
     during = [e for e in r.envelope if e["in_transition"] == 1]
     for lane in LANES:
         values = np.array([e[lane] for e in during])
-        worst = float(np.max(np.abs(np.diff(values[1:])))) if len(values) > 2 else 0.0
+        steps = np.abs(np.diff(values[1:])) if len(values) > 2 else np.zeros(0)
+        if style in tr.CUT_STYLES and steps.size and steps.max() > 0.1:
+            cut = int(np.argmax(steps))
+            assert cut >= steps.size - 3 - lead, f"{style} {lane}: the one step is the hand-over"
+            steps = np.delete(steps, cut)
+        worst = float(np.max(steps)) if steps.size else 0.0
         assert worst <= 0.1, f"{style} {lane} stepped by {worst:.3f}"
     moving = sum(
         1 for lane in ("a_gain", "b_gain")
@@ -766,7 +789,7 @@ def test_the_csv_shows_the_roll_halving_from_a_fixed_loop_in_point(renders):
         beats = float(row["a_loop_beats"])
         if beats > 0 and (not lengths or lengths[-1] != beats):
             lengths.append(beats)
-    assert lengths == [16.0, 8.0, 4.0, 2.0]
+    assert lengths == [b * 4.0 for b in tr.LOOP_ROLL_BARS]   # round 2: 1 bar down
     starts = {row["a_loop_start_bar"] for row in rows if float(row["a_loop_beats"]) > 0}
     assert len(starts) == 1, f"the loop-in point moved: {sorted(starts)}"
 

@@ -45,7 +45,7 @@ later. The beat clock follows the mix:
 - **After the hand-over** the clock **glides** to the incoming track's own
   BPM over `MASTER_GLIDE_BARS` (16) bars, one small step per bar line, so the
   track ends up playing at its native tempo with no audible jump.
-  `MASTER_TEMPO_LOCKED=1` turns this off for a fixed-tempo set.
+  `MASTER_TEMPO_LOCKED=1`, or `tempo hold`, turns this off for a fixed-tempo set.
 
 On a key-locked deck a glide is not a series of resampled steps: the optional
 `keylock` extra installs **pylibrb** (Rubber Band's real-time engine), which
@@ -54,6 +54,23 @@ it (99.8% of windows within 5 cents in tests). When the glide lands, a final
 copy at the new rate takes over. A glide that would run into the next blend is
 squeezed to finish before it, and a new ramp is rendered for the squeezed
 plan.
+
+## Tempo modes (Phase 7c)
+
+The `tempo` command picks how the set's tempo moves. None of the modes changes
+how a move sounds: each still runs through the glides and rides above. The
+booth's status bar shows the mode.
+
+- **ride** (default): after each hand-over the clock glides to the new track's
+  own tempo.
+- **hold**: no glide. The set stays at its tempo, and each track is matched to
+  it. A track more than `MAX_STRETCH_RATIO` (8%) away cannot be matched, so it
+  plays at its own tempo, takes the clock, and becomes the new held tempo.
+- **home**: a target (`tempo home 126`, or the older `tempo 126`) that the
+  journey steers toward, a track at a time.
+- **curve**: a target that moves (`tempo curve 124 128 60`: from 124 to 128 over
+  an hour). The journey re-plans as it moves, and at the end the curve becomes a
+  home target at its last tempo.
 
 ## How two tempos meet
 

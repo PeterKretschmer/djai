@@ -607,3 +607,23 @@ def test_a_late_whole_track_copy_does_not_replace_a_glide_ramp():
         assert deck.track is ramp
     finally:
         eng.stop()
+
+
+@needs_ramps
+def test_a_stem_swap_back_to_the_master_keeps_the_shift_at_its_own_tempo(monkeypatch):
+    """Round 4 (Low -> Animals echo out, "weird pitch change"): a shifted deck
+    at 1.0x went back from its instrumental to the raw source, a semitone down."""
+    from djai.commands import SwapStems
+    e, src, LoadTrack = _shift_engine(monkeypatch)
+    try:
+        start = 10 * SAMPLE_RATE
+        e.request_key_shift("b", src, 1.0, SEMI, start - BAR)
+        _wait(e, "_load_windows")
+        e.submit(LoadTrack(deck="b", track=src, start_frame=start, rate=1.0, pitch_scale=SEMI))
+        e.callback(np.zeros((BLOCK, CHANNELS), np.float32), BLOCK, None, None)
+        assert e.deck_b.track.pitch_scale == pytest.approx(SEMI)
+        e.submit(SwapStems(deck="b", mix="original", track=src))
+        e.callback(np.zeros((BLOCK, CHANNELS), np.float32), BLOCK, None, None)
+        assert e.deck_b.track.pitch_scale == pytest.approx(SEMI), "still in the shifted key"
+    finally:
+        e.stop()

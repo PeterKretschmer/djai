@@ -332,7 +332,7 @@ def learn(
     events = list(events)
     bounds = bounds or WEIGHT_RANGE
     summary = summarise(events)
-    out: dict[str, Any] = {"critic": {}, "selector": {}, "timing_bias_bars": 0,
+    out: dict[str, Any] = {"critic": {}, "selector": {}, "family": {}, "timing_bias_bars": 0,
                            "summary": summary}
     notes: list[str] = []
 
@@ -366,6 +366,7 @@ def learn(
             # A term that separates the two is a term worth weighting. The scale
             # is deliberately gentle: similarity runs 0..1, so a 0.2 gap is large.
             selector_weights[key] = _clamp(1.0 + 2.0 * gap, bounds)
+        out["family"] = family_weights(events, bounds)
         notes.append(
             f"{summary['verdicts']} verdict(s) ({summary['worked']} worked, "
             f"{summary['didnt']} did not), {summary['overrides']} override(s)"
@@ -395,6 +396,40 @@ def learn(
                      f"({early} too early, {late} too late)")
     summary["learning"] = "; ".join(notes)
     return out
+
+
+def transition_family(style: str | None) -> str | None:
+    """The generated family a logged transition style belongs to, or None.
+
+    Generated designs are logged as ``gen_<family>`` (with ``+preview`` or
+    another suffix when a revision touched them); presets and model designs
+    belong to no family.
+    """
+    from djai.transition import FAMILIES
+
+    name = str(style or "")
+    if not name.startswith("gen_"):
+        return None
+    family = name[4:].split("+", 1)[0].split("/", 1)[0]
+    return family if family in FAMILIES else None
+
+
+def family_weights(events: Iterable[dict], bounds: tuple[float, float] | None = None) -> dict[str, float]:
+    """Per-family multipliers from kept and rejected transitions (to-do 5.3).
+
+    Each "worked" on a generated transition moves its family up by
+    :data:`STEP`, each "didn't" down, clamped to ``bounds`` -- the same step
+    and range as the critic's weights. Families with no verdict stay out.
+    """
+    bounds = bounds or WEIGHT_RANGE
+    net: dict[str, int] = defaultdict(int)
+    for e in events:
+        if e.get("event") != "operator_feedback" or e.get("verdict") not in (WORKED, DIDNT):
+            continue
+        family = transition_family(e.get("transition_style"))
+        if family is not None:
+            net[family] += 1 if e["verdict"] == WORKED else -1
+    return {f: _clamp(1.0 + STEP * n, bounds) for f, n in net.items() if n}
 
 
 def weights_for(log_dir: Path) -> dict[str, dict[str, float]]:
@@ -561,7 +596,7 @@ def effective(stable: dict | None, night: dict | None, persona: str = "default")
     mine = ((stable or {}).get("personas") or {}).get(persona) or {}
     night = night or {}
     out: dict[str, Any] = {}
-    for part in ("critic", "selector"):
+    for part in ("critic", "selector", "family"):
         chosen = dict(mine.get(part) or base.get(part) or {})
         for key, value in (night.get(part) or {}).items():
             chosen[key] = _clamp(chosen.get(key, 1.0) * float(value))

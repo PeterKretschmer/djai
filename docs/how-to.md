@@ -45,8 +45,10 @@ Tracks not yet in the cache are analysed on the imported grid; add
 `--no-analyze` to only update tracks already cached.
 
 What comes across: the grid (Rekordbox's first `TEMPO` marker; Serato's
-BeatGrid tag), hot cues and loops in slots 0-7 (a cue named "Drop" becomes a
-drop marker), and playlists, into `cache/library/playlists.json`. Rekordbox
+BeatGrid tag), the key (Rekordbox's `Tonality`; Serato's `TKEY` tag, written
+when Serato analyses a file; Camelot, Open Key or key names are all read and
+stored as Camelot), hot cues and loops in slots 0-7 (a cue named "Drop" becomes
+a drop marker), and playlists, into `cache/library/playlists.json`. Rekordbox
 memory cues are counted and skipped. Serato grids and cues are read from MP3s
 only.
 

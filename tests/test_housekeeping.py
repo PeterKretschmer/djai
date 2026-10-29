@@ -578,3 +578,21 @@ def test_stems_of_a_track_that_is_gone_are_offered(tmp_path):
     assert folder in items
     assert "no longer in the cache" in items[folder].reason
     assert items[folder].size > 0
+
+
+def test_stretch_leftovers_are_offered_but_not_a_stretch_in_flight(tmp_path):
+    """Phase 7c: a killed stretch leaves its _in/_out WAVs in cache/_stretch."""
+    import os
+
+    stretch = tmp_path / "cache" / "_stretch"
+    stretch.mkdir(parents=True)
+    old_in, old_out, fresh = (stretch / "1_2_3_in.wav", stretch / "1_2_3_out.wav", stretch / "4_5_6_in.wav")
+    for p in (old_in, old_out, fresh):
+        p.write_bytes(b"x" * 4096)
+    hour_ago = time.time() - 2 * 3600
+    for p in (old_in, old_out):
+        os.utime(p, (hour_ago, hour_ago))
+    items = {item.path: item for item in _reclaimable(tmp_path)}
+    assert old_in in items and old_out in items
+    assert "interrupted run" in items[old_in].reason and items[old_out].size == 4096
+    assert fresh not in items, "a stretch still writing is left alone"

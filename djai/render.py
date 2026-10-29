@@ -85,6 +85,9 @@ class RenderResult:
     #: Whether deck B played a stretched copy (key lock on, rate outside the
     #: deadband, stretch succeeded) rather than resampling.
     b_stretched: bool = False
+    #: Whether a drop-aligned style was placed so both tracks' drops coincide
+    #: (:func:`drop_aligned_placement`), as the live session places it.
+    drop_aligned: bool = False
 
     @property
     def duration_s(self) -> float:
@@ -431,6 +434,40 @@ def render_preview(
     )
 
 
+def drop_aligned_placement(
+    track_a: TrackAnalysis, track_b: TrackAnalysis, style: str, bars: float
+) -> tuple[float, float, float] | None:
+    """``(frame in A, entry frame in B, bars)`` putting both drops together.
+
+    For the styles whose preset has ``align_mode="drop"``: ``drop_swap`` meets
+    the drops at the window's end, ``double_drop`` at its start. It uses the
+    live session's own drop rules -- :meth:`djai.cli.Session._drop_frames`,
+    the 8-bar minimum run-up and deck B's entry, which must be a real drop
+    (:meth:`~djai.cli.Session._drop_entry_frame`) -- so a render lands where
+    the live path would. Deck A's first drop with a pre-roll before its
+    window and the window finished before its mix-out is used. None when no
+    pair of drops qualifies; the caller then renders on a phrase, as before.
+    """
+    from djai.cli import Session
+
+    preset = transition.preset_params(style)
+    lead = Session._drop_lead_bars(preset, bars)
+    if 0 < lead < Session.DROP_LEAD_MIN_BARS:
+        lead = bars = float(Session.DROP_LEAD_MIN_BARS)
+    entry_b = Session._drop_entry_frame(track_b, lead)
+    if entry_b is None or track_a.bpm <= 0:
+        return None
+    for position in Session._drop_frames(track_a):
+        drop_bar = round(phrase.bar_at_frame(track_a, position) * 4) / 4
+        start_bar = drop_bar - lead
+        if start_bar < PRE_ROLL_BARS:
+            continue
+        if start_bar + bars > track_a.mix_out_bar:
+            continue
+        return float(phrase.frame_at_bar(track_a, start_bar)), float(entry_b), float(bars)
+    return None
+
+
 def render_transition(
     track_a: TrackAnalysis,
     track_b: TrackAnalysis,
@@ -448,6 +485,11 @@ def render_transition(
     here. Deck B is beatmatched to deck A and cued so its bar 0 lands on the
     downbeat where the transition begins -- the same alignment
     :func:`djai.cli.Session.arm_transition` performs live.
+
+    A drop-aligned style (``drop_swap``, ``double_drop``) with no placement
+    given is placed so both tracks' drops coincide, as live
+    (:func:`drop_aligned_placement`); ``config.RENDER_ALIGN_DROPS`` off
+    restores the old phrase placement.
 
     ``key_lock`` is deck B's key lock; None takes the live default
     (``KEY_LOCK_DEFAULT``, when time-stretch is enabled). Offline there is no
@@ -484,6 +526,19 @@ def render_transition(
         bars = 1.0
     else:
         bars = transition.style_bars(style)
+
+    drop_aligned = False
+    if (
+        config.RENDER_ALIGN_DROPS
+        and transition_at_frame_a is None and entry_frame_b is None
+        and style != "cut" and transition.preset_params(style).align_mode == "drop"
+    ):
+        placed = drop_aligned_placement(track_a, track_b, style, bars)
+        if placed is None:
+            log.warning("render: %s could not line the drops up; placed on a phrase", style)
+        else:
+            transition_at_frame_a, entry_frame_b, bars = placed
+            drop_aligned = True
 
     seconds = bars * BEATS_PER_BAR * 60.0 / track_a.bpm
     total_frames = int(round(seconds * SAMPLE_RATE))
@@ -742,4 +797,5 @@ def render_transition(
         rate_b=rate_b,
         blocksize=block,
         b_stretched=loaded_b.is_stretched,
+        drop_aligned=drop_aligned,
     )

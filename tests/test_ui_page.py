@@ -323,6 +323,55 @@ def test_cue_is_off_on_the_live_deck_while_it_plays(booth):
     assert not page.locator(f"#cuept-{idle}").is_disabled()
 
 
+def test_play_is_off_on_an_empty_deck_and_says_why(booth):
+    # A Play that silently ignored the click read as a dead button.
+    _server, page, session, _errors = booth
+    idle = "b" if session.live_deck == "a" else "a"
+    page.click(f"#take-{idle}")
+    page.wait_for_selector(f"#ctl-{idle}", state="visible")
+    page.wait_for_function(f"() => document.getElementById('play-{idle}').disabled")
+    assert "drag one here" in page.locator(f"#play-{idle}").get_attribute("title")
+
+
+# --- loading a deck by dragging -------------------------------------------------
+
+
+def _other_track(session):
+    playing = session.engine.deck(session.live_deck).track.analysis.track_id
+    return next(t for t in session.crate if t.track_id != playing)
+
+
+def test_dragging_a_library_track_onto_the_empty_deck_loads_it(booth):
+    # The redesign left the rows draggable but no deck accepted a drop.
+    _server, page, session, _errors = booth
+    idle = "b" if session.live_deck == "a" else "a"
+    track = _other_track(session)
+    page.wait_for_function("() => document.querySelectorAll('#lib-rows li').length > 0")
+    page.drag_and_drop(f"#lib-rows li:has-text('{track.title}')", f"#deck-{idle}")
+    for _ in range(100):
+        if session.engine.deck(idle).track is not None:
+            break
+        drive(session.engine, 1, BLOCK)
+        time.sleep(0.05)
+    assert session.engine.deck(idle).track.analysis.track_id == track.track_id
+    page.wait_for_function(f"t => document.getElementById('title-{idle}').textContent === t", arg=track.title)
+
+
+def test_a_drop_on_the_playing_deck_asks_before_it_replaces_the_music(booth):
+    server, page, session, _errors = booth
+    live = session.live_deck
+    track = _other_track(session)
+    page.wait_for_function("() => document.querySelectorAll('#lib-rows li').length > 0")
+    reply = {"ok": True, "deck": live, "when": "next phrase", "title": track.title}
+    with mock.patch.object(server, "load_deck", return_value=reply) as load:
+        page.drag_and_drop(f"#lib-rows li:has-text('{track.title}')", f"#deck-{live}")
+        page.wait_for_selector(f"#deck-{live} .load-ask", state="visible")
+        assert not load.called
+        page.click(f"#deck-{live} .load-ask .yes")
+        _status(page, "loads next phrase")
+    load.assert_called_once_with(live, track.track_id)
+
+
 # --- the audio thread ----------------------------------------------------------
 
 

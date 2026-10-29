@@ -87,15 +87,15 @@ def test_every_preset_is_a_point_in_the_space():
 
 
 def test_the_model_facing_length_floor_is_stricter_than_the_presets():
-    """`echo_out` is a two-bar move, and the schema's floor is four.
+    """The range constrains what a MODEL may ask for, not the rule-based path.
 
-    The range constrains what a MODEL may ask for, not what the rule-based
-    path may do. Left as it is deliberately: `echo_out` is a signed-off style
-    and stretching it to fit the schema would change how it sounds. The
-    consequence, which is real, is that a model cannot reproduce `echo_out`
-    exactly -- the shortest echo it can design is four bars.
+    `echo_out` was a two-bar move under the schema's four-bar floor, kept so
+    deliberately as a signed-off style. Round 2 (operator, 2026-10-26: "echo
+    out happens too fast", "isn't noticeable") made it four bars, the floor
+    itself, so a model can now design the same echo. The old two bars are
+    still what TRANSITION_ECHO_OUT_LONG=0 gives.
     """
-    assert tr.preset_params("echo_out").length_bars < tr.LENGTH_BARS_RANGE[0]
+    assert tr.preset_params("echo_out").length_bars == tr.LENGTH_BARS_RANGE[0]
     for style in ("bass_swap", "cut", "filter_sweep"):
         p = tr.preset_params(style)
         lo, hi = tr.LENGTH_BARS_RANGE

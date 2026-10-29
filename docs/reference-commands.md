@@ -83,9 +83,10 @@ a failure), decodable files, disk space, the model.
 
 ### `import {rekordbox,serato} <path>`
 
-Import beat grids, hot cues and playlists from a Rekordbox XML export, or a
-`_Serato_` folder or `.crate` file. An imported grid is marked as corrected by a
-person, so analysis never replaces it.
+Import beat grids, keys, hot cues and playlists from a Rekordbox XML export,
+or a `_Serato_` folder or `.crate` file. An imported grid is marked as corrected
+by a person, and an imported key as imported, so analysis never replaces
+either.
 
 | Option | Effect |
 |---|---|
@@ -93,6 +94,16 @@ person, so analysis never replaces it.
 | `--relocate OLD=NEW` | rewrite a path prefix for a library that has moved (repeatable) |
 | `--no-analyze` | only update tracks already in the cache |
 | `--cache CACHE` | cache folder |
+
+### `score {rekordbox,serato} <path>`
+
+Score djai's analysis against another program's, read-only. For every track in
+the export that djai has analysed: the key (exact, and Camelot-compatible), the
+BPM (within 0.1; double, half, 3:2, 2:3, 4:3 and 3:4 readings counted as their
+own errors) and the first downbeat (within 20 ms of one of djai's downbeats).
+Values the cache already imported from that reference are skipped, so run
+`score` before `import`. Takes `--cache`, `--root` and `--relocate` as `import`
+does.
 
 ### `annotate <folder>`
 
@@ -128,7 +139,9 @@ file (or a folder of them, one per set). Writes `reference_profile.json`
 ### `clean`
 
 Report reclaimable disk space (old recordings, rotated logs, renders, stale
-cache sidecars) and delete it only on confirmation. Options: `--cache`,
+cache sidecars, stems of tracks no longer in the cache, and stretch temp files
+in `cache/_stretch` that an interrupted run left behind, once an hour old) and
+delete it only on confirmation. Options: `--cache`,
 `--logs`, `--record-dir`, `--renders`.
 
 ### `devices`
@@ -181,7 +194,11 @@ Every loop, roll, jump, pitch and sync below holds the automation; `resume` hand
 | `persona [name]` | show or set the set persona: `default`, `guetta`, `hype`, `warmup` |
 | `phase <warmup\|build\|peak\|cooldown\|auto>` | the set arc |
 | `phase <name> for <minutes>` | the arc for that long (1-240 min), then back to the phase before it: "build for 20 minutes" |
-| `tempo <bpm>` / `tempo off` | steer the set toward a BPM (60-200) a track at a time, or stop |
+| `tempo` | say how the set's tempo is moving (its mode, shown in the booth's status bar too) |
+| `tempo ride` / `tempo off` | the default: after each hand-over the clock glides to the new track's own tempo |
+| `tempo hold` | keep the set at the tempo it is at: every track is matched to it; one more than 8% away plays at its own tempo and becomes the new held one |
+| `tempo home <bpm>` / `tempo <bpm>` | steer the set toward a BPM (60-200) a track at a time |
+| `tempo curve [<from>] <to> <minutes>` | move the target from `<from>` (default: where the set is) to `<to>` over 1-600 minutes, then hold it there as a home target |
 | `harmonic strict\|boost\|free\|auto` | key rules for the picks. `strict` keeps it in key (same, relative, adjacent, or a one-semitone key-shift; falls back rather than strand the set). `boost` takes one Camelot energy-boost move (+2 or +7, same letter) for the next track, then the previous mode. `free` ignores key. `auto` is the usual tiers |
 | `key <+-1\|+-2>` / `key 0` / `key reset` | key shift for the next incoming track (key-locked deck, keylock extra); `0` suppresses the automatic clash shift once; `reset` hands it back to the rule |
 

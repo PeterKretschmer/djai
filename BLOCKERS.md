@@ -142,7 +142,7 @@ What adding it would take: an input stream (sounddevice) whose callback copies b
 
 ## Phase 7a (sound and harmony): deferred at sign-off, 2026-10-03
 
-**Status:** every acceptance criterion met; the operator signed the phase off. These were accepted as deferrals, not failures. The full report is kept locally, outside the repo.
+**Status:** every acceptance criterion met; the operator signed the phase off. These were accepted as deferrals, not failures. Full report: `~/.gstack/projects/write_ibpgw0r/phase7a-report-20261002.md`.
 
 - **Drop and structure understanding (to 7b).** "Real" and "strongest" drops are a loudness heuristic on the full mix: a jump of at least 5 dB into bars at or above the track's median. 89 of 262 drop markers qualify, labelled drops can still be wrong, and a vocal-only breakdown reads as quiet.
 - **Off-beat librosa grids.** The librosa-fallback downbeat estimator keeps the phase it was tuned on (`ponytail:` in `analysis._estimate_downbeats`). Beat This! and manual grids override it, so the crate is unaffected. Belongs with grid work.
@@ -153,7 +153,7 @@ What adding it would take: an input stream (sounddevice) whose callback copies b
 
 ## Phase 7b (understanding): deferred at sign-off, 2026-10-08
 
-**Status:** signed off by the operator at the round 5 behaviour ("signed off at round 5, choice a"). These items were accepted as deferrals, not failures. The full report is kept locally, outside the repo.
+**Status:** signed off by the operator at the round 5 behaviour ("signed off at round 5, choice a"). These items were accepted as deferrals, not failures. Full report: `~/.gstack/projects/write_ibpgw0r/phase7b-report-20261005.md`.
 
 - **Vocal-handoff timing (to 7c, choice A).** On ear-check pairs #1, #8 and #9, deck A's voice is still cut a little. On #11, deck B starts mid-vocal. The timing is a trade-off between a cut line and a gap with no voice. Rule tweaks in rounds 3 and 6 traded one for the other, so 7c builds this from operator feedback.
 - **#12, drop entry under lyric_hook (7c candidate).** The lyric_hook reason now low-passes Body Talk's drop entry. The operator preferred the plain blend. The round 6 fix was reverted with the rest of round 6.

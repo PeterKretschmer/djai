@@ -468,6 +468,31 @@ def similarity(
     }
 
 
+#: Experiment (to-do 6.3, SELECTOR_TEXTURE_MEMORY): how many tracks the
+#: similarity term remembers -- the one playing and the ones before it.
+TEXTURE_MEMORY: int = 4
+
+
+def texture_similarity(current: TrackAnalysis, track: TrackAnalysis,
+                       history: list[TrackAnalysis] | None, cache_dir=None) -> dict[str, float]:
+    """Similarity to the last :data:`TEXTURE_MEMORY` tracks, averaged term by term.
+
+    Off by default (``config.SELECTOR_TEXTURE_MEMORY``): then it is
+    :func:`similarity` to the current track alone. Measured against one track,
+    a set can drift a step at a time into somewhere none of it started; against
+    the last few, a pick has to suit the texture the set has been building.
+    ``history`` is oldest first and may or may not end with ``current``.
+    """
+    from djai import config
+
+    sim = similarity(current, track, cache_dir)
+    if not config.SELECTOR_TEXTURE_MEMORY or not history:
+        return sim
+    before = [t for t in reversed(history) if t.track_id != current.track_id]
+    refs = [sim] + [similarity(t, track, cache_dir) for t in before[:TEXTURE_MEMORY - 1]]
+    return {k: round(sum(r[k] for r in refs) / len(refs), 4) for k in sim}
+
+
 def _similarity_terms(sim: dict[str, float]) -> dict[str, float]:
     """The similarity terms as the score sees them.
 
@@ -750,7 +775,7 @@ def rank_candidates(
         )
         sim: dict[str, float] = {}
         if current is not None:
-            sim = similarity(current, track, cache_dir)
+            sim = texture_similarity(current, track, history, cache_dir)
             score += _similarity_score(sim, weights)
             terms.update(_similarity_terms(sim))
         if phase:

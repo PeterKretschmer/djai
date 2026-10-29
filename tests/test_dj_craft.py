@@ -200,7 +200,8 @@ def test_a_track_no_path_can_reach_is_not_offered(tmp_path):
 
 
 @pytest.mark.parametrize("length, swap, expected", [
-    (24, 15, 16), (24, 12, 12), (24, 18, 20), (24, 0, 0), (16, 9, 12),
+    (24, 15, 16), (24, 12, 12), (24, 18, 20), (24, 0, 0),
+    (16, 9, 9),    # one bar past a line stays (round 3, #8: 9 -> 12 left a hole)
     (24, 21, 21),  # the next line is the blend's end: keep the designed swap
     (4, 3, 3),     # a 4-bar gesture places its swap on purpose
 ])

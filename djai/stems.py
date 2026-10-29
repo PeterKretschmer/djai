@@ -135,8 +135,19 @@ def separate(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> dict[str, np.
 
     Segmented so peak memory does not scale with the track, with the segment
     edges crossfaded: a hard join leaves a click at every seam.
+
+    Two experiments, both off by default (to-do 6.1, the "watery" stems of ear
+    check #2/#3/#5/#9): ``config.STEMS_OVERLAP`` crossfades that fraction of
+    each segment with the next -- every seam then blends two estimates over a
+    stretch instead of a tenth of a second -- and ``config.STEMS_SHIFTS``
+    averages that many passes, each with the input shifted by a different
+    random offset of up to half a second, the "shift trick" from the Demucs
+    paper (Defossez et al., 2019): the model's errors move with the shift and
+    partly cancel in the average. Each costs time, not quality of the cache.
     """
     import torch
+
+    from djai import config
 
     model, device, sources = _load_model()
     mix = torch.from_numpy(np.ascontiguousarray(audio.T, dtype=np.float32))
@@ -145,8 +156,30 @@ def separate(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> dict[str, np.
     mix = (mix - mean) / std
 
     seg = int(SEGMENT_S * sample_rate)
-    overlap = int(OVERLAP_S * sample_rate)
-    out = torch.zeros(len(sources), *mix.shape)
+    overlap = (int(config.STEMS_OVERLAP * seg) if config.STEMS_OVERLAP > 0
+               else int(OVERLAP_S * sample_rate))
+    shifts = max(0, int(config.STEMS_SHIFTS))
+    if shifts == 0:
+        out = _separate_pass(model, device, len(sources), mix, seg, overlap)
+    else:
+        rng = np.random.default_rng(20261025)
+        max_shift = int(0.5 * sample_rate)
+        out = torch.zeros(len(sources), *mix.shape)
+        for _ in range(shifts):
+            offset = int(rng.integers(0, max_shift))
+            padded = torch.nn.functional.pad(mix, (offset, 0))
+            got = _separate_pass(model, device, len(sources), padded, seg, overlap)
+            out += got[..., offset:offset + mix.shape[-1]]
+        out /= shifts
+    out = out * std + mean
+    return {name: out[i].numpy().T.copy() for i, name in enumerate(sources)}
+
+
+def _separate_pass(model, device, n_sources: int, mix, seg: int, overlap: int):
+    """One segmented, crossfaded pass over standardised ``mix``."""
+    import torch
+
+    out = torch.zeros(n_sources, *mix.shape)
     weight = torch.zeros(mix.shape[-1])
     ramp = torch.linspace(0.0, 1.0, overlap) if overlap else None
     start = 0
@@ -164,8 +197,7 @@ def separate(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> dict[str, np.
         if end == mix.shape[-1]:
             break
         start = end - overlap
-    out = out / weight.clamp(min=1e-8) * std + mean
-    return {name: out[i].numpy().T.copy() for i, name in enumerate(sources)}
+    return out / weight.clamp(min=1e-8)
 
 
 def precompute(analysis, cache_dir: Path, force: bool = False) -> dict:

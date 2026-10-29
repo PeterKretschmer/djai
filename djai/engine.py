@@ -53,6 +53,7 @@ from djai.commands import (
     SetKeyLock,
     SetMasterGain,
     SetMasterLevel,
+    SetTrim,
     SetReverse,
     SetRiser,
     SwapStems,
@@ -392,6 +393,30 @@ def render_riser(n_frames: int, seed: int = 20260915) -> np.ndarray:
         out[i:i + chunk], zi = sosfilt(sos, noise[i:i + chunk], axis=0, zi=zi)
     peak = float(np.max(np.abs(out))) or 1.0
     return np.ascontiguousarray(out / peak, dtype=DTYPE)
+
+
+def riser_gate(n: int, beat_frames: float, offset: int = 0) -> np.ndarray:
+    """The riser's rhythm: a pulse per quarter, then eighths, then sixteenths.
+
+    To-do 4.6 (PROGRESS.md: "unsynced noise ... no rhythmic gating"). Over the
+    riser's first half a pulse per beat, then per eighth, and per sixteenth
+    for the last quarter -- the snare-roll build into a drop. Each pulse
+    starts on its division with a 5 ms raised-cosine attack and falls to
+    silence exactly at the next, so nothing in it clicks. Starting on the division, sample-
+    exact, is how Mixxx's metronome places its clicks (mixxx
+    src/effects/backends/builtin/metronomeeffect.cpp); djai's own code.
+    """
+    pos = np.arange(n, dtype=np.float64) + offset
+    total = float(n + offset)
+    # The division changes only on a beat line, so no pulse is cut short.
+    beat_start = np.floor(pos / beat_frames) * beat_frames
+    progress = beat_start / total
+    division = np.where(progress < 0.5, 1.0, np.where(progress < 0.75, 0.5, 0.25)) * beat_frames
+    into = pos - beat_start - np.floor((pos - beat_start) / division) * division
+    attack = min(0.005 * SAMPLE_RATE, 0.25 * float(division.min()))
+    rise = np.sin(0.5 * np.pi * np.minimum(1.0, into / attack)) ** 2
+    fall = np.clip((division - into) / (division - attack), 0.0, 1.0) ** 3
+    return np.where(into < attack, rise, fall)
 
 
 class _StretchWorker:
@@ -759,9 +784,12 @@ class Engine:
         self._echo_ring_left: int = 0
         #: Repeats until the tail is ECHO_RING_OUT_DB down. Multiplied by the
         #: delay time on the audio thread; worked out once here.
-        self._echo_ring_repeats: int = int(
-            math.ceil((tr.ECHO_RING_OUT_DB / 20.0) / math.log10(tr.ECHO_FEEDBACK))
-        ) + 1
+        self._echo_ring_repeats: int = tr.echo_ring_repeats(tr.ECHO_FEEDBACK)
+        #: Feedback of the running echo; a style may arm its own
+        #: (:func:`djai.transition.echo_settings`). A float, read per block.
+        self._echo_feedback: float = tr.ECHO_FEEDBACK
+        #: And the level its repeats come back at; also a style's own.
+        self._echo_return: float = tr.ECHO_RETURN
         #: The echo's tail for this block, kept so the reverb can take it in.
         self._echo_tail = np.zeros((MAX_BLOCK, CHANNELS), dtype=DTYPE)
         self._echo_tail_live: bool = False
@@ -1629,14 +1657,22 @@ class Engine:
                     self._echo_delay = 1
                     self._echo_send = 0.0
                 else:
-                    env, style, block, delay, needs_echo, riser, needs_reverb = plan
+                    (env, style, block, delay, needs_echo, riser, needs_reverb,
+                     feedback, repeats, echo_return) = plan
                     self._trans_env = env
                     self._trans_style = style
                     self._trans_block = block
                     self._echo_delay = delay
+                    self._echo_feedback = feedback
+                    self._echo_ring_repeats = repeats
+                    self._echo_return = echo_return
                     self._echo_send = 0.0
                     self._riser = riser
-                    self._riser_pos = 0
+                    # Gated to deck A's beats from the planned downbeat: a late
+                    # release starts that far into the riser, as the loop
+                    # origin below steps back by it (round 2: "a little early").
+                    self._riser_pos = (0 if cmd.is_immediate
+                                       else max(0, int(self.frames_played - cmd.execute_at)))
                     self._riser_gain = 0.0
                     self._riser_prev = 0.0
                     self._rv_send = 0.0
@@ -1686,6 +1722,11 @@ class Engine:
 
         elif isinstance(cmd, SetMasterGain):
             self._master_gain = float(cmd.gain)
+
+        elif isinstance(cmd, SetTrim):
+            deck = self._decks.get(cmd.deck)
+            if deck is not None:
+                deck.set_trim(cmd.trim, cmd.frames)
 
         elif isinstance(cmd, SetMasterLevel):
             self._master_level = min(1.0, max(0.0, float(cmd.level)))
@@ -1850,7 +1891,11 @@ class Engine:
                 if (
                     deck.key_lock and not track.is_stretched
                     and self._stretcher is not None
-                    and abs(deck.load_rate - 1.0) >= config.STRETCH_DEADBAND
+                    # A shifted deck at its own tempo too: Animals at 1.0x
+                    # went back to its raw source, a semitone down, mid-blend
+                    # (round 4, Low -> Animals echo out: "weird pitch change").
+                    and (abs(deck.load_rate - 1.0) >= config.STRETCH_DEADBAND
+                         or deck.pitch_scale != 1.0)
                 ):
                     # Back to the full track on a key-locked deck: the copy at
                     # the deck's rate, if it exists, not the raw source that
@@ -1982,6 +2027,8 @@ class Engine:
         style: str,
         total_frames: int,
         bpm: float,
+        loop_delay_beats: int = 0,
+        loop_word_beats: float = 0.0,
     ) -> str:
         """Build the envelope for the next transition. **Control thread only.**
 
@@ -1991,14 +2038,17 @@ class Engine:
         """
         style = style if style in tr.STYLES else "bass_swap"
         env = tr.build_envelope(
-            style, int(total_frames), self.blocksize, bpm, SAMPLE_RATE
+            style, int(total_frames), self.blocksize, bpm, SAMPLE_RATE,
+            loop_delay_beats=loop_delay_beats, loop_word_beats=loop_word_beats,
         )
+        beats, feedback, echo_return = tr.echo_settings(style)
         delay = max(1, min(self._echo_len - 1,
-                           tr.echo_delay_frames(bpm, SAMPLE_RATE)))
-        self._armed_plan = (env, style, self.blocksize, delay) + self._effects_for(env)
+                           tr.echo_delay_frames(bpm, SAMPLE_RATE, beats)))
+        self._armed_plan = ((env, style, self.blocksize, delay) + self._effects_for(env, bpm)
+                            + (feedback, tr.echo_ring_repeats(feedback), echo_return))
         return style
 
-    def _effects_for(self, env) -> tuple[bool, "np.ndarray | None", bool]:
+    def _effects_for(self, env, bpm: float = 0.0) -> tuple[bool, "np.ndarray | None", bool]:
         """CONTROL THREAD. What an envelope needs: echo, a rendered riser, reverb."""
         needs_echo = bool(env[:, tr.ECHO_SEND].max() > 0.0)
         needs_reverb = bool(env[:, tr.REVERB_SEND].max() > 0.0)
@@ -2007,7 +2057,16 @@ class Engine:
         if active.size:
             # Long enough for every block the gain is up, plus the block its
             # ramp back down runs over.
+            beat = 60.0 / bpm * SAMPLE_RATE if bpm > 0 and config.TRANSITION_RISER_GATED else 0.0
+            # Row i is read for the block that starts (i - 1) blocks in, and
+            # the riser plays from the first block its gain is up.
+            offset = max(0, int(active[0]) - 1) * self.blocksize
             riser = render_riser((int(active.size) + 2) * self.blocksize)
+            if beat > 0.0:
+                # Gated to the beat, in pulses that quicken as it builds;
+                # ``offset`` lands them on the deck's beats. Control thread.
+                riser = riser * riser_gate(riser.shape[0], beat, offset)[:, None].astype(DTYPE)
+                riser /= float(np.max(np.abs(riser))) or 1.0
         return needs_echo, riser, needs_reverb
 
     def arm_transition_params(
@@ -2025,7 +2084,9 @@ class Engine:
         )
         delay = max(1, min(self._echo_len - 1,
                            tr.echo_delay_frames(bpm, SAMPLE_RATE)))
-        self._armed_plan = (env, params.name, self.blocksize, delay) + self._effects_for(env)
+        self._armed_plan = ((env, params.name, self.blocksize, delay) + self._effects_for(env, bpm)
+                            + (tr.ECHO_FEEDBACK, tr.echo_ring_repeats(tr.ECHO_FEEDBACK),
+                               tr.ECHO_RETURN))
         return params.name
 
     @property
@@ -2135,7 +2196,7 @@ class Engine:
         ECHO_RETURN level. That split is what lets a tail ring out: once the
         send closes -- or the transition hands over and there is no deck A to
         feed it -- nothing new goes in, and what is already in the delay line
-        keeps sounding, each repeat ECHO_FEEDBACK quieter than the last.
+        keeps sounding, each repeat ``_echo_feedback`` quieter than the last.
 
         Every buffer here is preallocated. The ring is written and read with
         two slice copies each, so a wrap costs no more than a straight run.
@@ -2154,7 +2215,7 @@ class Engine:
         work = self._echo_work[:frames]
 
         # The tail into the mix, at the return level -- not the send level.
-        np.multiply(delayed, tr.ECHO_RETURN, out=work)
+        np.multiply(delayed, self._echo_return, out=work)
         np.add(mix, work, out=mix)
         if self._rv_send > 0.0:
             # And into the reverb, which takes the echo as part of its input.
@@ -2171,7 +2232,7 @@ class Engine:
             np.multiply(src._pre_gain[:frames], send, out=work)
         else:
             work.fill(0.0)
-        np.multiply(delayed, tr.ECHO_FEEDBACK, out=delayed)
+        np.multiply(delayed, self._echo_feedback, out=delayed)
         np.add(work, delayed, out=work)
 
         w = self._echo_write

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +29,8 @@ LEGACY_RECORDING_GLOB = "set_*.wav"
 #: Scratch folders `render` creates inside renders/. Must match
 #: :data:`djai.cli.RENDER_TEMP_PREFIX`.
 RENDER_TEMP_PREFIX = "_tmp_"
+#: A stretch temp file older than this is a leftover, not a stretch in flight.
+STRETCH_LEFTOVER_AGE_S = 3600.0
 _ROTATED_LOG = re.compile(r"^session_\d{8}_\d{6}\.jsonl\.(\d+)\.gz$")
 
 
@@ -168,6 +171,17 @@ def find_reclaimable(
                         "separated stems for a track no longer in the cache",
                     )
                 )
+
+        # Phase 7c: a whole-track stretch writes its input and output WAVs to
+        # cache/_stretch and removes them when it finishes; one that was killed
+        # leaves both behind (3 GB had built up by 2026-10-28). Only files old
+        # enough that no stretch can still be writing them.
+        stretch_root = cache_dir / "_stretch"
+        if stretch_root.is_dir():
+            cutoff = time.time() - STRETCH_LEFTOVER_AGE_S
+            for p in sorted(stretch_root.glob("*_in.wav")) + sorted(stretch_root.glob("*_out.wav")):
+                if p.stat().st_mtime < cutoff:
+                    items.append(Reclaimable(p, _size(p), "stretch temp file an interrupted run left behind"))
 
     return items
 

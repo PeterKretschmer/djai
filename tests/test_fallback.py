@@ -391,12 +391,13 @@ def test_a_dead_callback_is_covered_by_the_watchdogs_own_stream(monkeypatch):
 
     p = player()
     dog = Watchdog(engine, p, stall_ms=100.0, poll_hz=20.0)
+    # Drive a block so the load lands, then stop. Driven after the watchdog
+    # started, it raced the stall: about one run in three the dog tripped
+    # first and its own stream's first block was the load's, silent.
+    out = np.zeros((BLOCK, CHANNELS), dtype=np.float32)
+    engine.callback(out, BLOCK, None, None)
     dog.start()
     try:
-        # Drive a couple of blocks so the stall clock is meaningful, then stop.
-        out = np.zeros((BLOCK, CHANNELS), dtype=np.float32)
-        engine.callback(out, BLOCK, None, None)
-
         deadline = time.perf_counter() + 1.0
         while time.perf_counter() < deadline and not dog.tripped:
             time.sleep(0.02)

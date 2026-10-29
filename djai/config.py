@@ -68,6 +68,36 @@ __all__ = [
     "PREVIEW_MAX_PEAK_DBFS",
     "PREVIEW_MIN_PHASE_COHERENCE",
     "PREVIEW_BAND_PRESENT_FRAC",
+    "RENDER_ALIGN_DROPS",
+    "TRANSITION_FILTER_SWEEP_BASS_HOLD",
+    "TRANSITION_DOUBLE_DROP_LOUDER",
+    "TRANSITION_ECHO_OUT_TAIL",
+    "TRANSITION_BACKSPIN_FAST",
+    "TRANSITION_RISER_GATED",
+    "TRANSITION_HOLD_INCOMING",
+    "TRANSITION_BASS_SWAP_ON_PHRASE",
+    "TRANSITION_FLOOR_READS_BASS",
+    "TRANSITION_VOICE_WAITS_FOR_DROP",
+    "STEMS_OVERLAP",
+    "STEMS_SHIFTS",
+    "STEMS_STRIP_DOWN",
+    "REKORDBOX_MP3_OFFSET_MS",
+    "TRANSITION_DROP_AT_HANDOVER",
+    "TRANSITION_DOUBLE_DROP_WHOLE",
+    "TRANSITION_ECHO_OUT_LONG",
+    "TRANSITION_LOOP_ROLL_SHORT",
+    "TRANSITION_CUT_INTO_DROP",
+    "TRANSITION_SWAP_NEAR_LINE",
+    "TRANSITION_EXIT_ON_PAUSE",
+    "TRANSITION_VOICE_AT_LINE_START",
+    "TRANSITION_PHRASE_MATCH",
+    "TRANSITION_B_CARRIES_A_BREAK",
+    "TRANSITION_END_BEFORE_BREAK",
+    "TRANSITION_HAND_OVER_TRIM",
+    "TRANSITION_COOL_DOWN",
+    "TRANSITION_HOOK_ENTRY",
+    "TRANSITION_MID_DIP",
+    "SELECTOR_TEXTURE_MEMORY",
 ]
 
 
@@ -375,6 +405,150 @@ PREFLIGHT_MAX_DECODE_CHECKS: int = _env_int("PREFLIGHT_MAX_DECODE_CHECKS", 0)
 # revise the parameters before it runs -- a DJ cueing in headphones. Every
 # setting here is a safety valve: the transition fires on time whatever the
 # preview does or fails to do.
+
+#: `filter_sweep` holds the incoming deck's bass out until the outgoing
+#: deck's high-pass has cleared the bass range, then swaps the bass on that
+#: bar line. Off: the incoming deck enters full-range on the first bar, as
+#: before 2026-10-24.
+TRANSITION_FILTER_SWEEP_BASS_HOLD: bool = _env_bool("TRANSITION_FILTER_SWEEP_BASS_HOLD", True)
+
+#: `double_drop` plays both drops at 0.69 each (about 3.2 dB down), the most
+#: the limiter leaves alone. Off: 0.62 (about 4.2 dB down), as before
+#: 2026-10-24.
+TRANSITION_DOUBLE_DROP_LOUDER: bool = _env_bool("TRANSITION_DOUBLE_DROP_LOUDER", True)
+
+#: `echo_out` throws deck A's last bar into a one-beat echo with a longer
+#: feedback and lets the repeats ring out over the incoming track, about four
+#: bars of echo. Off: the dotted-eighth echo that fades with the window, as
+#: before 2026-10-24.
+TRANSITION_ECHO_OUT_TAIL: bool = _env_bool("TRANSITION_ECHO_OUT_TAIL", True)
+
+#: `backspin` is a fast spin-back over the last 1.5 beats (0.7 s at 128 BPM),
+#: yanked into reverse within its first third. Off: the linear ramp to -1.4x
+#: across a whole bar, as before 2026-10-24.
+TRANSITION_BACKSPIN_FAST: bool = _env_bool("TRANSITION_BACKSPIN_FAST", True)
+
+#: The noise riser is gated to the beat: a pulse per beat, then per eighth,
+#: then per sixteenth as it builds into the hand-over. Off: a continuous
+#: noise swell, as before 2026-10-24.
+TRANSITION_RISER_GATED: bool = _env_bool("TRANSITION_RISER_GATED", True)
+
+#: `drop_swap`, `beat_repeat_in` and `loop_roll_out` keep the incoming deck
+#: silent, then low-passed, until the outgoing deck's gesture has run its
+#: course. Off: the incoming deck rises across the whole window, as before
+#: 2026-10-24.
+TRANSITION_HOLD_INCOMING: bool = _env_bool("TRANSITION_HOLD_INCOMING", True)
+
+#: The default `bass_swap` hands the low end over on the phrase line nearest
+#: the blend's midpoint (bar 16 of the default 24). Off: exactly at the
+#: midpoint (bar 12), as before 2026-10-24.
+TRANSITION_BASS_SWAP_ON_PHRASE: bool = _env_bool("TRANSITION_BASS_SWAP_ON_PHRASE", True)
+
+#: The energy floor under a blend counts a deck only where its music carries
+#: bass (analysis.bass_present), in both its live callers. Off: faders and EQ
+#: alone, as before 2026-10-24.
+TRANSITION_FLOOR_READS_BASS: bool = _env_bool("TRANSITION_FLOOR_READS_BASS", True)
+
+#: When deck A's voice holds to a real drop late in a blend and deck B's
+#: intro is too short for that wait, the blend starts up to 8 bars later so
+#: deck B's singer is not let in mid-line (ear check #11). Off by default
+#: since round 2: the operator still heard #11 start halfway through a line.
+TRANSITION_VOICE_WAITS_FOR_DROP: bool = _env_bool("TRANSITION_VOICE_WAITS_FOR_DROP", False)
+
+#: Stem separation crossfades this fraction of each 10 s segment with the
+#: next. 0.25 since round 2 (the to-do 6.1 A/B: #3 "crisper, better", the
+#: rest unchanged; the crate was re-separated with it on 2026-10-26); 0 is
+#: the 0.1 s crossfade of the stems before that.
+STEMS_OVERLAP: float = _env_float("STEMS_OVERLAP", 0.25)
+#: Average this many separation passes, each over the input shifted by a
+#: random offset up to 0.5 s; 0 is one pass. 2 since round 2, with the above.
+STEMS_SHIFTS: int = _env_int("STEMS_SHIFTS", 2)
+#: Experiment (to-do 6.1), off by default. Bring back the progressive bass and
+#: drum strip-down on the outgoing deck (full -> no_bass -> vocals_and_other),
+#: retired in Phase 7a for sounding watery, to judge it on better stems.
+STEMS_STRIP_DOWN: bool = _env_bool("STEMS_STRIP_DOWN", False)
+
+#: Experiment (to-do 6.2), off by default. In blends of 16 bars or more the
+#: outgoing deck's mid band dips gently (about -3 dB at the middle).
+TRANSITION_MID_DIP: bool = _env_bool("TRANSITION_MID_DIP", False)
+
+#: Experiment (to-do 6.3), off by default. The selector's similarity term
+#: compares a candidate with the last four tracks, not only the one playing.
+SELECTOR_TEXTURE_MEMORY: bool = _env_bool("SELECTOR_TEXTURE_MEMORY", False)
+
+#: A deck B that would enter on one of its own drops enters 8 or 16 bars
+#: earlier instead, so the drop lands at the hand-over or on a phrase line
+#: inside the blend, not under deck A (round 2). Off: as before.
+TRANSITION_DROP_AT_HANDOVER: bool = _env_bool("TRANSITION_DROP_AT_HANDOVER", True)
+#: `double_drop` runs 16 bars at 0.8 each, deck A playing its whole drop and
+#: leaving over the last bar (round 2). Off: 12 bars, deck A fading over the
+#: last quarter, at the TRANSITION_DOUBLE_DROP_LOUDER level.
+TRANSITION_DOUBLE_DROP_WHOLE: bool = _env_bool("TRANSITION_DOUBLE_DROP_WHOLE", True)
+
+#: `echo_out` runs 4 bars and its repeats come back at full level (round 2).
+#: Off: the 2-bar window and the shared 0.8 return.
+TRANSITION_ECHO_OUT_LONG: bool = _env_bool("TRANSITION_ECHO_OUT_LONG", True)
+
+#: `loop_roll_out` rolls 1 bar, 1/2, 1/4, 1/8, so each loop is heard repeating
+#: at once (round 2). Off: 4, 2, 1, 1/2 bars.
+TRANSITION_LOOP_ROLL_SHORT: bool = _env_bool("TRANSITION_LOOP_ROLL_SHORT", True)
+
+#: `loop_roll_out` and `backspin` are heard on their own, deck B silent, and
+#: then cut straight into deck B's strongest drop (round 3). Off: deck B
+#: rises under the gesture, as in round 2.
+TRANSITION_CUT_INTO_DROP: bool = _env_bool("TRANSITION_CUT_INTO_DROP", True)
+
+#: A bass swap three bars short of the next 4-bar line stays where it is
+#: (round 3, #8's quiet space). Off: always the 4-bar line.
+TRANSITION_SWAP_NEAR_LINE: bool = _env_bool("TRANSITION_SWAP_NEAR_LINE", True)
+
+#: A short exit gesture whose cut-out lands inside one of deck A's sung words
+#: slides up to 3 bars later, to the first bar where it falls between words
+#: (round 3, #9: "3 bars later fits best"). Off: as placed.
+TRANSITION_EXIT_ON_PAUSE: bool = _env_bool("TRANSITION_EXIT_ON_PAUSE", True)
+
+#: Deck B's voice, let back in mid-line, comes back at the start of that sung
+#: line instead, after the singer's breath (round 4, #11). Off: between two words.
+TRANSITION_VOICE_AT_LINE_START: bool = _env_bool("TRANSITION_VOICE_AT_LINE_START", True)
+
+#: The two decks' phrases line up unless a placement rule broke them on
+#: purpose (round 4). Off: as each rule placed it.
+TRANSITION_PHRASE_MATCH: bool = _env_bool("TRANSITION_PHRASE_MATCH", True)
+
+#: Deck B arrives early and unfiltered where deck A's music loses its bass
+#: for 4 bars or more by the blend's middle (round 7, #11). Off: as designed.
+TRANSITION_B_CARRIES_A_BREAK: bool = _env_bool("TRANSITION_B_CARRIES_A_BREAK", True)
+
+#: A blend that would run into deck A losing its bass for 4 bars or more hands
+#: over on the 4-bar line where that starts, overlapping 4 bars, as a drop swap
+#: into deck B's drop where it can (rounds 8-9, #11). Off: as placed.
+TRANSITION_END_BEFORE_BREAK: bool = _env_bool("TRANSITION_END_BEFORE_BREAK", True)
+
+#: At a hand-over deck B is lifted, up to 3 dB, to meet deck A's level, then eases
+#: back to its own over 16 bars (round 11, #11). Off: whole-track loudness only.
+TRANSITION_HAND_OVER_TRIM: bool = _env_bool("TRANSITION_HAND_OVER_TRIM", True)
+
+#: A quick drop hand-over into a track at least 0.1 calmer (intensity) is a
+#: cool-down instead: deck A echoed out over deck B's own entry, untrimmed (round 12). Off: drop swap.
+TRANSITION_COOL_DOWN: bool = _env_bool("TRANSITION_COOL_DOWN", True)
+
+#: Deck B whose entry brings no voice and no drop enters so its hook is the
+#: hand-over, skipping up to 32 bars of intro (Phase 7c). Off: entry as placed.
+TRANSITION_HOOK_ENTRY: bool = _env_bool("TRANSITION_HOOK_ENTRY", True)
+
+#: Milliseconds added to every time rekordbox gives for an MP3 (grid and cues)
+#: on import and scoring. rekordbox and djai's decoder disagree about an
+#: MP3's start by the encoder delay: on 87 crate tracks (rekordbox 7.2.19,
+#: 2026-10-26) rekordbox's downbeats sat a median 30.8 ms after djai's, and in
+#: djai's own audio the kicks land on djai's grid (+6 ms onset lag), not on
+#: rekordbox's. A calibration knob: measure again with `djai score` after a
+#: rekordbox or decoder update.
+REKORDBOX_MP3_OFFSET_MS: float = _env_float("REKORDBOX_MP3_OFFSET_MS", -31.0)
+
+#: Offline renders (`djai render`) place `drop_swap` and `double_drop` so both
+#: tracks' drops coincide, as the live session does. Off places them on a
+#: phrase like every other style (the behaviour before 2026-10-24).
+RENDER_ALIGN_DROPS: bool = _env_bool("RENDER_ALIGN_DROPS", True)
 
 #: Whether to preview at all. Off makes every other setting here inert.
 PREVIEW_ENABLED: bool = _env_bool("PREVIEW_ENABLED", True)

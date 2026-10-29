@@ -255,6 +255,9 @@ class TrackAnalysis:
     tempo_ambiguous: bool = False
     #: A person fixed this grid. Analysis never overwrites it.
     grid_manually_corrected: bool = False
+    #: The key came from another program (Serato, rekordbox) by `import`.
+    #: Re-analysis keeps it, as it keeps an imported grid.
+    key_imported: bool = False
 
     #: Structure, as ``{"label", "start_bar", "end_bar"}`` dicts in bars from
     #: ``first_downbeat``, end exclusive, in order. Labels are those in
@@ -1690,7 +1693,8 @@ def apply_vocal_cues(ta: "TrackAnalysis", cache_dir: Path = DEFAULT_CACHE_DIR) -
     was_auto = hot_cues_are_auto(ta)
     runs = [r for r in ta.vocal_bars if r[1] > r[0]]
     words = stems.words(ta.track_id, Path(cache_dir))
-    cues: dict = {"v": 1, "words": words is not None}
+    cues: dict = {"v": 1, "words": words is not None,
+                  "stems": stems.cached(ta.track_id, Path(cache_dir)) is not None}
     if sum(e - a for a, e in runs) >= VOCAL_CUE_MIN_BARS:
         starts, bar0 = _bar_starts(ta)
         bar_s = float(starts[1] - starts[0])
@@ -1789,13 +1793,21 @@ def bass_present(ta: "TrackAnalysis", first_bar: float, bars: int) -> list[bool]
 
 
 def needs_vocal_cues(ta: "TrackAnalysis", cache_dir: Path) -> bool:
-    """Unmeasured, or measured before its sung words were on disk."""
+    """Unmeasured, or measured before its sung words or its stems were on disk.
+
+    Phase 7c: the hook is read from the vocals stem, so cues measured before
+    the stems existed have none, and were never measured again. Cues from
+    before the ``stems`` key say so by having no hook.
+    """
     from djai import stems
 
     vc = ta.vocal_cues or {}
     if not vc:
         return True
-    return not vc.get("words") and stems.words(ta.track_id, Path(cache_dir)) is not None
+    if not vc.get("words") and stems.words(ta.track_id, Path(cache_dir)) is not None:
+        return True
+    measured_with = vc.get("stems", "hook" in vc)
+    return not measured_with and stems.cached(ta.track_id, Path(cache_dir)) is not None
 
 
 def measure_structure(ta: "TrackAnalysis", y: np.ndarray, sr: int) -> None:
@@ -2242,6 +2254,9 @@ def _previous_for_carry(track_id: str, cache_dir: Path):
         first_downbeat=float(first),
         grid_manually_corrected=bool(d.get("grid_manually_corrected")),
         grid_confidence=float(d.get("grid_confidence") or 0.0),
+        key_imported=bool(d.get("key_imported")),
+        key_name=str(d.get("key_name") or ""),
+        camelot=str(d.get("camelot") or ""),
         hot_cues=list(d.get("hot_cues") or []),
         structure_manually_corrected=bool(d.get("structure_manually_corrected")),
         sections=list(d.get("sections") or []),
@@ -2325,6 +2340,8 @@ def analyze_folder(
                     ta.grid_confidence = IMPORTED_GRID_CONFIDENCE
             else:
                 ta = analyze_file(p)
+            if previous is not None and previous.key_imported:
+                ta.key_name, ta.camelot, ta.key_imported = previous.key_name, previous.camelot, True
             if previous is not None and previous.structure_manually_corrected:
                 # The same rule for a person's structure: carried forward,
                 # never re-measured over.

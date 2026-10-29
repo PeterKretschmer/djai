@@ -150,6 +150,9 @@ class UIServer:
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self._waveforms: dict[str, dict] = {}
+        # The booth's CUE point per deck, as (track_id, frame); a track
+        # without one cues at its mix-in.
+        self._cue_points: dict[str, tuple[str, int]] = {}
         self._notices: list[str] = []
         self._notice_lock = threading.Lock()
         self.clients: int = 0
@@ -389,6 +392,8 @@ class UIServer:
                 "level": self._deck_level(d, st.playing),
                 "mix_in_s": round(analysis.mix_in, 2) if analysis else 0.0,
                 "mix_out_s": round(analysis.mix_out, 2) if analysis else 0.0,
+                "cue_s": (round(self._cue_frame(name) / SAMPLE_RATE, 3)
+                          if analysis else None),
                 # Stored markers inside the track. Not the headphone cue
                 # output, which is reported separately under "cue".
                 "hot_cues": list(analysis.hot_cues) if analysis else [],
@@ -417,6 +422,12 @@ class UIServer:
         return {
             "t": time.time(),
             "master_bpm": round(engine.master_bpm, 2),
+            # Phase 7c: how the set's tempo moves (`tempo ride|hold|home|curve`).
+            "tempo": {
+                "mode": session.tempo_mode,
+                "target": session.tempo_target,
+                "curve": list(session.tempo_curve[:2]) if session.tempo_curve else None,
+            },
             "live_deck": session.live_deck,
             "decks": decks,
             "drift_ms": self._drift_ms(),
@@ -457,6 +468,8 @@ class UIServer:
                 "peak": round(engine.master_peak, 4),
                 "peak_in": round(engine.master_peak_in, 4),
                 "limiter_gain": round(engine.limiter_gain, 4),
+                # The master fader, linear, as the engine applies it.
+                "master_level": round(engine._master_level, 4),
                 "limiter_clips": engine.limiter_clips,
                 "ceiling": MASTER_CEILING,
                 "underruns": engine.underruns,
@@ -1160,6 +1173,42 @@ class UIServer:
         self.hold_automation(True, reason=f"cue deck {deck_name.upper()}")
         return {"ok": True, "deck": deck_name}
 
+    def _cue_frame(self, deck_name: str) -> int:
+        """Where this deck's CUE returns to: the point set on it, or the mix-in."""
+        track = self.session.engine.deck(deck_name).track
+        got = self._cue_points.get(deck_name)
+        if got is not None and got[0] == track.analysis.track_id:
+            return got[1]
+        return int(track.analysis.mix_in * SAMPLE_RATE)
+
+    def cue(self, deck_name: str) -> dict[str, Any]:
+        """CUE as on a CDJ. Paused, the playhead becomes the deck's cue point.
+        Playing, the deck goes back to its cue point and stops there: the same
+        park as `cue_to_mix_in`, at the point set rather than the mix-in."""
+        if deck_name not in ("a", "b"):
+            return {"ok": False, "error": f"unknown deck {deck_name!r}"}
+        engine = self.session.engine
+        deck = engine.deck(deck_name)
+        if deck.track is None:
+            return {"ok": False, "error": f"deck {deck_name} is empty"}
+        if not engine.deck_state(deck_name).playing:
+            frame = int(deck.position)
+            self._cue_points[deck_name] = (deck.track.analysis.track_id, frame)
+            return {"ok": True, "deck": deck_name, "set": True,
+                    "cue_s": round(frame / SAMPLE_RATE, 3)}
+        frame = self._cue_frame(deck_name)
+        self._neutralise_partner(deck_name)
+        self._submit(
+            LoadTrack(
+                deck=deck_name, track=deck.track, start_frame=frame,
+                rate=deck.rate, play=False, execute_at=IMMEDIATE,
+                origin="ui:cue",
+            )
+        )
+        self.hold_automation(True, reason=f"cue deck {deck_name.upper()}")
+        return {"ok": True, "deck": deck_name, "set": False,
+                "cue_s": round(frame / SAMPLE_RATE, 3)}
+
     def apply_eq(
         self,
         deck_name: str,
@@ -1176,6 +1225,20 @@ class UIServer:
         """
         if deck_name not in ("a", "b"):
             return {"ok": False, "error": f"unknown deck {deck_name!r}"}
+        # The deck assigns whatever arrives, on the audio thread: a NaN or a
+        # string from the socket must stop here. 2.0 is +6 dB, the knob's
+        # right stop.
+        bands = []
+        for v in (low, mid, high):
+            try:
+                v = None if v is None else float(v)
+            except (TypeError, ValueError):
+                v = float("nan")
+            if v is not None and not np.isfinite(v):
+                return {"ok": False, "error": "bad EQ value: not a number"}
+            bands.append(None if v is None else max(0.0, min(2.0, v)))
+        low, mid, high = bands
+        handed_over = self._hand_over_blend("ui:eq")
         self._submit(
             SetEQ(
                 deck=deck_name, low=low, mid=mid, high=high,
@@ -1183,7 +1246,7 @@ class UIServer:
             )
         )
         self.session.operator_touched(deck_name)
-        return {"ok": True, "deck": deck_name}
+        return {"ok": True, "deck": deck_name, "handed_over": handed_over}
 
     def apply_filter(
         self, deck_name: str, position: object, resonance: object = None
@@ -1194,13 +1257,41 @@ class UIServer:
             res = None if resonance is None else float(resonance)  # type: ignore[arg-type]
         except (TypeError, ValueError) as exc:
             return {"ok": False, "error": f"bad filter value: {exc}"}
+        # Only a move set_filter will take ends the blend; written so NaN fails.
+        takes = -1.0 <= pos <= 1.0 and (res is None or 0.0 <= res <= 1.0)
+        handed_over = takes and self._hand_over_blend("ui:filter")
         text = self.session.set_filter(deck_name, pos, res)
         return {
             "ok": text.startswith("Deck "),
             "deck": deck_name,
             "position": pos,
             "text": text,
+            "handed_over": handed_over,
         }
+
+    def _hand_over_blend(self, origin: str) -> bool:
+        """A knob moved mid-blend: end the blend before the move lands.
+
+        A blend writes both decks' bands and filters every block, so it would
+        undo the knob on the next one. Hand it over as a fader move does, and
+        end it the way the engine ends one for a fader: a level command to each
+        of its decks, here at the level the blend has them at, so ending it
+        moves nothing. Submitted before the knob's own command, so both reach
+        the same block in that order. Levels read racy by a block, like state().
+        """
+        engine = self.session.engine
+        if not engine.transition_active:
+            return False
+        self._take_mixer_control()
+        for deck in (engine._trans_from, engine._trans_to):
+            if deck is not None:
+                self._submit(
+                    SetGain(
+                        deck=deck.name, gain=float(deck.gain.target),
+                        execute_at=IMMEDIATE, origin=origin,
+                    )
+                )
+        return True
 
     def apply_key_lock(self, deck_name: str, on: bool) -> dict[str, Any]:
         """Key lock, through the same Session method as the REPL's `keylock`."""
@@ -1263,6 +1354,18 @@ class UIServer:
                 )
             )
         return {"ok": True, "x": x, "a": a, "b": b, "handed_over": handed_over}
+
+    def set_master(self, db: object) -> dict[str, Any]:
+        """Master fader, through the same Session method as the REPL's `volume`:
+        -24..0 dB, on the next beat. The operator's level, so it holds nothing."""
+        try:
+            db = float(db)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"bad master level: {exc}"}
+        if db != db:
+            return {"ok": False, "error": "bad master level: NaN"}
+        text = self.session.set_master_level(db=db)
+        return {"ok": text.startswith("Master at"), "db": db, "text": text}
 
     def hot_cue(
         self, deck_name: str, index: int, op: str = "jump", label: str = ""
@@ -1399,6 +1502,8 @@ class UIServer:
             out = self.set_transport(deck, bool(msg.get("playing")))
         elif kind == "cue_point":
             out = self.cue_to_mix_in(deck)
+        elif kind == "cue":
+            out = self.cue(deck)
         elif kind == "automation":
             out = self.hold_automation(bool(msg.get("held")), reason="button")
         elif kind == "eq":
@@ -1413,6 +1518,8 @@ class UIServer:
             out = self.set_level(deck, float(msg.get("gain", 1.0)))
         elif kind == "crossfader":
             out = self.set_crossfader(float(msg.get("x", 0.0)))
+        elif kind == "master":
+            out = self.set_master(msg.get("db"))
         elif kind == "hotcue":
             out = self.hot_cue(
                 deck, int(msg.get("index", 0)),

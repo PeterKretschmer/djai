@@ -239,7 +239,31 @@ def test_an_instrumental_is_measured_once_and_left_without_vocal_cues(tmp_path):
     ta.vocal_bars = [[10, 14]]
     assert an.needs_vocal_cues(ta, tmp_path)
     assert not an.apply_vocal_cues(ta, tmp_path)
-    assert ta.vocal_cues == {"v": 1, "words": False}
+    assert ta.vocal_cues == {"v": 1, "words": False, "stems": False}
+    assert not an.needs_vocal_cues(ta, tmp_path)
+
+
+def test_cues_measured_before_the_stems_are_measured_again_once_they_arrive(tmp_path):
+    """Phase 7c: the hook is read from the vocals stem; cues from before it had none."""
+    from tests.test_phase3_stems import write_stems
+    ta = make_analysis("late", 120.0, "8A", 0.5, tmp_path / "x.wav")
+    ta.vocal_bars = [[0, 40]]
+    an.apply_vocal_cues(ta, tmp_path)
+    assert ta.vocal_cues["stems"] is False and not an.needs_vocal_cues(ta, tmp_path)
+    write_stems(ta, tmp_path)
+    assert an.needs_vocal_cues(ta, tmp_path), "stems arrived: measure again"
+    an.apply_vocal_cues(ta, tmp_path)
+    assert ta.vocal_cues["stems"] is True and not an.needs_vocal_cues(ta, tmp_path)
+
+
+def test_cues_from_before_the_stems_key_are_judged_by_their_hook(tmp_path):
+    from tests.test_phase3_stems import write_stems
+    ta = make_analysis("old", 120.0, "8A", 0.5, tmp_path / "x.wav")
+    ta.vocal_bars = [[0, 40]]
+    write_stems(ta, tmp_path)
+    ta.vocal_cues = {"v": 1, "words": True, "entry": 0.0, "exit": 80.0}            # no hook
+    assert an.needs_vocal_cues(ta, tmp_path)
+    ta.vocal_cues = {"v": 1, "words": True, "entry": 0.0, "exit": 80.0, "hook": 8.0}
     assert not an.needs_vocal_cues(ta, tmp_path)
 
 

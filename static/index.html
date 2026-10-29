@@ -3,9 +3,10 @@
 
      Read at arm's length in a dark booth: the two waveforms run full width so
      the beat grids line up by eye; below them, the decks sit either side of
-     a mixer that shows what the AI is doing to each channel; the AI's next
-     move and the controls that overrule it sit beside the library. PANIC is
-     the biggest thing on the screen and never scrolls away. -->
+     a mixer that shows what the AI is doing to each channel, and takes a
+     hand on any of it; the AI's next move and the controls that overrule it
+     sit beside the library. PANIC is the biggest thing on the screen and
+     never scrolls away. -->
 <html lang="en">
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -30,7 +31,6 @@
       <div class="ov-wrap"><canvas id="ov-b"></canvas></div>
     </div>
     <div id="wave-tools">
-      <span id="s-drift" class="drift">Drift --</span>
       <button class="btn small" id="zoom-out" aria-label="Show more bars">−</button>
       <span id="zoom-lbl">16 bars</span>
       <button class="btn small" id="zoom-in" aria-label="Show fewer bars">+</button>
@@ -49,57 +49,77 @@
           <div class="badges">
             <span class="badge" id="master-a">Master</span>
             <span class="badge" id="keylock-a">Key lock</span>
+            <span class="badge manual-badge" id="ctl-a" hidden title="A hand is on this deck: the AI is held. Resume AI hands it back.">Manual</span>
           </div>
         </div>
       </div>
+      <!-- Shown instead of the numbers while the deck has no track. -->
+      <p class="deck-empty-msg">Drag a track here, or let the AI pick one.</p>
       <div class="nums">
-        <div><span class="num" id="bpm-a">--</span><span class="cap">BPM <b class="tempo" id="tempo-a"></b></span></div>
+        <div><span class="num" id="bpm-a">--</span><span class="cap">BPM <b class="tempo" id="tempo-a"></b></span><span class="drift" id="s-drift-a"></span></div>
         <div><span class="num" id="key-a">--</span><span class="cap">Key</span></div>
+        <div><span class="num" id="time-a">-:--</span><span class="cap">Elapsed</span></div>
         <div><span class="num" id="left-a">-:--</span><span class="cap">Left</span></div>
       </div>
+      <!-- Phrase and energy read like BPM and key: a number over its label. -->
       <div class="deck-foot">
+        <!-- Bottom left, as on a CDJ. Either one takes the deck over. -->
+        <div class="transport" role="group" aria-label="Deck A transport">
+          <button class="btn cue" id="cuept-a">Cue</button>
+          <button class="btn play" id="play-a">Play</button>
+        </div>
         <div class="phrase" id="phrase-a" aria-label="Bar in the 8-bar phrase">
-          <span class="num" id="bar-a">-/8</span>
+          <div class="readout"><span class="num" id="bar-a">-/8</span><span class="cap">Bar</span></div>
           <div class="cells"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
         </div>
-        <div class="energy" id="energy-a" aria-label="Energy"></div>
+        <div class="energy" id="energy-a" aria-label="Energy">
+          <div class="readout"><span class="num" id="elvl-a">--</span><span class="cap">Energy</span></div>
+          <div class="cells"></div>
+        </div>
       </div>
-      <div class="takeover-ctl" id="ctl-a" hidden>
-        <button class="btn" id="play-a">Play</button>
-        <button class="btn" id="cuept-a">Cue</button>
-        <label class="fader">Level <input type="range" id="fader-a" min="0" max="1" step="0.01" value="1" /></label>
+      <!-- A drop on a playing deck asks here before it replaces the music. -->
+      <div class="load-ask" hidden>
+        <span></span>
+        <button class="btn small yes">Replace</button>
+        <button class="btn small no">Keep</button>
       </div>
     </section>
 
-    <!-- ============ the mixer, as the AI is moving it ============ -->
+    <!-- ============ the mixer: the AI moves it, a hand overrules it ============
+         Each control is a range input laid over its drawing: drag, wheel,
+         arrow keys, double-click to centre. Moving one takes that deck over. -->
     <section id="mixer" aria-label="Mixer">
       <div class="strip" data-deck="a" aria-label="Channel A">
-        <span class="strip-id">A</span>
+        <span class="strip-id">A<b class="manual-tag">Manual</b></span>
         <div class="knobs">
-        <div class="knob" id="k-high-a"><i></i><span>Hi</span></div>
-        <div class="knob" id="k-mid-a"><i></i><span>Mid</span></div>
-        <div class="knob" id="k-low-a"><i></i><span>Low</span></div>
-        <div class="knob filter" id="k-filter-a"><i></i><span>Filter</span></div>
+        <div class="knob trim" id="k-trim-a" title="Not supported by the engine yet"><span>Gain</span><i></i><input type="range" min="-1" max="1" step="0.01" value="0" disabled title="Not supported by the engine yet" aria-label="Channel A gain: not supported by the engine yet" /></div>
+        <div class="knob" id="k-high-a"><span>Hi</span><i></i><input type="range" id="in-high-a" min="-1" max="1" step="0.01" value="0" aria-label="Channel A Hi" /></div>
+        <div class="knob" id="k-mid-a"><span>Mid</span><i></i><input type="range" id="in-mid-a" min="-1" max="1" step="0.01" value="0" aria-label="Channel A Mid" /></div>
+        <div class="knob" id="k-low-a"><span>Low</span><i></i><input type="range" id="in-low-a" min="-1" max="1" step="0.01" value="0" aria-label="Channel A Low" /></div>
+        <div class="knob filter" id="k-filter-a"><span>Filter</span><i></i><input type="range" id="in-filter-a" min="-1" max="1" step="0.01" value="0" aria-label="Channel A Filter" /></div>
         </div>
-        <div class="vfader" id="vf-a" aria-label="Channel A fader"><i></i></div>
         <div class="meter" id="meter-a" aria-label="Channel A level"><i class="fill"></i><i class="hold"></i></div>
+        <div class="vfader" id="vf-a"><i></i><input type="range" id="fader-a" min="0" max="1" step="0.01" value="1" aria-label="Channel A fader" /></div>
       </div>
       <div class="master-strip">
+        <span class="strip-id">M</span>
         <div class="meter" id="meter-m" aria-label="Master level"><i class="fill"></i><i class="hold"></i></div>
+        <div class="vfader master" id="vf-m"><i></i><input type="range" id="master-fader" min="0" max="1" step="0.01" value="1" aria-label="Master level, -24 to 0 dB" title="Master level, -24 to 0 dB. Applied on the next beat." /></div>
         <span class="badge" id="limit">Limit</span>
-        <span class="cap">Master</span>
       </div>
       <div class="strip" data-deck="b" aria-label="Channel B">
-        <span class="strip-id">B</span>
+        <span class="strip-id">B<b class="manual-tag">Manual</b></span>
         <div class="knobs">
-        <div class="knob" id="k-high-b"><i></i><span>Hi</span></div>
-        <div class="knob" id="k-mid-b"><i></i><span>Mid</span></div>
-        <div class="knob" id="k-low-b"><i></i><span>Low</span></div>
-        <div class="knob filter" id="k-filter-b"><i></i><span>Filter</span></div>
+        <div class="knob trim" id="k-trim-b" title="Not supported by the engine yet"><span>Gain</span><i></i><input type="range" min="-1" max="1" step="0.01" value="0" disabled title="Not supported by the engine yet" aria-label="Channel B gain: not supported by the engine yet" /></div>
+        <div class="knob" id="k-high-b"><span>Hi</span><i></i><input type="range" id="in-high-b" min="-1" max="1" step="0.01" value="0" aria-label="Channel B Hi" /></div>
+        <div class="knob" id="k-mid-b"><span>Mid</span><i></i><input type="range" id="in-mid-b" min="-1" max="1" step="0.01" value="0" aria-label="Channel B Mid" /></div>
+        <div class="knob" id="k-low-b"><span>Low</span><i></i><input type="range" id="in-low-b" min="-1" max="1" step="0.01" value="0" aria-label="Channel B Low" /></div>
+        <div class="knob filter" id="k-filter-b"><span>Filter</span><i></i><input type="range" id="in-filter-b" min="-1" max="1" step="0.01" value="0" aria-label="Channel B Filter" /></div>
         </div>
-        <div class="vfader" id="vf-b" aria-label="Channel B fader"><i></i></div>
         <div class="meter" id="meter-b" aria-label="Channel B level"><i class="fill"></i><i class="hold"></i></div>
+        <div class="vfader" id="vf-b"><i></i><input type="range" id="fader-b" min="0" max="1" step="0.01" value="1" aria-label="Channel B fader" /></div>
       </div>
+      <div class="xfader" id="xf"><span>A</span><div class="xf-slot"><i></i><input type="range" id="xfader" min="0" max="1" step="0.01" value="0.5" aria-label="Crossfader" title="Crossfader: sets both channel levels, equal power" /></div><span>B</span></div>
     </section>
 
     <!-- ============ deck B ============ -->
@@ -112,107 +132,145 @@
           <div class="badges">
             <span class="badge" id="master-b">Master</span>
             <span class="badge" id="keylock-b">Key lock</span>
+            <span class="badge manual-badge" id="ctl-b" hidden title="A hand is on this deck: the AI is held. Resume AI hands it back.">Manual</span>
           </div>
         </div>
       </div>
+      <!-- Shown instead of the numbers while the deck has no track. -->
+      <p class="deck-empty-msg">Drag a track here, or let the AI pick one.</p>
       <div class="nums">
-        <div><span class="num" id="bpm-b">--</span><span class="cap">BPM <b class="tempo" id="tempo-b"></b></span></div>
+        <div><span class="num" id="bpm-b">--</span><span class="cap">BPM <b class="tempo" id="tempo-b"></b></span><span class="drift" id="s-drift-b"></span></div>
         <div><span class="num" id="key-b">--</span><span class="cap">Key</span></div>
+        <div><span class="num" id="time-b">-:--</span><span class="cap">Elapsed</span></div>
         <div><span class="num" id="left-b">-:--</span><span class="cap">Left</span></div>
       </div>
+      <!-- Phrase and energy read like BPM and key: a number over its label. -->
       <div class="deck-foot">
+        <!-- Bottom left, as on a CDJ. Either one takes the deck over. -->
+        <div class="transport" role="group" aria-label="Deck B transport">
+          <button class="btn cue" id="cuept-b">Cue</button>
+          <button class="btn play" id="play-b">Play</button>
+        </div>
         <div class="phrase" id="phrase-b" aria-label="Bar in the 8-bar phrase">
-          <span class="num" id="bar-b">-/8</span>
+          <div class="readout"><span class="num" id="bar-b">-/8</span><span class="cap">Bar</span></div>
           <div class="cells"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
         </div>
-        <div class="energy" id="energy-b" aria-label="Energy"></div>
+        <div class="energy" id="energy-b" aria-label="Energy">
+          <div class="readout"><span class="num" id="elvl-b">--</span><span class="cap">Energy</span></div>
+          <div class="cells"></div>
+        </div>
       </div>
-      <div class="takeover-ctl" id="ctl-b" hidden>
-        <button class="btn" id="play-b">Play</button>
-        <button class="btn" id="cuept-b">Cue</button>
-        <label class="fader">Level <input type="range" id="fader-b" min="0" max="1" step="0.01" value="1" /></label>
+      <!-- A drop on a playing deck asks here before it replaces the music. -->
+      <div class="load-ask" hidden>
+        <span></span>
+        <button class="btn small yes">Replace</button>
+        <button class="btn small no">Keep</button>
       </div>
     </section>
 
-    <!-- ============ PANIC: the biggest thing on the screen ============ -->
+    <!-- ============ PANIC: the biggest thing on the screen ============
+         PANIC keeps the music and stops the AI (/panic/hold). Cut and Stop
+         take the sound away (/panic/cut, /panic/stop), so they sit apart. -->
     <div id="panic-col">
-      <button class="panic" id="btn-panic">PANIC<small>Hold this track</small></button>
-      <div class="panic-small">
-        <button class="btn small" id="btn-cut">Cut</button>
-        <button class="btn small" id="btn-stop">Stop</button>
+      <button class="panic" id="btn-panic"
+        title="Keeps the track that is playing and cancels every AI move: queued commands, an armed mix, a blend in progress. The AI stays held until you press Resume AI.">PANIC<small>Hold this track</small></button>
+      <div class="panic-small" role="group" aria-label="Take the sound away">
+        <button class="btn small" id="btn-cut"
+          title="Mutes both decks at once and ends any blend, echo, reverb or riser. The decks keep running silently and the AI is not held.">Cut<small>Mute both</small></button>
+        <button class="btn small" id="btn-stop"
+          title="Stops both decks and rewinds them to the start. The tracks stay loaded, queued moves are cleared, and the AI is held until you press Resume AI.">Stop<small>Rewind, hold AI</small></button>
       </div>
     </div>
 
-    <!-- ============ the AI's next move ============ -->
-    <section id="center">
-      <div id="timeline">
-        <div id="held" class="held" hidden>
-          <span id="held-text">AI held</span>
-          <button class="btn" id="btn-resume-auto">Resume AI</button>
-        </div>
-        <div class="next">
-          <span class="next-cap">Next</span>
-          <span class="next-title" id="next-title">Picking the next track</span>
-          <span class="next-meta" id="next-meta"></span>
-        </div>
-        <div class="when">
-          <span class="count" id="count">--:--</span>
-          <div class="when-side">
+    <!-- ============ Upcoming: one panel, read left to right ============
+         The AI's next move and its plan, then the queue you control, then the
+         library to find a track in. Talking to the AI sits under the first
+         two, where the plan it changes is. -->
+    <section id="next-panel" aria-labelledby="next-h">
+      <div class="np-ai">
+        <div id="timeline">
+          <div id="held" class="held" hidden>
+            <span id="held-text">AI held</span>
+            <button class="btn" id="btn-resume-auto">Resume AI</button>
+          </div>
+          <div class="next">
+            <h2 class="next-cap" id="next-h">Upcoming</h2>
+            <span class="next-title" id="next-title">Picking the next track</span>
+            <span class="next-meta" id="next-meta"></span>
+          </div>
+          <!-- One line of status. The countdown shows only while a mix is armed
+               or running: before that it was the live deck's Left, twice. -->
+          <div class="when">
+            <span class="count" id="count">--:--</span>
             <span class="technique" id="technique"></span>
             <span class="when-sub" id="when-sub"></span>
           </div>
+          <div class="ribbon" id="ribbon">
+            <div class="lane out" id="lane-out"></div>
+            <div class="lane in" id="lane-in"></div>
+            <div class="ticks" id="ticks"></div>
+          </div>
         </div>
-        <div class="ribbon" id="ribbon">
-          <div class="lane out" id="lane-out"></div>
-          <div class="lane in" id="lane-in"></div>
-          <div class="ticks" id="ticks"></div>
+        <div class="np-plan">
+          <span class="cap">AI plan</span>
+          <ol id="plan-list" class="plan"></ol>
         </div>
       </div>
 
-      <div id="overrides">
-        <button class="btn big" id="btn-lock" aria-pressed="false">Lock track</button>
-        <button class="btn big" id="btn-skip">Skip next</button>
-        <button class="btn big" id="btn-redo">Redo mix</button>
-        <button class="btn big deck-a" id="take-a" aria-pressed="false">Take over A</button>
-        <button class="btn big deck-b" id="take-b" aria-pressed="false">Take over B</button>
+      <div class="np-queue">
+        <span class="cap">Up next</span>
+        <ol id="queue-list" class="rows"></ol>
+      </div>
+
+      <div class="np-find">
+        <input id="lib-filter" type="search" placeholder="Find a track" aria-label="Find a track in the library" autocomplete="off" />
+        <div class="lib-cols" aria-hidden="true"><span>Track</span><span>BPM</span><span>Key</span><span></span></div>
+        <ol id="lib-rows" class="rows"></ol>
+      </div>
+
+      <!-- Talk to the AI. Its reply goes to the status strip, not a chat log. -->
+      <div class="np-talk">
+        <div class="chips">
+          <!-- Answered without the model (ui_server._quick and the `go` override). -->
+          <button class="chip">Raise energy</button>
+          <button class="chip">Bring it down</button>
+          <button class="chip">Vocal next</button>
+          <button class="chip" data-cmd="go">Mix now</button>
+        </div>
+        <form id="cmd-form">
+          <input id="cmd" autocomplete="off" placeholder="Tell the AI" aria-label="Tell the AI what you want" />
+          <button class="btn" type="submit">Send</button>
+        </form>
       </div>
     </section>
 
-    <!-- ============ the library, always on screen ============ -->
-    <aside id="library">
-      <div class="lib-next">
-        <span class="cap">Up next</span>
-        <ol id="queue-list" class="rows"></ol>
-        <span class="cap">AI plan</span>
-        <ol id="plan-list" class="plan"></ol>
+    <!-- Taking a deck by hand comes first and loudest; steering the AI's
+         choices sits after it, quieter. -->
+    <div id="overrides">
+      <div class="takeovers" role="group" aria-label="Take a deck by hand">
+        <button class="btn big deck-a" id="take-a" aria-pressed="false">Take over A</button>
+        <button class="btn big deck-b" id="take-b" aria-pressed="false">Take over B</button>
       </div>
-      <input id="lib-filter" type="search" placeholder="Find a track" autocomplete="off" />
-      <div class="lib-cols" aria-hidden="true"><span>Track</span><span>BPM</span><span>Key</span><span></span></div>
-      <ol id="lib-rows" class="rows"></ol>
-    </aside>
+      <div class="ai-moves" role="group" aria-label="Steer the AI">
+        <button class="btn" id="btn-lock" aria-pressed="false">Lock track</button>
+        <button class="btn" id="btn-skip">Skip next</button>
+        <button class="btn" id="btn-redo">Redo mix</button>
+      </div>
+    </div>
   </main>
 
-  <!-- Talk to the AI. Its reply is one line of status, not a chat log. -->
-  <footer id="command">
-    <div class="chips">
-      <!-- Answered without the model (ui_server._quick and the `go` override). -->
-      <button class="chip">Raise energy</button>
-      <button class="chip">Bring it down</button>
-      <button class="chip">Vocal next</button>
-      <button class="chip" data-cmd="go">Mix now</button>
-    </div>
-    <form id="cmd-form">
-      <input id="cmd" autocomplete="off" placeholder="Tell the AI what you want" />
-      <button class="btn" type="submit">Send</button>
-    </form>
-    <div class="statusline">
-      <span id="s-llm" class="llm">Model --</span>
-      <span id="status" aria-live="polite">Connecting</span>
-    </div>
+  <!-- The latest word from djai: one slim line, opened for the model name and
+       the whole message. A model that is down shows either way. -->
+  <footer id="statusbar">
+    <span id="status" aria-live="polite">Connecting</span>
+    <span id="s-llm" class="llm">Model --</span>
+    <span id="s-tempo" class="tempo-mode">Tempo --</span>
+    <button class="statusbar-toggle" id="status-toggle" type="button" aria-expanded="false" aria-controls="statusbar">More</button>
   </footer>
 </div>
 
 <script src="/static/wavemath.js"></script>
+<script src="/static/dragmath.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

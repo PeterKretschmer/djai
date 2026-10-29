@@ -186,6 +186,44 @@ def phrase_entry_frame(analysis: TrackAnalysis) -> int:
     return max(0, int(round(frame_at_bar(analysis, line))))
 
 
+def phrase_phase(analysis: TrackAnalysis, bar: float) -> int:
+    """Bar (0-7) of the :data:`ENTRY_PHRASE_BARS` grid this track's phrases start
+    on at ``bar``: where the last section starting at or before it began.
+
+    Round 4: the grid counted from the first downbeat is the track's phrase
+    grid only where its sections start on it. Body Talk's breakdown starts on
+    bar 4, so its phrases there run four bars off that count; There She Goes
+    starts sections on 4, 12, 32 and 45, so only the section in force says
+    which grid a placement is on -- when the next one agrees. 0 otherwise.
+    """
+    starts = sorted(float(s["start_bar"]) for s in getattr(analysis, "sections", None) or [])
+    before = [s for s in starts if s <= bar + 1e-6]
+    if not before:
+        return 0
+    phase = int(round(before[-1])) % ENTRY_PHRASE_BARS
+    after = [s for s in starts if s > bar + 1e-6]
+    # Only when the next section starts on the same grid: Without You's
+    # breakdown starts on 52 and its drop on 86, and boundaries that disagree
+    # say nothing about which grid bar 80 is on.
+    if after and int(round(after[0])) % ENTRY_PHRASE_BARS != phase:
+        return 0
+    return phase
+
+
+def phrase_offset_bars(a: TrackAnalysis, start_frame: float, b: TrackAnalysis,
+                       entry_frame_b: float) -> int:
+    """Whole bars to move deck B's entry so the two decks' phrases line up, -3..4.
+
+    0 when they already do, or when either point is off a bar line (a cue
+    between bar lines is not on a phrase grid to match).
+    """
+    sa, eb = bar_at_frame(a, start_frame), bar_at_frame(b, entry_frame_b)
+    if abs(sa - round(sa)) > 0.05 or abs(eb - round(eb)) > 0.05:
+        return 0
+    off = ((round(sa) - phrase_phase(a, sa)) - (round(eb) - phrase_phase(b, eb))) % ENTRY_PHRASE_BARS
+    return int(off - ENTRY_PHRASE_BARS if off > ENTRY_PHRASE_BARS // 2 else off)
+
+
 #: Outro-over-intro placement is only used when deck A's outro starts at least
 #: this far into the track, the same bar the supervisor holds every automatic
 #: transition to. An "outro" found early is a mislabel, not an ending.

@@ -1,4 +1,4 @@
-"""Import beat grids, cues and playlists from Rekordbox and Serato.
+"""Import beat grids, keys, cues and playlists from Rekordbox and Serato.
 
 THREADING CONTEXT: main thread (the ``import`` subcommand). Reads XML, crate
 files and audio-file tags, and writes the analysis cache. Never runs during
@@ -16,6 +16,10 @@ What an import does to the cache:
   ``analyze --force`` lays everything else over it and never replaces it.
   It is ground truth: its ``grid_confidence`` is
   :data:`djai.analysis.IMPORTED_GRID_CONFIDENCE`, kept through re-analysis.
+* An imported key replaces the analysed one and is marked ``key_imported``,
+  which re-analysis carries forward the same way. Rekordbox's XML has it as
+  the ``Tonality`` attribute; Serato writes it to the file's ID3 ``TKEY``
+  frame. Either may be Camelot, Open Key or a key name: :func:`to_camelot`.
 * Imported hot cues replace any cue at the same index; other cues are kept.
 * Playlists are written to ``<cache>/library/playlists.json``, a subfolder so
   neither the crate loader nor ``clean`` mistakes it for a track entry.
@@ -35,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from djai import analysis as an
+from djai import config
 
 #: Where imported playlists are kept, relative to the cache folder.
 PLAYLISTS_FILE = Path("library") / "playlists.json"
@@ -56,6 +61,8 @@ class ImportedTrack:
     first_downbeat_s: float | None = None
     #: The source's grid changed tempo; only its first tempo is used.
     variable_tempo: bool = False
+    #: The source's key, as Camelot ("8A"); None when it had none it could say.
+    key: str | None = None
     #: ``(index, seconds, label)``, index 1-based.
     hot_cues: list[tuple[int, float, str]] = field(default_factory=list)
     memory_cues_skipped: int = 0
@@ -70,6 +77,7 @@ class FileSummary:
     status: str  # imported | updated | missing | not analysed | failed
     bpm: float | None = None
     first_downbeat_s: float | None = None
+    key: str | None = None
     cues: int = 0
     memory_cues_skipped: int = 0
     playlists: list[str] = field(default_factory=list)
@@ -83,8 +91,9 @@ class FileSummary:
         )
         extra = f" [{'; '.join(self.notes)}]" if self.notes else ""
         lists = f" in {', '.join(self.playlists)}" if self.playlists else ""
+        key = f" | key {self.key}" if self.key else ""
         return (
-            f"{self.status:12s} {Path(self.path).name} | {grid} | {self.cues} cue(s)"
+            f"{self.status:12s} {Path(self.path).name} | {grid}{key} | {self.cues} cue(s)"
             f"{f', {self.memory_cues_skipped} memory cue(s) skipped' if self.memory_cues_skipped else ''}"
             f"{lists}{extra}"
         )
@@ -114,6 +123,48 @@ def rekordbox_location(location: str) -> Path:
     return Path(path)
 
 
+# --- keys --------------------------------------------------------------------
+
+_NOTE_PC = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_KEY_NAMES = {
+    **{cam: f"{name} major" for name, cam in an._CAMELOT_MAJOR.items()},
+    **{cam: f"{name} minor" for name, cam in an._CAMELOT_MINOR.items()},
+}
+
+
+def to_camelot(text: str | None) -> str | None:
+    """A key as another program wrote it, as Camelot ("8A"); None if unreadable.
+
+    Accepts Camelot ("8A", "08A"), Open Key ("1d" is C major, "1m" A minor)
+    and key names ("Am", "F#m", "Ebmin", "C", "B major"). A trailing cents
+    offset ("Am+12") is dropped. A name with no mode is major, which is how
+    rekordbox and Serato write a major key. The order of the attempts follows
+    Mixxx's key-text parser (mixxx src/track/keyutils.cpp::guessKeyFromText),
+    except that a bare lowercase letter is not taken to mean minor: taggers
+    write it loosely. Written for djai; no Mixxx code is used.
+    """
+    s = re.sub(r"\s*[+-]\d+\s*$", "", (text or "").strip())
+    m = re.fullmatch(r"0?(\d{1,2})\s*([AaBb])", s)
+    if m and 1 <= int(m.group(1)) <= 12:
+        return f"{int(m.group(1))}{m.group(2).upper()}"
+    m = re.fullmatch(r"(\d{1,2})\s*([dDmM])", s)
+    if m and 1 <= int(m.group(1)) <= 12:
+        # Open Key counts round the same circle of fifths, five steps on.
+        return f"{(int(m.group(1)) + 6) % 12 + 1}{'B' if m.group(2).lower() == 'd' else 'A'}"
+    m = re.fullmatch(r"([A-Ga-g])\s*([#\u266fb\u266d]?)\s*(m|min|minor|maj|major)?", s, re.I)
+    if not m:
+        return None
+    shift = {"#": 1, "\u266f": 1, "b": -1, "\u266d": -1}.get(m.group(2), 0)
+    minor = (m.group(3) or "").lower() in ("m", "min", "minor")
+    table = an._CAMELOT_MINOR if minor else an._CAMELOT_MAJOR
+    return table[an._PITCH_NAMES[(_NOTE_PC[m.group(1).upper()] + shift) % 12]]
+
+
+def key_name(camelot: str) -> str:
+    """"8A" -> "A minor": the name djai shows beside a Camelot key."""
+    return _KEY_NAMES.get(camelot, "unknown")
+
+
 # --- Rekordbox ------------------------------------------------------------------
 
 
@@ -133,12 +184,18 @@ def parse_rekordbox_xml(xml_path: Path) -> list[ImportedTrack]:
             path=rekordbox_location(location),
             title=node.get("Name", ""),
             artist=node.get("Artist", ""),
+            key=to_camelot(node.get("Tonality")),
         )
+        # rekordbox times an MP3 against a different decoder delay than
+        # djai's: its grids measured REKORDBOX_MP3_OFFSET_MS late in djai's
+        # audio, so its times are moved by that much before use.
+        shift = (config.REKORDBOX_MP3_OFFSET_MS / 1000.0
+                 if track.path.suffix.lower() == ".mp3" else 0.0)
         tempos = node.findall("TEMPO")
         if tempos:
             first = tempos[0]
             bpm = float(first.get("Bpm", "0") or 0)
-            start = float(first.get("Inizio", "0") or 0)
+            start = float(first.get("Inizio", "0") or 0) + shift
             # Battito is the beat number of this marker within its bar; 1 is a
             # downbeat. The next downbeat is (5 - Battito) % 4 beats later.
             beat_in_bar = int(float(first.get("Battito", "1") or 1))
@@ -158,7 +215,8 @@ def parse_rekordbox_xml(xml_path: Path) -> list[ImportedTrack]:
                 track.memory_cues_skipped += 1
                 continue
             name = mark.get("Name", "") or ("loop" if kind == _RB_LOOP else f"cue {num + 1}")
-            track.hot_cues.append((num + 1, float(mark.get("Start", "0") or 0), _label(name)))
+            start_s = max(0.0, float(mark.get("Start", "0") or 0) + shift)
+            track.hot_cues.append((num + 1, start_s, _label(name)))
         tid = node.get("TrackID", "")
         if tid:
             by_id[tid] = track
@@ -225,16 +283,15 @@ def _tlv(data: bytes):
         i += 8 + length
 
 
-def read_id3_geob(audio_path: Path) -> dict[str, bytes]:
-    """Every GEOB frame in a file's ID3v2 tag, by description. Empty if none."""
+def _id3_frames(audio_path: Path):
+    """``(frame id, payload)`` for every frame in a file's ID3v2 tag."""
     with Path(audio_path).open("rb") as fh:
         header = fh.read(10)
         if len(header) < 10 or header[:3] != b"ID3":
-            return {}
+            return
         major = header[3]
         size = _syncsafe(header[6:10])
         body = fh.read(size)
-    frames: dict[str, bytes] = {}
     i = 0
     while i + 10 <= len(body):
         frame_id = body[i:i + 4]
@@ -244,6 +301,22 @@ def read_id3_geob(audio_path: Path) -> dict[str, bytes]:
         frame_size = _syncsafe(raw_size) if major >= 4 else struct.unpack(">I", raw_size)[0]
         payload = body[i + 10:i + 10 + frame_size]
         i += 10 + frame_size
+        yield frame_id, payload
+
+
+def read_id3_text(audio_path: Path, frame: bytes) -> str | None:
+    """The text of one ID3v2 text frame (``b"TKEY"``), or None."""
+    for frame_id, payload in _id3_frames(audio_path):
+        if frame_id == frame and payload:
+            codec = {0: "latin-1", 1: "utf-16", 2: "utf-16-be", 3: "utf-8"}.get(payload[0], "latin-1")
+            return payload[1:].decode(codec, "replace").split("\x00")[0].strip() or None
+    return None
+
+
+def read_id3_geob(audio_path: Path) -> dict[str, bytes]:
+    """Every GEOB frame in a file's ID3v2 tag, by description. Empty if none."""
+    frames: dict[str, bytes] = {}
+    for frame_id, payload in _id3_frames(audio_path):
         if frame_id != b"GEOB" or not payload:
             continue
         encoding = payload[0]
@@ -352,6 +425,8 @@ def parse_serato(serato_path: Path, root: Path | None = None) -> list[ImportedTr
             track.bpm, track.first_downbeat_s, track.variable_tempo = bpm, first, variable
         if "Serato Markers2" in frames:
             track.hot_cues = parse_serato_markers2(frames["Serato Markers2"])
+        # Serato writes its key analysis to the standard key frame.
+        track.key = to_camelot(read_id3_text(track.path, b"TKEY"))
     return list(tracks.values())
 
 
@@ -406,6 +481,9 @@ def apply_import(
                     by_index[index] = an.make_hot_cue(index, seconds, label)
                 ta.hot_cues = [by_index[i] for i in sorted(by_index)]
             summary.cues = len(track.hot_cues)
+            if track.key:
+                ta.camelot, ta.key_name, ta.key_imported = track.key, key_name(track.key), True
+                summary.key = track.key
             if not has_grid:
                 summary.notes.append("no grid in source: analysed grid kept")
             else:
@@ -423,6 +501,121 @@ def apply_import(
     if playlists:
         write_playlists(playlists, cache_dir)
     return summaries
+
+
+# --- scoring analysis against a reference -------------------------------------------
+
+#: BPM within this many beats per minute of the reference is right.
+SCORE_BPM_TOLERANCE: float = 0.1
+#: A downbeat within this many milliseconds of the reference is right.
+SCORE_DOWNBEAT_MS: float = 20.0
+#: Tempo readings at a simple ratio of the reference, each counted as its own
+#: kind of error rather than as a plain miss. Mixxx offers exactly these as
+#: hand corrections (mixxx src/track/beats.h::Beats::BpmScale), because they
+#: are the mistakes beat trackers make. Double and half are the octave errors.
+BPM_RATIOS: tuple[tuple[str, float], ...] = (
+    ("double", 2.0), ("half", 0.5), ("3:2", 1.5), ("2:3", 2.0 / 3.0),
+    ("4:3", 4.0 / 3.0), ("3:4", 0.75),
+)
+
+
+def bpm_error_kind(bpm: float, reference: float) -> str:
+    """"ok", one of :data:`BPM_RATIOS`' names, or "miss"."""
+    if abs(bpm - reference) <= SCORE_BPM_TOLERANCE:
+        return "ok"
+    for name, factor in BPM_RATIOS:
+        if abs(bpm - reference * factor) <= SCORE_BPM_TOLERANCE * factor:
+            return name
+    return "miss"
+
+
+def score_reference(
+    tracks: list[ImportedTrack],
+    cache_dir: Path,
+    relocate_rules: list[tuple[str, str]] | None = None,
+) -> list[dict]:
+    """djai's key, BPM and first downbeat against another program's, per track.
+
+    Read-only: nothing is written to the cache. A track gives one row with
+    whatever it can be scored on; a value the cache already took from this
+    reference (an imported key or grid) is skipped, since it would only be
+    compared with itself -- score before importing.
+
+    Row keys: ``title``, ``status`` (scored | missing | not analysed),
+    ``key_ref``/``key``/``key_exact``/``key_compatible``,
+    ``bpm_ref``/``bpm``/``bpm_kind``, ``downbeat_ms``/``downbeat_ok``, and
+    ``skipped`` (what was left out and why).
+    """
+    import numpy as np
+
+    from djai.transition import camelot_compatible
+
+    rows = []
+    for track in tracks:
+        path = relocate(track.path, relocate_rules or [])
+        row: dict = {"title": track.title or path.stem, "status": "missing", "skipped": []}
+        rows.append(row)
+        if not path.exists():
+            continue
+        ta = an.load_cached(an.track_hash(path), cache_dir)
+        if ta is None:
+            row["status"] = "not analysed"
+            continue
+        row["status"] = "scored"
+        if track.key:
+            if ta.key_imported:
+                row["skipped"].append("key already imported")
+            else:
+                row.update(key_ref=track.key, key=ta.camelot,
+                           key_exact=ta.camelot == track.key,
+                           key_compatible=camelot_compatible(ta.camelot, track.key))
+        if track.bpm:
+            if ta.grid_manually_corrected:
+                row["skipped"].append("grid already imported or corrected")
+            else:
+                row.update(bpm_ref=round(track.bpm, 3), bpm=round(ta.bpm, 3),
+                           bpm_kind=bpm_error_kind(ta.bpm, track.bpm))
+                downbeats = np.asarray(ta.downbeats, dtype=float)
+                if track.first_downbeat_s is not None and downbeats.size:
+                    # Nearest of djai's downbeats: a track whose first bar
+                    # djai places later (a silent intro) is still in phase.
+                    k = int(np.argmin(np.abs(downbeats - track.first_downbeat_s)))
+                    signed = float(downbeats[k] - track.first_downbeat_s) * 1000.0
+                    row.update(downbeat_ms=round(abs(signed), 1), downbeat_signed_ms=round(signed, 1),
+                               downbeat_ok=abs(signed) <= SCORE_DOWNBEAT_MS)
+    return rows
+
+
+def score_totals(rows: list[dict]) -> dict:
+    """Overall accuracy: ``{measure: (right, scored)}`` plus BPM error kinds."""
+    def count(key):
+        values = [r[key] for r in rows if key in r]
+        return sum(1 for v in values if v), len(values)
+
+    kinds: dict[str, int] = {}
+    for r in rows:
+        if "bpm_kind" in r:
+            kinds[r["bpm_kind"]] = kinds.get(r["bpm_kind"], 0) + 1
+    bpm_n = sum(kinds.values())
+    # A constant offset between the two programs (a decoder's delay) is not an
+    # analysis error: report it, and the accuracy once it is taken out. Only
+    # tracks within a beat's worth (100 ms) set the offset.
+    near = sorted(r["downbeat_signed_ms"] for r in rows
+                  if "downbeat_signed_ms" in r and abs(r["downbeat_signed_ms"]) < 100.0)
+    offset = near[len(near) // 2] if near else 0.0
+    steady = [r for r in rows if "downbeat_signed_ms" in r]
+    return {
+        "downbeat_offset_ms": round(offset, 1),
+        "downbeat_after_offset": (
+            sum(1 for r in steady if abs(r["downbeat_signed_ms"] - offset) <= SCORE_DOWNBEAT_MS),
+            len(steady)),
+        "key_exact": count("key_exact"),
+        "key_compatible": count("key_compatible"),
+        "bpm": (kinds.get("ok", 0), bpm_n),
+        "bpm_octave": (kinds.get("double", 0) + kinds.get("half", 0), bpm_n),
+        "bpm_kinds": kinds,
+        "downbeat": count("downbeat_ok"),
+    }
 
 
 def write_playlists(playlists: dict[str, list[str]], cache_dir: Path) -> Path:

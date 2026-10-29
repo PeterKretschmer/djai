@@ -653,6 +653,14 @@ class Deck:
         # pitch is inaudible as a click. Everything else is ramped per block.
         self.rate: float = 1.0
         self.gain = _Smoothed(0.0)
+        #: Input trim, linear, on top of the loudness normalisation (round 11):
+        #: a hand-over matches the incoming drop to the outgoing one and eases
+        #: back. Moved per block by :meth:`set_trim`'s ramp, applied as one scalar.
+        self.trim: float = 1.0
+        self._trim_from = 1.0
+        self._trim_to = 1.0
+        self._trim_len = 0
+        self._trim_left = 0
         self.eq_low = _Smoothed(1.0)
         self.eq_mid = _Smoothed(1.0)
         self.eq_high = _Smoothed(1.0)
@@ -785,6 +793,11 @@ class Deck:
 
     def attach(self, track: LoadedTrack | None, start_frame: int = 0) -> None:
         """Publish a preloaded track to this deck. The decode already happened."""
+        previous = self.track
+        if previous is None or track is None or previous.analysis is not track.analysis:
+            # A new record starts at its own level: no trim carried over.
+            self.trim = self._trim_from = self._trim_to = 1.0
+            self._trim_len = self._trim_left = 0
         self.track = track
         exit_copy = self.ramp_exit
         if exit_copy is not None and (track is None or exit_copy.analysis is not track.analysis):
@@ -864,6 +877,16 @@ class Deck:
         if beat < 0 or beat >= rms.size:
             return 0.0
         return float(rms[beat])
+
+    def set_trim(self, trim: float, frames: int = 0) -> None:
+        """Trim to ``trim`` (linear) over ``frames``, at once when 0. AUDIO THREAD (a command)."""
+        frames = max(0, int(frames))
+        if frames == 0:
+            self.trim = self._trim_from = self._trim_to = float(trim)
+            self._trim_len = self._trim_left = 0
+        else:
+            self._trim_from, self._trim_to = self.trim, float(trim)
+            self._trim_len = self._trim_left = frames
 
     def set_gain(self, g: float, immediate: bool = False) -> None:
         self.gain.jump(g) if immediate else self.gain.set(g)
@@ -1512,6 +1535,14 @@ class Deck:
 
         # The effect sends' tap: post-EQ and filter, pre-fader. One copy into a
         # preallocated buffer.
+        if self._trim_left > 0:
+            # A ramp of a few dB over 16 bars moves ~0.001 dB a block: one
+            # scalar per block, no per-sample ramp.
+            self._trim_left = max(0, self._trim_left - n)
+            k = self._trim_left / self._trim_len
+            self.trim = self._trim_to + (self._trim_from - self._trim_to) * k
+        if self.trim != 1.0:
+            np.multiply(out, DTYPE(self.trim), out=out)
         np.copyto(self._pre_gain[:n], out)
 
         # --- gain -------------------------------------------------------------

@@ -47,6 +47,13 @@ CALLBACK_MIN_MINUTES: float = 20.0
 CALLBACK_SIMILARITY: float = 0.9
 #: A pick is a risk when it sounds this unlike the track before it, or clashes.
 RISK_SIMILARITY: float = 0.5
+#: A slot starting this many minutes before an arc peak, or any time after it,
+#: is the peak's slot: the one that asks for an energy boost (to-do 5.1).
+PEAK_LEAD_MINUTES: float = 2.0
+#: Added to an in-tempo Camelot boost (+2 or +7, selector.energy_boost) in a
+#: peak's slot, so the beam takes the lift the plan asked for. Hand-set, on
+#: the scale of one selector term; no set has been measured for it.
+PEAK_BOOST_BONUS: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -123,6 +130,8 @@ class Slot:
     cued: bool = False
     callback: bool = False
     risk: bool = False
+    #: A Camelot energy-boost move (+2 or +7) asked for at an arc peak.
+    boost: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -132,7 +141,7 @@ class Slot:
             "intensity": round(self.intensity, 3), "tempo": self.tempo,
             "stretch_pct": round(self.stretch_pct, 2),
             "ride_pct": round(self.ride_pct, 2), "cued": self.cued,
-            "callback": self.callback, "risk": self.risk,
+            "callback": self.callback, "risk": self.risk, "boost": self.boost,
         }
 
 
@@ -172,7 +181,7 @@ class Plan:
         rows = []
         for i, s in enumerate(self.mid):
             flags = "".join((" CUED" if s.cued else "", " callback" if s.callback else "",
-                             " risk" if s.risk else "",
+                             " risk" if s.risk else "", " boost" if s.boost else "",
                              " TEMPO BRIDGE" if s.tempo == "tempo_bridge" else ""))
             rows.append(f"  {s.start_min:5.1f}m  {s.track.title} ({s.track.bpm:.0f}, "
                         f"{s.tempo}, int {s.intensity:.2f} -> {s.target:.2f}){flags}")
@@ -182,6 +191,12 @@ class Plan:
 
 def _cap_path(from_bpm: float, track: TrackAnalysis):
     return selector.tempo_path(from_bpm, track.bpm, travel=True)
+
+
+def arc_peaks(persona: Persona) -> list[float]:
+    """Where the arc peaks, as fractions of the set: points higher than both neighbours."""
+    pts = persona.arc
+    return [x for (_, y0), (x, y), (_, y1) in zip(pts, pts[1:], pts[2:]) if y > y0 and y > y1]
 
 
 def plan_set(
@@ -241,23 +256,32 @@ def plan_set(
     now_min = elapsed_min + (minutes_of(current) / 2.0 if current else 0.0)
 
     last_fixed = max(fixed) if fixed else -1
+    # Arc peaks still ahead, in set minutes: each asks for one energy boost.
+    peaks = [f * minutes for f in arc_peaks(persona) if f * minutes >= now_min]
 
     def finished(minute: float, n_slots: int) -> bool:
         return minute >= minutes and n_slots > last_fixed
 
     # Beam state: (score, slots, tip track, tip bpm, minute, used ids, risks,
-    # minute of the last callback)
-    beam = [(0.0, [], current, start_bpm, now_min, set(played_ids) | cued_ids, 0, -1e9)]
+    # minute of the last callback, peaks already given their boost)
+    beam = [(0.0, [], current, start_bpm, now_min, set(played_ids) | cued_ids, 0, -1e9,
+             frozenset())]
     for _ in range(200):
         extended, grew = [], False
         for state in beam:
-            score, slots, tip, tip_bpm, minute, used, risks, last_cb = state
+            score, slots, tip, tip_bpm, minute, used, risks, last_cb, boosted = state
             if finished(minute, len(slots)):
                 extended.append(state)
                 continue
             k = len(slots)
             target = target_at(persona, minute / minutes if minutes > 0 else 1.0)
             options = []
+            # The first slot at an arc peak asks once, through the selector's
+            # own boost mode, for a +2/+7 lift that needs no tempo ride.
+            peak = next((i for i, at in enumerate(peaks)
+                         if i not in boosted and minute >= at - PEAK_LEAD_MINUTES), None)
+            if peak is not None:
+                boosted = boosted | {peak}
             if k in fixed:
                 track = fixed[k]["_track"]
                 path = _cap_path(tip_bpm, track) if tip_bpm else selector.TempoPath("direct")
@@ -271,6 +295,8 @@ def plan_set(
                     cache_dir=cache_dir, weights=weights, playing_bpm=tip_bpm or None,
                     travel=True,
                 )
+                if peak is not None and tip is not None:
+                    ranked = selector.apply_harmonic(ranked, tip.camelot, "boost")
                 # Hand the GIL over between rankings. A plan is ~140 of them,
                 # ~220 ms of pure Python on a 105-track crate, and run as one
                 # burst at every cue it starved the audio callback into
@@ -317,6 +343,9 @@ def plan_set(
                 continue
             grew = True
             for track, path, tempo, sel_score, cued, cb, risky in options:
+                lift = (peak is not None and not cued and tip is not None
+                        and selector.energy_boost(tip.camelot, track.camelot)
+                        and path.blendable and not path.ride_percent)
                 inten = intensity_of(track, crate)
                 prev = [x.intensity for x in slots[-2:]]
                 flat = len(prev) == 2 and max(prev + [inten]) - min(prev + [inten]) < 0.05
@@ -325,6 +354,7 @@ def plan_set(
                     + persona.w_arc * (1.0 - abs(inten - target))
                     - (persona.w_contrast if flat else 0.0)
                     + (persona.w_callback if cb else 0.0)
+                    + (PEAK_BOOST_BONUS if lift else 0.0)
                 )
                 played_bpm = track.bpm * (path.rate_b or 1.0) if path.blendable else track.bpm
                 slot = Slot(
@@ -332,12 +362,12 @@ def plan_set(
                     tempo=tempo,
                     stretch_pct=((path.rate_b or 1.0) - 1.0) * 100.0 if path.blendable else 0.0,
                     ride_pct=path.ride_percent * 100.0 if path.blendable else 0.0,
-                    cued=cued, callback=cb, risk=risky,
+                    cued=cued, callback=cb, risk=risky, boost=lift,
                 )
                 extended.append((
                     score + s_score, slots + [slot], track, played_bpm,
                     minute + minutes_of(track), used | {track.track_id},
-                    risks + (1 if risky else 0), minute if cb else last_cb,
+                    risks + (1 if risky else 0), minute if cb else last_cb, boosted,
                 ))
         # Ranked by score per slot, so a longer plan is not preferred for
         # being longer.

@@ -140,8 +140,15 @@ STYLES: tuple[str, ...] = (
     "reverb_out", "brake", "noise_riser", "filter_echo",
 )
 
-#: Loop lengths `loop_roll_out` halves through, in bars.
-LOOP_ROLL_BARS: tuple[float, ...] = (4.0, 2.0, 1.0, 0.5)
+#: Loop lengths `loop_roll_out` halves through, in bars. Round 2 (operator:
+#: "getting into the loop right away and not playing audio after the end of
+#: the loop and returning to the loop"): a 4-bar loop held for 2 bars never
+#: repeats -- the track just plays on -- and the 2-bar one then jumps back to
+#: audio already heard. From 1 bar down, every step repeats inside its own
+#: two bars, the first after one bar. TRANSITION_LOOP_ROLL_SHORT=0 restores
+#: 4, 2, 1, 1/2.
+LOOP_ROLL_BARS: tuple[float, ...] = (
+    (1.0, 0.5, 0.25, 0.125) if config.TRANSITION_LOOP_ROLL_SHORT else (4.0, 2.0, 1.0, 0.5))
 #: Bars spent at each length before halving.
 LOOP_ROLL_STEP_BARS: float = 2.0
 #: `beat_repeat_in` stutters the final bar at this division by default.
@@ -152,12 +159,43 @@ BEAT_REPEAT_BARS: float = 1.0
 BACKSPIN_BARS: float = 1.0
 #: How far the record is dragged backwards, as a rate multiplier at the end.
 BACKSPIN_END_RATE: float = -1.4
-#: Two drops together, before deck A leaves.
-DOUBLE_DROP_BARS: float = 12.0
+#: The spin-back (TRANSITION_BACKSPIN_FAST): this many beats (1.4 s at 128
+#: BPM), yanked to BACKSPIN_PEAK_RATE within its first BACKSPIN_YANK, then
+#: spinning down to BACKSPIN_COAST_RATE. Round 2 tuning from 1.5 beats at -1.4x.
+BACKSPIN_BEATS: float = 3.0
+BACKSPIN_PEAK_RATE: float = -3.0
+BACKSPIN_COAST_RATE: float = -0.6
+BACKSPIN_YANK: float = 0.2
+#: Round 5: deck B comes in this much more than a beat before a cut backspin ends.
+BACKSPIN_LEAD_S: float = 1.0
+#: Two drops together, before deck A leaves. 16 since round 2: a drop is a
+#: 16-bar section, and the old 12 bars had deck A fading out in the middle of
+#: its own drop (operator: "first track fades out before the drop").
+DOUBLE_DROP_BARS: float = 16.0 if config.TRANSITION_DOUBLE_DROP_WHOLE else 12.0
 #: Extra headroom while two full-energy drops play together. Summed, two
 #: mastered drops are ~6 dB hotter than one, and the limiter should be
 #: catching transients rather than holding down the whole passage.
-DOUBLE_DROP_HEADROOM: float = 0.62
+#:
+#: 0.69 since 2026-10-24 (to-do 4.3: "both decks at full level"), 0.62
+#: before; TRANSITION_DOUBLE_DROP_LOUDER=0 restores it. As loud as two drops
+#: can play without the limiter: Wild Ones -> Animals, drop on drop, limited
+#: 0 blocks at 0.62 and 0.7 each, 5 at 0.8, 121 at unity (renders/ab/4.3).
+#: Kept equal on both decks and under unity summed, the shape the high-energy
+#: tests pin.
+#:
+#: Round 2: 0.8 each with TRANSITION_DOUBLE_DROP_WHOLE (the operator heard
+#: deck A "lowered" under deck B at 0.69). Summed, that is over one deck at
+#: unity; on Wild Ones -> Animals it limits 5 blocks, the limiter catching
+#: peaks rather than holding the passage down, which the operator accepted.
+DOUBLE_DROP_HEADROOM: float = (0.8 if config.TRANSITION_DOUBLE_DROP_WHOLE
+                               else 0.69 if config.TRANSITION_DOUBLE_DROP_LOUDER else 0.62)
+#: Deck B's level through the shared drops with TRANSITION_DOUBLE_DROP_WHOLE,
+#: as a share of deck A's (0.8 x 0.8625 = 0.69), rising to full as A leaves.
+DOUBLE_DROP_B_SHARE: float = 0.8625
+
+#: Gestures heard on their own and then cut, deck B landing on its drop
+#: (round 3, TRANSITION_CUT_INTO_DROP).
+CUT_STYLES: frozenset[str] = frozenset({"loop_roll_out", "backspin"})
 
 #: Entry methods for the incoming deck.
 ENTRIES: tuple[str, ...] = ("mix_in", "cue_jump_in")
@@ -205,7 +243,9 @@ _DECK_A_COLS = [FROM_GAIN, FROM_LOW, FROM_MID, FROM_HIGH, ECHO_SEND, LOOP_BEATS,
                 RATE_A, FROM_FILTER, REVERB_SEND]
 
 #: Length of the two shorter styles, in bars.
-ECHO_OUT_BARS: float = 2.0
+#: echo_out: 4 bars since round 2 (operator: "echo out happens too fast", "isn't
+#: noticeable"); TRANSITION_ECHO_OUT_LONG=0 restores 2.
+ECHO_OUT_BARS: float = 4.0 if config.TRANSITION_ECHO_OUT_LONG else 2.0
 FILTER_SWEEP_BARS: float = 8.0
 #: How far `filter_sweep` turns deck A's knob toward high-pass. 0.9 of the way
 #: is a cutoff near 6 kHz: the track is thinned to its hats, not muted.
@@ -244,6 +284,19 @@ ECHO_RETURN: float = 0.8
 #: The echo keeps running until its repeats have decayed this far (-60 dB),
 #: including past the hand-over into the incoming track.
 ECHO_RING_OUT_DB: float = -60.0
+#: `echo_out`'s own delay and feedback (to-do 4.4): repeats on the beat, each
+#: 3.7 dB under the last, so they are still heard about two bars after the
+#: send closes. 0.65 is the feedback that gives a 4-bar tail at a one-beat
+#: delay (docs/mixxx-research.md, d).
+ECHO_OUT_DELAY_BEATS: float = 1.0
+#: Round 3: 0.6, from 0.65 -- "too much echo" on Low (a continuous vocal,
+#: whose repeats pile up), while Wild Ones "sounds good"; the 4-bar window
+#: is what made it noticeable there, and stays.
+ECHO_OUT_FEEDBACK: float = 0.6
+#: And the level its repeats come back at (every other echo: ECHO_RETURN).
+#: Round 2: up from 0.8, the operator could not hear the throw on Wild Ones;
+#: round 3: 0.9, for the same reason as the feedback.
+ECHO_OUT_RETURN: float = 0.9 if config.TRANSITION_ECHO_OUT_LONG else ECHO_RETURN
 
 
 # =============================================================================
@@ -491,9 +544,10 @@ def preset_params(style: str, transition_bars: float | None = None) -> Transitio
             filter_resonance=FILTER_SWEEP_RESONANCE, echo_bars=2,
             intensity=0.85, name="filter_echo",
         )
+    swap = bass_swap_bar(length) if config.TRANSITION_BASS_SWAP_ON_PHRASE else length * BASS_SWAP_AT
     return TransitionParams(
         length_bars=length, curve="equal_power",
-        low_swap_bar=int(length * BASS_SWAP_AT), low_swap_bars=1,
+        low_swap_bar=int(swap), low_swap_bars=1,
         intensity=0.5, name="bass_swap",
     )
 
@@ -542,12 +596,39 @@ def _segment(t: float, start: float, end: float) -> float:
     return _clamp01((t - start) / (end - start))
 
 
+def bass_swap_bar(length: float) -> float:
+    """Where the default `bass_swap` hands the low end over, in bars.
+
+    On the phrase line nearest the blend's midpoint, the later one on a tie:
+    8-bar lines in a blend of 16 bars or more, 4-bar lines in a shorter one.
+    The blend starts on deck A's phrase line and deck B enters on its own
+    (:func:`djai.phrase.phrase_entry_frame`), so the line is a phrase of both.
+    The midpoint of the default 24-bar blend is bar 12 -- the middle of an
+    8-bar phrase (PROGRESS.md, musical weaknesses: "bass swaps at exactly the
+    midpoint regardless of either track's phrases") -- so it moves to bar 16;
+    a 16- or 32-bar blend's midpoint is already on a line and stays.
+    Later, not earlier, on a tie: moved earlier, a swap has left the room
+    without bass before (see :func:`bass_handover`).
+    """
+    line = 8.0 if length >= 16 else 4.0
+    mid = length * BASS_SWAP_AT
+    lower = math.floor(mid / line) * line
+    upper = lower if lower == mid else lower + line
+    pick = upper if upper - mid <= mid - lower else lower
+    return pick if 0.0 < pick < length else mid
+
+
 def _row_bass_swap(t: float, row) -> None:
     g = gains_at(t * TRANSITION_BARS, TRANSITION_BARS)
     row[FROM_GAIN] = g.from_gain
     row[FROM_LOW] = g.from_low
     row[TO_GAIN] = g.to_gain
     row[TO_LOW] = g.to_low
+    if config.TRANSITION_BASS_SWAP_ON_PHRASE:
+        # Same equal-power faders; the low end changes hands on a phrase line.
+        swapped = t * TRANSITION_BARS >= bass_swap_bar(TRANSITION_BARS)
+        row[FROM_LOW] = 0.0 if swapped else 1.0
+        row[TO_LOW] = 1.0 if swapped else 0.0
 
 
 def _row_cut(t: float, row) -> None:
@@ -558,6 +639,27 @@ def _row_cut(t: float, row) -> None:
 
 def _row_echo_out(t: float, row) -> None:
     """Dry A falls, its echo send rises and then decays, B enters clean."""
+    if config.TRANSITION_ECHO_OUT_TAIL:
+        # The throw (to-do 4.4; PROGRESS.md: "at 2 bars, very short for the
+        # move"). Deck A plays into the echo and its fader and the send are
+        # both down by three quarters of the window, on smooth curves: the
+        # send is not ramped inside a block, and closing it over an eighth of
+        # the window stepped it a third per block when the play-now path
+        # squeezed the throw into one bar, and clicked (test_live_robustness,
+        # test_actions fuzz). The last quarter is tail alone. From there the
+        # repeats -- one beat apart, ECHO_OUT_FEEDBACK each --
+        # decay by themselves over the incoming track, ringing on past the
+        # hand-over: about four bars of echo in all. Mixxx lets a tail ring
+        # the same way, by turning the send down and leaving the delay line
+        # running (mixxx src/effects/backends/builtin/echoeffect.cpp,
+        # EchoEffect::processChannel); djai's own implementation.
+        row[FROM_GAIN] = math.cos(_HALF_PI * _segment(t, 0.0, 0.75))
+        row[ECHO_SEND] = (math.sin(_HALF_PI * _segment(t, 0.0, 0.25))
+                          * math.cos(_HALF_PI * _segment(t, 0.25, 0.75)))
+        row[TO_GAIN] = math.sin(_HALF_PI * _clamp01(t))
+        row[TO_LOW] = 1.0 if t >= 0.5 else 0.0
+        row[FROM_LOW] = 0.0 if t >= 0.5 else 1.0
+        return
     # Dry signal down over the first three quarters, so the tail is audible
     # against B rather than fighting A's own dry output.
     row[FROM_GAIN] = math.cos(_HALF_PI * _segment(t, 0.0, 0.75))
@@ -583,10 +685,40 @@ def _row_filter_sweep(t: float, row) -> None:
     row[FILTER_RES] = FILTER_SWEEP_RESONANCE
     # Level holds while the body thins, then closes out at the end.
     row[FROM_GAIN] = math.cos(_HALF_PI * _segment(t, 0.75, 1.0))
-    # B enters full-range from the start -- it is what carries the bottom end
-    # once A's low band is gone.
+    # B rises from the start -- it is what carries the bottom end once A's is
+    # gone.
     row[TO_GAIN] = math.sin(_HALF_PI * _segment(t, 0.0, 0.6))
-    row[TO_LOW] = 1.0
+    if not config.TRANSITION_FILTER_SWEEP_BASS_HOLD:
+        row[TO_LOW] = 1.0
+        return
+    # B's low band waits for A's high-pass to clear the bass range. B used to
+    # enter full-range on the first bar while A's cutoff was still near
+    # 20-100 Hz, and for those bars two basslines played (PROGRESS.md,
+    # musical weaknesses). B's bass comes in on the first bar line after the
+    # cutoff passes FLOOR_HP_HZ, the point where a high-pass has taken a
+    # deck's bass away. A's EQ stays untouched: the filter does that work.
+    row[TO_LOW] = 1.0 if t >= _filter_sweep_swap_t() else 0.0
+
+
+def _filter_sweep_swap_t() -> float:
+    """Where `filter_sweep` hands the bass over, as a fraction of its window.
+
+    The first bar line after deck A's swept high-pass reaches
+    :data:`FLOOR_HP_HZ` -- above that a high-pass has taken a deck's bass away
+    -- and never before :data:`FILTER_SWEEP_BASS_BAR`.
+    """
+    from djai.deck import FILTER_HP_MAX_HZ, FILTER_HP_OPEN_HZ
+
+    knob = math.log(FLOOR_HP_HZ / FILTER_HP_OPEN_HZ) / math.log(FILTER_HP_MAX_HZ / FILTER_HP_OPEN_HZ)
+    cleared = knob / FILTER_SWEEP_DEPTH * 0.9   # the sweep's knob is linear in t to 0.9
+    bar = max(math.ceil(cleared * FILTER_SWEEP_BARS), FILTER_SWEEP_BASS_BAR)
+    return bar / FILTER_SWEEP_BARS
+
+
+#: The earliest bar of `filter_sweep` deck B's bass may enter on: the
+#: half-phrase line. Round 2: at bar 3, the first bar the cutoff allowed, the
+#: operator heard B's bass "came in too early and masked the filter sweep".
+FILTER_SWEEP_BASS_BAR: int = 4
 
 
 def _low_handover(row, x: float) -> None:
@@ -598,6 +730,26 @@ def _low_handover(row, x: float) -> None:
     """
     row[FROM_LOW] = 1.0 - x
     row[TO_LOW] = x
+
+
+def _held_entry(row, t: float, start: float) -> None:
+    """Deck B kept out of deck A's gesture: silent, then low-passed, then open.
+
+    To-do 4.7 (PROGRESS.md, musical weaknesses: "Deck B rises across the
+    whole window, so its build is audible under deck A's gesture"). Silent
+    until ``start``, where A's gesture reaches its last stretch; from there B
+    rises under a low-pass that opens as it comes up, so what is heard of it
+    is a muffled arrival, and it is only full and open as the gesture ends.
+    Continuous, not a cut: every lane still moves at most a tenth per block.
+    """
+    x = _segment(t, start, 1.0)
+    row[TO_GAIN] = math.sin(_HALF_PI * x)
+    row[TO_FILTER] = -HELD_ENTRY_LOWPASS * (1.0 - x) if x > 0.0 else 0.0
+
+
+#: How far deck B's filter is turned toward low-pass as a held entry begins:
+#: a cutoff near 1 kHz, the track heard as through a wall.
+HELD_ENTRY_LOWPASS: float = 0.6
 
 
 def _row_loop_roll_out(t: float, row) -> None:
@@ -612,6 +764,22 @@ def _row_loop_roll_out(t: float, row) -> None:
     bar = t * total
     index = min(len(LOOP_ROLL_BARS) - 1, int(bar // LOOP_ROLL_STEP_BARS))
     row[LOOP_BEATS] = LOOP_ROLL_BARS[index] * 4.0
+    if config.TRANSITION_CUT_INTO_DROP:
+        # Round 3 (operator: "the roll out on the second track should be a
+        # direct cut to a high energy drop"): the roll plays alone at full,
+        # deck B silent, and build_envelope cuts it over on the release.
+        row[FROM_GAIN] = 1.0
+        row[TO_GAIN] = 0.0
+        row[TO_LOW] = 1.0   # silent until the cut; open so no band steps there
+        return
+    if config.TRANSITION_HOLD_INCOMING:
+        # B waits out the long loops and arrives under a low-pass while the
+        # short ones build; the roll stays whole until its last quarter and
+        # the bass changes hands over the final bar, on the release.
+        row[FROM_GAIN] = math.cos(_HALF_PI * _segment(t, 0.75, 1.0))
+        _held_entry(row, t, 0.5)
+        _low_handover(row, _segment(t, 1.0 - 1.0 / total, 1.0))
+        return
     # The roll stays up through the first half, then thins as B arrives. It is
     # never cut off: the last row hands over, and the deck's own gain ramp
     # carries the final step.
@@ -631,7 +799,12 @@ def _row_drop_swap(t: float, row) -> None:
     """
     row[FROM_HIGH] = 1.0 - _segment(t, 0.5, 1.0)
     row[FROM_GAIN] = math.cos(_HALF_PI * _segment(t, 0.75, 1.0))
-    row[TO_GAIN] = math.sin(_HALF_PI * _clamp01(t))
+    if config.TRANSITION_HOLD_INCOMING:
+        # B stays out of the run-up and comes up, muffled, over its last
+        # quarter, opening onto the drop.
+        _held_entry(row, t, 0.75)
+    else:
+        row[TO_GAIN] = math.sin(_HALF_PI * _clamp01(t))
     _low_handover(row, _segment(t, 0.75, 1.0))
 
 
@@ -648,7 +821,12 @@ def _row_beat_repeat_in(t: float, row) -> None:
         row[LOOP_BEATS] = 4.0 / BEAT_REPEAT_DIVISION
     x = _segment(t, start, 1.0)
     row[FROM_GAIN] = math.cos(_HALF_PI * x)
-    row[TO_GAIN] = math.sin(_HALF_PI * _clamp01(t))
+    if config.TRANSITION_HOLD_INCOMING:
+        # B is silent until the stutter and comes up through it, muffled,
+        # opening as the slices run out.
+        _held_entry(row, t, start)
+    else:
+        row[TO_GAIN] = math.sin(_HALF_PI * _clamp01(t))
     _low_handover(row, x)
 
 
@@ -659,6 +837,40 @@ def _row_backspin(t: float, row) -> None:
     assigns whatever the row says, and negative plays backwards.
     """
     total = SHORT_GESTURE_BARS
+    if config.TRANSITION_BACKSPIN_FAST:
+        # A hand on the platter, then the platter on its own. Over the last
+        # BACKSPIN_BEATS -- 1.4 s at 128 BPM -- the hand yanks the record from
+        # forward to BACKSPIN_PEAK_RATE backwards in the spin's first fifth
+        # (a quarter sine, so the yank is sharp but never a step), and then
+        # it spins down under friction to BACKSPIN_COAST_RATE as its level
+        # falls. Round 2 (operator: 0.7 s was "way too short", not
+        # convincing); the bar-long linear ramp before that was "seasick".
+        start = 1.0 - BACKSPIN_BEATS / (total * 4.0)
+        x = _segment(t, start, 1.0)
+        yank = BACKSPIN_YANK
+        if x < yank:
+            rate = 1.0 + (BACKSPIN_PEAK_RATE - 1.0) * math.sin(_HALF_PI * x / yank)
+        else:
+            rate = BACKSPIN_PEAK_RATE + (BACKSPIN_COAST_RATE - BACKSPIN_PEAK_RATE) * (x - yank) / (1.0 - yank)
+        row[RATE_A] = rate
+        if config.TRANSITION_CUT_INTO_DROP:
+            # Round 3 (operator: "spin doesn't work at all"): deck B rose
+            # across the window and was at 93-100% through the spin, burying
+            # it. Now the spin is heard alone, fading as it winds down, and
+            # build_envelope cuts deck B in on its drop as the record stops.
+            # (Held at full for its first half, a roll played on top of the
+            # spin clicked at full level in the action fuzz.)
+            row[FROM_GAIN] = (1.0 - x) ** 1.5
+            row[TO_GAIN] = 0.0
+            row[TO_LOW] = 1.0   # silent until the cut; open so no band steps there
+            return
+        row[FROM_GAIN] = (1.0 - x) ** 1.5
+        row[TO_GAIN] = math.sin(_HALF_PI * _clamp01(t))
+        # The bass changes hands in the spin's first 35%, as fast as the lanes
+        # may move (a tenth a block): across all of a spin this long, both
+        # basslines were up for a bar.
+        _low_handover(row, _segment(x, 0.0, 0.35))
+        return
     start = (total - BACKSPIN_BARS) / total
     x = _segment(t, start, 1.0)
     row[RATE_A] = 1.0 + (BACKSPIN_END_RATE - 1.0) * x
@@ -676,8 +888,15 @@ def _row_double_drop(t: float, row) -> None:
     riding the whole passage down.
     """
     head = DOUBLE_DROP_HEADROOM
-    row[FROM_GAIN] = head * (1.0 - _segment(t, 0.75, 1.0))
-    row[TO_GAIN] = head + (1.0 - head) * _segment(t, 0.75, 1.0)
+    # Deck A plays its whole drop phrase and goes over the last bar; it used to
+    # fade across the last quarter, from the middle of its drop. Deck B starts
+    # a little under deck A (round 2: deck A was the one heard as "lowered")
+    # and rises to full as A leaves.
+    whole = config.TRANSITION_DOUBLE_DROP_WHOLE
+    leave = 1.0 - 1.0 / DOUBLE_DROP_BARS if whole else 0.75
+    b_head = head * DOUBLE_DROP_B_SHARE if whole else head
+    row[FROM_GAIN] = head * (1.0 - _segment(t, leave, 1.0))
+    row[TO_GAIN] = b_head + (1.0 - b_head) * _segment(t, leave, 1.0)
     # Both basslines at once is the one thing that will not work, so A's low
     # goes immediately and B carries the bottom end.
     row[FROM_LOW] = 0.0
@@ -1006,6 +1225,37 @@ def floor_bars(env, bars: float, a_mixes=(), b_mixes=(), a_bass=None, b_bass=Non
     return out
 
 
+def bass_overlap_bars(env, bars: float, a_bass=None, b_bass=None) -> int:
+    """Bars of a blend where both decks play a bassline. Pure; control thread.
+
+    A deck plays one where its fader times its low band is at least
+    :data:`FLOOR_GAIN`, its filter is not high-passing above
+    :data:`FLOOR_HP_HZ`, and its music has bass there (``a_bass``/``b_bass``
+    per bar; None: assumed). Sampled at the middle of each bar.
+    """
+    from djai.deck import filter_cutoff_hz
+
+    n = int(env.shape[0])
+    if n == 0 or int(bars) <= 0:
+        return 0
+
+    def plays(row, gain, low, filt, bass, i) -> bool:
+        pos = float(row[filt])
+        if pos > 0.0 and filter_cutoff_hz(pos) > FLOOR_HP_HZ:
+            return False
+        if bass is not None and i < len(bass) and not bass[i]:
+            return False
+        return float(row[gain]) * float(row[low]) >= FLOOR_GAIN
+
+    count = 0
+    for i in range(int(bars)):
+        row = env[min(n - 1, int((i + 0.5) / bars * n))]
+        if (plays(row, FROM_GAIN, FROM_LOW, FROM_FILTER, a_bass, i)
+                and plays(row, TO_GAIN, TO_LOW, TO_FILTER, b_bass, i)):
+            count += 1
+    return count
+
+
 def bar_levels(analysis, first_bar: float, bars: float) -> list[float]:
     """A deck's music per bar from ``first_bar``, 0..1 against its median beat.
 
@@ -1028,8 +1278,95 @@ def bar_levels(analysis, first_bar: float, bars: float) -> list[float]:
     return out
 
 
+def fit_to_bars(params: "TransitionParams", bars: float) -> "TransitionParams":
+    """The design re-laid over ``bars`` real bars. Round 8 (#11).
+
+    Placement shortened #11's 24-bar design to 8 bars and the envelope
+    squeezed it: its bass swap, at design bar 5, landed at bar 1.7, where
+    deck B was at 0.31 -- the room lost Rock My Body's bass with nothing in
+    its place. Positions in the window scale with it (the swap, deck B's bass
+    delay, deck A's hold); gestures at the window's end keep their length,
+    capped at it.
+    """
+    import dataclasses
+
+    old = float(params.length_bars)
+    bars = float(bars)
+    if old <= 0 or abs(old - bars) < 1e-6:
+        return params
+    s = bars / old
+    cap = lambda v: min(v, bars) if isinstance(v, float) else min(v, int(bars))
+    return dataclasses.replace(
+        params, length_bars=bars,
+        low_swap_bar=None if params.low_swap_bar is None
+        else max(0, min(int(bars) - 1, int(round(params.low_swap_bar * s)))),
+        low_swap_bars=max(1, min(params.low_swap_bars, int(bars))),
+        deck_b_low_delay_bars=int(round(params.deck_b_low_delay_bars * s)),
+        deck_a_hold_bars=int(round(params.deck_a_hold_bars * s)),
+        echo_bars=cap(params.echo_bars), reverb_bars=cap(params.reverb_bars),
+        riser_bars=cap(params.riser_bars), loop_out_bars=cap(params.loop_out_bars),
+        backspin_bars=cap(params.backspin_bars), double_drop_bars=cap(params.double_drop_bars))
+
+
+#: Round 7: deck A's bass gone for at least this many bars running ...
+CARRY_GAP_BARS: int = 4
+
+
+def carry_when_a_thins(params: "TransitionParams", a_bass=None, b_bass=None,
+                       voice_exit_bar: float | None = None):
+    """Bring deck B up in full where deck A's music thins out early in a blend.
+
+    Returns ``(params, note)``. Round 7 (#11, Rock My Body -> I'm Good:
+    "still some dead space in the transition"): Rock My Body drops into a
+    16-bar build without bass at bar 6 of 24, while the design kept I'm Good
+    low-passed under 1.4-3 kHz on a slow equal-power rise -- holding back a
+    track that was the only one with anything to give. When deck A's bass is
+    gone for :data:`CARRY_GAP_BARS` bars running, starting by the blend's
+    middle, and deck B's music has bass there, deck B arrives early
+    (``fast_in``) and its ``lp_in`` low-pass is dropped. Designed blends only,
+    and not where deck A is held whole (D9/D23): a build held to the drop is
+    the tension, and Wild Ones -> Animals (#2) was approved that way.
+    ``config.TRANSITION_B_CARRIES_A_BREAK`` off, or without bass bars: as is.
+
+    ``voice_exit_bar``: where deck A's voice hands over (its vocal-handoff
+    stem move). Rock My Body's build is nearly all voice -- its instrumental
+    22-37 dB down -- so it fading on its curve over deck B's instrumental was
+    still a dead space. Deck A is held whole to that bar instead, an acapella
+    over the incoming instrumental, but no later than its bass gap's end, or
+    its bass would come back under deck B's.
+    """
+    import dataclasses
+
+    if (not config.TRANSITION_B_CARRIES_A_BREAK or not a_bass or not b_bass
+            or params.double_drop_bars > 0 or params.deck_a_hold_bars > 0):
+        return params, None
+    n, run = min(len(a_bass), len(b_bass)), CARRY_GAP_BARS
+    gap = next((k for k in range(0, min(n - run, int(params.length_bars // 2)) + 1)
+                if not any(a_bass[k:k + run]) and all(b_bass[k:k + run])), None)
+    if gap is None:
+        return params, None
+    changed = {}
+    if params.curve != "fast_in":
+        changed["curve"] = "fast_in"
+    if params.filter_sweep == "lp_in":
+        changed["filter_sweep"] = "none"
+    if voice_exit_bar is not None:
+        gap_end = gap
+        while gap_end < n and not a_bass[gap_end]:
+            gap_end += 1
+        hold = int(min(float(voice_exit_bar), float(gap_end)))
+        if gap < hold < params.length_bars:
+            changed["deck_a_hold_bars"] = hold
+    if not changed:
+        return params, None
+    what = ", ".join(f"{k} {getattr(params, k)} -> {v}" for k, v in changed.items())
+    return (dataclasses.replace(params, **changed),
+            f"deck B carries from bar {gap}, where deck A's music loses its bass ({what})")
+
+
 def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
-                 bpm: float, sample_rate: int = 44100, a_level=None, b_level=None):
+                 bpm: float, sample_rate: int = 44100, a_level=None, b_level=None,
+                 a_bass=None, b_bass=None):
     """Bring deck B's low end in where a designed blend would leave no floor.
 
     Returns ``(params, note)``; the note is None when nothing changed. The
@@ -1047,28 +1384,79 @@ def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
     arrival -- holds deck A to the end: the hand-over is the drop itself (ear
     check #2, #2: a one-bar exit "cuts off the first track when building
     tension for the drop").
+
+    ``a_bass``/``b_bass`` (per design bar, :meth:`djai.cli.Session._bass_bars`)
+    let the floor count a deck only where its music has bass
+    (:func:`floor_bars`); None counts faders and EQ alone, as before 7c.
     """
     import dataclasses
 
+    if not config.TRANSITION_FLOOR_READS_BASS:
+        a_bass = b_bass = None
     bars = float(params.length_bars)
     before = (params.deck_b_low_delay_bars, params.low_swap_bar)
-    for _ in range(8):
-        env = build_envelope_from_params(params, total_frames, blocksize, bpm, sample_rate)
-        bad = floor_bars(env, bars)
-        if not bad:
-            break
-        first = int(bad[0])
-        if params.deck_b_low_delay_bars > first:
-            params = dataclasses.replace(params, deck_b_low_delay_bars=first)
-        elif params.low_swap_bar is not None and params.low_swap_bar > 0:
-            # The swap ramps over low_swap_bars, so it has to be finished --
-            # not just begun -- by the first bar without a floor.
-            ramp = int(-(-float(params.low_swap_bars) // 1))
-            params = dataclasses.replace(
-                params, low_swap_bar=max(0, min(int(params.low_swap_bar) - 1, first - ramp))
-            )
-        else:
-            break
+
+    def repaired(params, a_bass, b_bass):
+        for _ in range(8):
+            env = build_envelope_from_params(params, total_frames, blocksize, bpm, sample_rate)
+            bad = floor_bars(env, bars, a_bass=a_bass, b_bass=b_bass)
+            if b_bass is not None:
+                # Round 6 (#11, "some dead zone between tracks"): only a bar
+                # deck B's low end can fill -- its music has bass there, before
+                # its low band opens. I'm Good's own break in its last bar is
+                # no such bar, and chasing it walked the swap to bar 0, which
+                # the guard below then threw away, dead zone and all.
+                ramp = int(-(-float(params.low_swap_bars) // 1))
+                reach = max(float(params.deck_b_low_delay_bars),
+                            float(params.low_swap_bar + ramp) if params.low_swap_bar is not None else 0.0)
+                bad = [k for k in bad if int(k) < len(b_bass) and b_bass[int(k)] and k < reach]
+            if not bad:
+                break
+            first = int(bad[0])
+            if params.deck_b_low_delay_bars > first:
+                params = dataclasses.replace(params, deck_b_low_delay_bars=first)
+            elif params.low_swap_bar is not None and params.low_swap_bar > 0:
+                # The swap ramps over low_swap_bars, so it has to be finished --
+                # not just begun -- by the first bar without a floor.
+                ramp = int(-(-float(params.low_swap_bars) // 1))
+                params = dataclasses.replace(
+                    params, low_swap_bar=max(0, min(int(params.low_swap_bar) - 1, first - ramp))
+                )
+            else:
+                break
+        return params
+
+    plain = repaired(params, None, None)
+    if a_bass is not None or b_bass is not None:
+        # Reading the bass finds holes the faders alone miss, and opens deck
+        # B's low end earlier to fill them -- which can put it under deck A's
+        # bass where A's comes back. Kept only when it brings no more bars of
+        # two basslines than the faders-only repair (to-do 4.9, measured:
+        # Rock Your Body -> Down, hp_out, gained a bar of overlap).
+        aware = repaired(params, a_bass, b_bass)
+
+        def doubled(p):
+            env = build_envelope_from_params(p, total_frames, blocksize, bpm, sample_rate)
+            return bass_overlap_bars(env, bars, a_bass, b_bass)
+
+        # Nor may it move the swap earlier than the faders-only repair: its only
+        # other lever, and the wrong one -- swapped near the blend's start,
+        # deck B's fader is still nearly closed, the hole BLOCKERS.md records
+        # for Bailando's bar-0 swap ("empty space"). Measured on the ear-check
+        # pairs: without this, #1/#10/#11/#12 swapped at bar 0, #6/#8 at 4.
+        earlier = (aware.low_swap_bar is not None and plain.low_swap_bar is not None
+                   and aware.low_swap_bar < plain.low_swap_bar)
+        if earlier:
+            # Round 6: earlier only where deck B's fader can carry the floor
+            # by then. The blanket rule it replaces also refused #11's swap
+            # at bar 5 of 24, where deck B is at 0.32 -- and left 10 bars of
+            # neither deck's bass (Rock My Body's build).
+            env = build_envelope_from_params(aware, total_frames, blocksize, bpm, sample_rate)
+            row = min(env.shape[0] - 1, int(float(aware.low_swap_bar) / max(1e-6, bars) * env.shape[0]))
+            earlier = float(env[row, TO_GAIN]) < FLOOR_GAIN
+        params = aware if not earlier and doubled(aware) <= doubled(plain) else plain
+    else:
+        params = plain
     notes = []
     after = (params.deck_b_low_delay_bars, params.low_swap_bar)
     if after != before:
@@ -1163,10 +1551,44 @@ def phrase_swap(params: "TransitionParams") -> tuple["TransitionParams", str | N
     if swap is None or length < 8 or params.double_drop_bars > 0:
         return params, None
     line = math.ceil(int(swap) / SWAP_LINE_BARS) * SWAP_LINE_BARS
+    if config.TRANSITION_SWAP_NEAR_LINE and line - int(swap) > 2:
+        # Round 3 (#8 on the new stems, "some quiet space in between
+        # tracks"): 9 rounded up to 12 left three bars where deck A was
+        # fading and deck B's bass was still held out. A swap one bar past a
+        # line stays where the music put it. Any rule that moved 9 to 10 would
+        # also have to send a design's own 10 on to 12, and this runs twice
+        # (on arming and again when the envelope is built), so it would not
+        # give the same bar on the second run.
+        line = int(swap)
     if line == swap or line > length - 1:
         return params, None
     return (dataclasses.replace(params, low_swap_bar=line),
             f"bass swap bar {swap} -> {line} (on a {SWAP_LINE_BARS}-bar line)")
+
+
+#: Experiment (to-do 6.2, TRANSITION_MID_DIP): how far the outgoing deck's mid
+#: band is taken down at the middle of a long blend -- 0.3 is about -3 dB --
+#: and the shortest blend, in bars, that gets it.
+MID_DIP_DEPTH: float = 0.3
+MID_DIP_MIN_BARS: float = 16.0
+
+
+def _mid_dip(env, bars: float) -> None:
+    """Dip deck A's mids through the middle of a long blend, gently. In place.
+
+    Off by default (``config.TRANSITION_MID_DIP``). Two full mid-ranges over
+    each other for a long blend is the clash `spectral_clash` measures; the
+    gentlest fix a DJ makes is a small cut on the outgoing mid, deepest where
+    both decks are up (docs/dj_research.md: "a small mid reduction"). A
+    half-sine over the blend: nothing at either end, MID_DIP_DEPTH at the
+    middle. Control thread, at build time.
+    """
+    import numpy as np
+
+    if not config.TRANSITION_MID_DIP or bars < MID_DIP_MIN_BARS or env.shape[0] < 3:
+        return
+    t = np.linspace(0.0, 1.0, env.shape[0], dtype=np.float32)
+    env[:, FROM_MID] *= 1.0 - MID_DIP_DEPTH * np.sin(np.pi * t)
 
 
 def build_envelope_from_params(
@@ -1217,6 +1639,7 @@ def build_envelope_from_params(
             row[RATE_A] = 1.0
             _row_from_params(params, 0.0 if t <= h or h >= 1.0 else (t - h) / (1.0 - h), row)
             env[i, _DECK_A_COLS] = row[_DECK_A_COLS]
+    _mid_dip(env, float(params.length_bars))
 
     # However it ends, it ends handed over.
     env[last, FROM_GAIN] = 0.0
@@ -1245,6 +1668,8 @@ def build_envelope(
     blocksize: int,
     bpm: float = 0.0,
     sample_rate: int = 44100,
+    loop_delay_beats: int = 0,
+    loop_word_beats: float = 0.0,
 ):
     """Precompute the whole transition, one row per audio block.
 
@@ -1252,7 +1677,10 @@ def build_envelope(
     ``(rows, N_COLS)``; the engine indexes it and assigns, and does nothing
     else. An extra final row is appended holding the settled end state, so an
     overrun of a block or two reads a sane value instead of clamping onto a
-    mid-curve one.
+    mid-curve one. ``loop_delay_beats``: a loop engages that many beats into
+    the window, so it starts on that beat (round 4: on the beat a word starts).
+    ``loop_word_beats``: the roll loops only that slice -- one word -- and its
+    later loops halve it (round 5).
     """
     import numpy as np  # local: transition.py stays importable without numpy
 
@@ -1274,6 +1702,8 @@ def build_envelope(
         if i == last:
             t = 1.0
         build(t, env[i])
+    if bpm > 0:
+        _mid_dip(env, total_frames / (4.0 * 60.0 / bpm * sample_rate))
 
     # The same send headroom a designed transition gets (see _row_from_params):
     # deck A plus its sends at unity or below. Applied here too because the
@@ -1284,6 +1714,29 @@ def build_envelope(
     headroom = np.maximum(0.0, 1.0 - env[:, FROM_GAIN])
     np.minimum(env[:, ECHO_SEND], headroom, out=env[:, ECHO_SEND])
     np.minimum(env[:, REVERB_SEND], headroom, out=env[:, REVERB_SEND])
+
+    if style in CUT_STYLES and config.TRANSITION_CUT_INTO_DROP and rows >= 3:
+        # A direct cut (round 3): deck A out and deck B in, full range, one
+        # row before the end -- the deck's one-block gain ramp declicks it --
+        # so the last row's loop release and rate reset happen with deck A
+        # already silent. Released on the same row, the loop let a block of
+        # deck A's straight-through audio out ("a little bit of words
+        # afterwards"). Only the faders move: both low bands stay open (deck
+        # B is silent until here), because an EQ band stepped in one block
+        # clicks where a fader does not (the action fuzz heard it).
+        cut = last - 1
+        env[cut:, FROM_GAIN] = 0.0
+        env[cut:, TO_GAIN] = 1.0
+        if style == "backspin" and bpm > 0:
+            # Round 4 (operator: "a little bit of silence between the end of
+            # the backspin and the second track -- it should already be
+            # running"): the spin's last beat is 15 dB down, so deck B comes in
+            # at full a beat before the end -- its last beat before the drop --
+            # with the spin's tail fading over it. Round 5 (operator, both
+            # pairs: "play the second track a second earlier"): BACKSPIN_LEAD_S
+            # more, so deck B is up under nearly all of the spin.
+            lead_rows = int(round((60.0 / bpm + BACKSPIN_LEAD_S) * sample_rate / blocksize))
+            env[max(1, cut - lead_rows):cut, TO_GAIN] = 1.0
 
     # However a style ends, it ends handed over: B at unity and full range, A
     # silent. Anything else strands the mix on the last row.
@@ -1303,15 +1756,43 @@ def build_envelope(
     env[last, TO_FILTER] = 0.0
     env[last, REVERB_SEND] = 0.0
     env[last, RISER_GAIN] = 0.0
+    if loop_word_beats > 0:
+        # Round 5 (operator: "enter the loop and not play anything after it
+        # ... loop a specific word"): the roll's bar-long first loops carried
+        # the three beats sung after the word. Its loops are the word's slice,
+        # the first two stages whole, then a half and a quarter of it.
+        lengths = env[:, LOOP_BEATS]
+        env[:, LOOP_BEATS] = np.where(lengths > 0, loop_word_beats * np.minimum(1.0, lengths / 2.0), 0.0)
+    if loop_delay_beats > 0 and bpm > 0:
+        # Row i is read for the block that starts (i - 1) blocks in, so the
+        # first row engaged is the one whose block starts on or after the beat.
+        engage = math.ceil(loop_delay_beats * 60.0 / bpm * sample_rate / blocksize) + 1
+        env[:min(engage, last), LOOP_BEATS] = 0.0
     _resolve_loops(env, blocksize, bpm, sample_rate)
     return env
 
 
-def echo_delay_frames(bpm: float, sample_rate: int) -> int:
-    """Beat-synced delay time for ``echo_out``, derived from deck A's BPM."""
+def echo_delay_frames(bpm: float, sample_rate: int, beats: float = ECHO_DELAY_BEATS) -> int:
+    """Beat-synced delay time, derived from deck A's BPM."""
     if bpm <= 0:
         bpm = 128.0
-    return int(round(ECHO_DELAY_BEATS * 60.0 / bpm * sample_rate))
+    return int(round(beats * 60.0 / bpm * sample_rate))
+
+
+def echo_settings(style: str) -> tuple[float, float, float]:
+    """``(delay in beats, feedback)`` for a style's echo. Control thread.
+
+    `echo_out` repeats on the beat with a longer tail; every other echo keeps
+    the dotted eighth and the shorter feedback it was measured with.
+    """
+    if style == "echo_out" and config.TRANSITION_ECHO_OUT_TAIL:
+        return ECHO_OUT_DELAY_BEATS, ECHO_OUT_FEEDBACK, ECHO_OUT_RETURN
+    return ECHO_DELAY_BEATS, ECHO_FEEDBACK, ECHO_RETURN
+
+
+def echo_ring_repeats(feedback: float) -> int:
+    """Repeats until a tail at ``feedback`` is :data:`ECHO_RING_OUT_DB` down."""
+    return int(math.ceil((ECHO_RING_OUT_DB / 20.0) / math.log10(feedback))) + 1
 
 
 # --- choosing a style ---------------------------------------------------------
@@ -1577,7 +2058,9 @@ FAMILIES: dict[str, str] = {
 
 #: Families the autopilot never designs (operator, 2026-09-29: "loop isn't
 #: good"). The named preset ``loop_roll_out`` stays for the operator to ask for.
-AUTOPILOT_EXCLUDED: frozenset[str] = frozenset({"loop_roll"})
+#: Round 2 (operator, 2026-10-26): "beat repeat doesn't really make any sense
+#: here", on both reference pairs; it stays for the operator to ask for.
+AUTOPILOT_EXCLUDED: frozenset[str] = frozenset({"loop_roll", "beat_repeat"})
 
 #: A shape may not come back within this many transitions. At ~3.5 minutes a
 #: track, that is about a quarter of an hour of set.
@@ -1822,12 +2305,19 @@ def _build_family(family: str, ctx: PairContext, rng) -> TransitionParams:
     )
 
 
+#: How far a learned family weight moves a family's fit: half its log2, so the
+#: weight range 0.25..4 (feedback.WEIGHT_RANGE) is -1..+1 of fit -- about what
+#: one of the hand-set reasons in `_family_fit` is worth.
+FAMILY_LEARN_SCALE: float = 0.5
+
+
 def generate_transition(
     ctx: PairContext,
     mode: str,
     seed: int,
     recent: list[str] | tuple[str, ...] = (),
     accept=None,
+    family_weights: dict[str, float] | None = None,
 ) -> Generated | None:
     """Build the transition for this pair. Pure and deterministic in ``seed``.
 
@@ -1840,6 +2330,9 @@ def generate_transition(
     Phase 7b: candidates come only from the families the pair's reason
     allows (:data:`REASONS`), within the mode where any are; the reason rides
     back on the result.
+
+    ``family_weights`` (:func:`djai.feedback.family_weights`, already bounded)
+    tilts each family's fit by what the operator kept and rejected.
     """
     import random
 
@@ -1855,6 +2348,10 @@ def generate_transition(
             fit, why = _family_fit(family, ctx)
             if fit <= -9.0:
                 continue
+            learned = (family_weights or {}).get(family)
+            if learned and learned > 0:
+                fit += FAMILY_LEARN_SCALE * math.log2(learned)
+                why += f"; operator verdicts x{learned:.2f}"
             params = _build_family(family, ctx, rng)
             shape = shape_signature(params)
             score = fit + rng.uniform(0.0, 0.2)   # seeded tie-break, not taste

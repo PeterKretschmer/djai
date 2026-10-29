@@ -358,6 +358,23 @@ class SetRiser(Command):
 
 
 @dataclass(frozen=True)
+class SetTrim(Command):
+    """A deck's input trim, linear, reached over ``frames`` (at once when 0).
+
+    Round 11: a hand-over lifts the incoming deck so its drop meets the one it
+    replaces, then eases back over 16 bars. Not a fader: it survives the
+    transition, and a new record on the deck starts back at 1.0.
+    """
+
+    deck: DeckName = "a"
+    trim: float = 1.0
+    frames: int = 0
+
+    def describe(self) -> str:
+        return f"SetTrim({self.deck}, {self.trim:.3f}, {self.frames})"
+
+
+@dataclass(frozen=True)
 class SetMasterGain(Command):
     """The master level, ramped over one block. For volume dips, never a boost."""
 
