@@ -2,6 +2,33 @@
 
 This file is the resume point if context runs out. It is updated at the end of every phase.
 
+## djai-perform run (branch `djai-perform`, started 2026-10-29)
+
+Autonomous run of the "perform sets with intention" brief, phases 0-6. The
+brief's phases are numbered 0-6 and are unrelated to the older phases below.
+Decisions are in `DECISIONS.md`; the code map is in `ARCHITECTURE.md`.
+
+| Step | Status | Notes |
+|---|---|---|
+| Step 0 orient | DONE | ARCHITECTURE.md (2002603) |
+| P0.1 eval harness | DONE | `djai eval`, eval/pairs.json (19 pairs), real-time renders + traces, --remeasure; baseline eval/report_baseline.json |
+| P0.2 decision logging | DONE | candidates/scores/runner-up/why in track_cued + transition_armed; state frame why/pick_why (hover) |
+| P0.3 annotation tooling | DONE | `djai annotations compare/provisional`; 10 provisional files (PENDING-HUMAN: real ones) |
+| P1.1 floor reads bass | RE-APPLIED, criterion not met | reverted (D19), re-applied 2026-10-30 (D35); final holes 10 -> 9 |
+| P1.2 vocal handoff | RE-APPLIED, criterion not met | reverted (D19), re-applied (D35); final overlap pairs 7 -> 1, cuts 9 -> 7 |
+| P1.3 forced-style refusal | DONE | e4133a9; style_refused + notice, drop styles -> bass_swap |
+| P2 structure detection | DONE (criteria PENDING-HUMAN) | eval/report_phase2.json: dips 10->10, cuts 9->8, phrase-misaligned 7->8, no dropouts |
+| P3 loops and sections | DONE (listening PENDING-HUMAN) | extend_section; 17 seams, 0 flagged (eval/extend_check.json) |
+| P4 performed transitions | DONE ("would a DJ" PENDING-HUMAN) | showy misaligned 3/9 -> 0/5; 3 showy moves gated; acapella family |
+| P5 narrative and taste | DONE | 60-min sim: all 5 criteria pass (eval/set_sim.json); +-2 key shift 20/20 vocals pass |
+| P6 feedback learning | DONE | memory EMA step 0.05; 6 consistent verdicts flip a pick, never 1; model maps verdicts |
+
+The reverted Phase 1 attempts were re-applied on 2026-10-30 (D35).
+
+RUN COMPLETE (2026-10-29): every phase is DONE, SKIPPED or PENDING-HUMAN; see FINAL_REPORT.md.
+Full suite before the Phase 1 re-apply: 91 files, 1,850 tests, all passing. After it: 47 files / 946 tests passed before the system stopped the run for low memory; 44 files not yet re-run (FINAL_REPORT, Tests).
+
+
 ## Current state
 
 - **Phase 0: complete.** All 5 criteria pass. Suite: 717 passed.

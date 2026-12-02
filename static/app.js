@@ -28,6 +28,11 @@ const waves = { a: null, b: null };   // waveform payload per deck
 const wanted = { a: null, b: null };  // track_id the payload belongs to
 const bands = { a: null, b: null };   // coloured band levels per deck
 const takeover = { a: false, b: false };
+// A drag on the zoomed waveform: how far the hand has pulled the track, in
+// seconds, and once let go, the seek in flight (djai: drag to seek).
+const scrub = { a: null, b: null };
+// The live stems, in the order the feed carries their levels (djai.stems.PARTS).
+const STEMS = ["vocals", "melody", "bass", "drums"];
 let library = [];
 
 /* ---------------- status line: one line, the latest word ---------------- */
@@ -123,6 +128,70 @@ DECKS.forEach((d) => {
   };
   // CDJ CUE: paused, it sets the cue point here; playing, it goes back there and stops.
   $(`cuept-${d}`).onclick = () => { takeOver(d); send({ type: "cue", deck: d }); };
+  // Beat jumps, and the needle search: a click on the overview strip goes to
+  // that bar. Both are beat jumps on the server, so the deck keeps its grid.
+  document.querySelectorAll(`#deck-${d} .jump`).forEach((b) => {
+    b.onclick = () => {
+      const deck = state && state.decks[d];
+      if (!deck || deck.move_off) return;
+      takeOver(d);
+      send({ type: "perform", deck: d, op: "jump", value: Number(b.dataset.bars) });
+    };
+  });
+  $(`ov-${d}`).onclick = (e) => {
+    const deck = state && state.decks[d], wave = waves[d];
+    if (!deck || !wave || !wave.duration_s) return;
+    if (deck.move_off) { say(`Deck ${d.toUpperCase()}: ${deck.move_off}`, "err"); return; }
+    const r = e.currentTarget.getBoundingClientRect();
+    takeOver(d);
+    send({ type: "perform", deck: d, op: "seek", value: ((e.clientX - r.left) / r.width) * wave.duration_s });
+  };
+  // Drag to seek: pull the zoomed waveform, let go, and the deck goes to the
+  // bar under the playhead line. Dragging left goes forward, as the track
+  // scrolls; right goes back, like pulling a record. A label beside the
+  // playhead says where letting go will land (scrubReadout). The audio does
+  // not follow the hand: one seek, on release.
+  const wc = $(`wave-${d}`);
+  wc.addEventListener("pointerdown", (e) => {
+    const deck = state && state.decks[d], wave = waves[d];
+    if (e.button !== 0 || !deck || !wave || !wave.duration_s) return;
+    if (deck.move_off) { say(`Deck ${d.toUpperCase()}: ${deck.move_off}`, "err"); return; }
+    const bar = WaveMath.barSeconds(wave.bpm);
+    const perPx = (BAR_STEPS[zoomI] * bar) / wc.getBoundingClientRect().width;
+    const x0 = e.clientX;
+    let moved = false;
+    wc.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      const dx = ev.clientX - x0;
+      if (!moved && Math.abs(dx) < 4) return;
+      if (!moved) { moved = true; takeOver(d); }
+      scrub[d] = { offset: -dx * perPx };
+    };
+    const up = () => {
+      wc.removeEventListener("pointermove", move);
+      wc.removeEventListener("pointerup", up);
+      wc.removeEventListener("pointercancel", up);
+      const s = scrub[d];
+      if (!moved || !s || s.sent) return;
+      // Under half a bar is the bar it is on: nothing to send.
+      if (Math.abs(s.offset) < bar / 2) { scrub[d] = null; return; }
+      const target = playheadNow(d);
+      Object.assign(s, { sent: performance.now(), from: state.decks[d].position_s });
+      send({ type: "perform", deck: d, op: "seek", value: target });
+    };
+    wc.addEventListener("pointermove", move);
+    wc.addEventListener("pointerup", up);
+    wc.addEventListener("pointercancel", up);
+  });
+  // A stem pad flips its part; the feed, not the click, decides how it shows.
+  STEMS.forEach((part, k) => {
+    $(`stem-${part}-${d}`).onclick = () => {
+      const deck = state && state.decks[d];
+      if (!deck || deck.stems_off) return;
+      takeOver(d);
+      send({ type: "stems", deck: d, part, level: deck.stems[k] > 0 ? 0 : 1 });
+    };
+  });
 });
 
 /* ---------------- the mixer: hands on, through the socket ---------------- */
@@ -243,6 +312,19 @@ $("cmd-form").onsubmit = (e) => {
 document.querySelectorAll(".chip").forEach((c) => {
   c.onclick = () => command(c.dataset.cmd || c.textContent, c.textContent);
 });
+
+/* ---------------- the floor reading (djai.crowd) ---------------- */
+
+/* One tap says how full the floor is; the same tap on the lit one clears it.
+ * The button lights only when the feed carries the reading back. */
+const floorButtons = [...document.querySelectorAll(".floor-btn")];
+for (const b of floorButtons) {
+  b.dataset.title = b.title;
+  b.onclick = () => send({
+    type: "crowd",
+    reading: b.getAttribute("aria-pressed") === "true" ? "" : b.dataset.reading,
+  });
+}
 
 /* ---------------- status strip: slim unless opened ---------------- */
 
@@ -441,8 +523,11 @@ function connect() {
       return;
     }
     if (msg.type === "ack") {
+      if (!msg.ok && msg.op === "seek" && msg.deck) scrub[msg.deck] = null;
       if (!msg.ok) say(msg.error || msg.text || "Refused", "err");
       else if (msg.when) say(`Deck ${msg.deck.toUpperCase()}: ${msg.title} loads ${msg.when}`);  // a load
+      else if (msg.reading !== undefined && msg.text) say(msg.text);  // the floor
+      else if (msg.op === "seek" && msg.text) say(msg.text);  // where a drag or a needle search landed
       return;
     }
     if (msg.type === "library") return;
@@ -551,6 +636,26 @@ function renderDeck(d) {
   cue.title = cue.disabled ? "Cue is off on the live deck while it plays"
     : deck.playing ? "Back to the cue point, and stop there"
     : "Set the cue point here";
+  // Stem pads: on while their part plays; off, and saying why, when they cannot act.
+  STEMS.forEach((part, k) => {
+    const pad = $(`stem-${part}-${d}`);
+    const on = !deck.stems || deck.stems[k] > 0;
+    pad.setAttribute("aria-checked", String(on));
+    pad.disabled = !!deck.stems_off;
+    const name = part[0].toUpperCase() + part.slice(1);
+    pad.title = deck.stems_off || (on ? `${name} playing: press to take it out` : `${name} off: press to bring it back`);
+  });
+  // Jumps and the needle search: off, and saying why, while the deck is in a mix.
+  document.querySelectorAll(`#deck-${d} .jump`).forEach((b) => {
+    b.disabled = !!deck.move_off;
+    b.title = deck.move_off || `${b.getAttribute("aria-label")} on the next beat. The AI is held.`;
+  });
+  const ov = $(`ov-${d}`);
+  ov.classList.toggle("off", !!deck.move_off);
+  ov.title = deck.move_off || "Click to go to that bar. The AI is held.";
+  const wc = $(`wave-${d}`);
+  wc.classList.toggle("off", !!deck.move_off);
+  wc.title = deck.move_off || "Drag to pull the track: let go and the deck goes to that bar. The AI is held.";
   $(`deck-${d}`).classList.toggle("manual", takeover[d]);
   document.querySelector(`.strip[data-deck="${d}"]`).classList.toggle("manual", takeover[d]);
 
@@ -598,6 +703,9 @@ function renderTimeline() {
     : "";
   $("technique").textContent = p === "armed" || p === "mixing"
     ? styleName(t.technique || (p === "armed" ? tr.planned_style : tr.style)) : "";
+  // Why this mix and why this track, on hover: the next-mix line stays two lines.
+  $("technique").title = p === "armed" || p === "mixing" ? (tr.why || "") : "";
+  $("next-title").title = nxt && nxt.title ? (tr.pick_why || "") : "";
   const held = state.automation_held || state.frozen;
   $("when-sub").textContent = held ? "AI held: no new mix until you resume"
     : p === "armed" ? `Mix starts in ${Math.ceil(t.starts_in_s / barSeconds())} bars, blends over ${t.bars} bars`
@@ -645,6 +753,17 @@ function render() {
     curve: t.curve ? `Tempo ${Math.round(t.curve[0])}→${Math.round(t.curve[1])}` : "Tempo curve",
   }[t.mode] ?? "Tempo ride";
   $("s-tempo").textContent = tempoText;
+
+  // The floor reading: pressed is what the feed says, never the hand.
+  const crowd = state.crowd || {};
+  for (const b of floorButtons) {
+    const on = b.dataset.reading === (crowd.reading || "");
+    if (b.getAttribute("aria-pressed") !== String(on)) b.setAttribute("aria-pressed", String(on));
+    const title = on
+      ? `${b.dataset.title} (${Math.ceil(crowd.minutes_left ?? 0)} min left; press again to clear)`
+      : b.dataset.title;
+    if (b.title !== title) b.title = title;
+  }
 
   // Drift belongs to the incoming deck, under its tempo; the live deck is the clock.
   for (const d of DECKS) {
@@ -725,6 +844,16 @@ function playheadNow(d) {
   const deck = state.decks[d], wave = waves[d];
   let t = deck.position_s;
   if (deck.playing && stateAt) t += sinceFeed() * (deck.rate || 1);
+  // A drag holds the hand's view until the feed shows the jump: the seek
+  // lands on the next beat, and snapping back first would flicker. A refusal
+  // clears it (the ack); a jump that never shows, after 3 s.
+  const s = scrub[d];
+  if (s && s.sent) {
+    const ago = performance.now() - s.sent;
+    const ran = (ago / 1000) * (deck.playing ? deck.rate || 1 : 0);
+    if (Math.abs(deck.position_s - s.from - ran) > Math.abs(s.offset) / 2 || ago > 3000) scrub[d] = null;
+  }
+  if (scrub[d]) t = Math.max(0, t + scrub[d].offset);
   return wave ? Math.min(t, wave.duration_s || t) : t;
 }
 
@@ -806,6 +935,75 @@ function drawWave(d) {
   const x = X(ph);
   g.fillStyle = "#fff";
   g.fillRect(x - 1.5 * dpr, 0, 3 * dpr, H);
+
+  // While a hand holds a drag: where letting go will land, said in words,
+  // so the record-style direction (right is back) is never a surprise.
+  const r = scrubReadout(d);
+  if (r) {
+    g.font = `800 ${18 * dpr}px "Big Shoulders", sans-serif`;
+    g.textBaseline = "middle";
+    const pad = 6 * dpr, h = 26 * dpr, w = tabularWidth(g, r.text) + 2 * pad;
+    const lx = x + 8 * dpr + w <= W ? x + 8 * dpr : x - 8 * dpr - w;
+    g.fillStyle = "rgba(0,0,0,0.82)";
+    g.fillRect(lx, 4 * dpr, w, h);
+    g.fillStyle = "#fff";
+    fillTabular(g, r.text, lx + pad, 4 * dpr + h / 2);
+  }
+}
+
+/* Where a held drag will land, as the server will work it out (cli.Session.
+ * seek): whole bars from the next beat line (the playhead when stopped),
+ * never before the track's start nor past its last bar. null when no drag is
+ * held, or once it has been sent. */
+function scrubReadout(d) {
+  const s = scrub[d], wave = waves[d], deck = state && state.decks[d];
+  if (!s || s.sent || !wave || !deck || !wave.duration_s) return null;
+  const bar = WaveMath.barSeconds(wave.bpm);
+  if (!(bar > 0)) return null;
+  let now = deck.position_s;
+  if (deck.playing && stateAt) now += sinceFeed() * (deck.rate || 1);
+  let from = now;
+  if (deck.playing) {
+    const beats = wave.beats || [];
+    const i = beats.findIndex((b) => b > now);
+    if (i >= 0) from = beats[i];
+  }
+  // Rounded from where the hand points, not from the clamped target: a pull
+  // past the start still reads as "back", and the clamp below lands it where
+  // the server will (no earlier than the track's first frame).
+  const asked = Math.abs(s.offset) < bar / 2 ? 0 : Math.round((now + s.offset - from) / bar);
+  const bars = Math.max(Math.ceil(-from / bar - 1e-9),
+                        Math.min(asked, Math.floor((wave.duration_s - bar - from) / bar))) || 0;
+  const to = Math.max(0, from + bars * bar);
+  const n = Math.abs(bars), unit = n === 1 ? "bar" : "bars";
+  let text;
+  if (bars === 0) text = asked < 0 ? "Already at the start" : asked > 0 ? "Already at the end" : "Stays here";
+  else if (bars < 0 && to < bar) text = `Back to the start ${fmt(to)}`;
+  else text = `${bars > 0 ? "Ahead" : "Back"} ${n} ${unit} to ${fmt(to)}`;
+  return { bars, to, text };
+}
+
+/* Canvas text with every digit in a cell the width of the widest one, as
+ * setNum does in the DOM: Big Shoulders has no tabular figures, and a label
+ * that changes while a hand moves must not jitter. */
+function digitCell(g) {
+  return Math.max(...[..."0123456789"].map((c) => g.measureText(c).width));
+}
+function tabularWidth(g, text) {
+  const cell = digitCell(g);
+  return [...text].reduce((w, c) => w + (/\d/.test(c) ? cell : g.measureText(c).width), 0);
+}
+function fillTabular(g, text, x, y) {
+  const cell = digitCell(g);
+  for (const c of text) {
+    if (/\d/.test(c)) {
+      g.fillText(c, x + (cell - g.measureText(c).width) / 2, y);
+      x += cell;
+    } else {
+      g.fillText(c, x, y);
+      x += g.measureText(c).width;
+    }
+  }
 }
 
 /* Where the AI's armed mix starts, in the live track's own seconds. */
@@ -816,6 +1014,9 @@ function mixStartAt(d, ph) {
 
 /* The whole track under the zoomed view: sections on top, a quiet outline of
  * the track, the AI's mix-in and mix-out points, and what has already played. */
+// Filled by energy role (djai.sections.role): the full beat in the deck colour,
+// a build lighter, no beat (breakdown, intro, outro) grey. Named by phrase:
+// a chorus sung over no beat reads "Chorus" on grey.
 const SECTION_FILL = { drop: 1, build: 0.7 };  // of the deck colour, dark enough under black labels; the rest stay grey
 function drawOverview(d) {
   const c = $(`ov-${d}`);
@@ -834,7 +1035,7 @@ function drawOverview(d) {
   g.textBaseline = "middle";
   for (const s of wave.sections || []) {
     const x0 = X(s.start_s), x1 = X(s.end_s);
-    const k = SECTION_FILL[s.label];
+    const k = SECTION_FILL[s.role || s.label];
     g.globalAlpha = k || 1;
     g.fillStyle = k ? COLOUR[d] : "#2b333c";
     g.fillRect(x0, 0, Math.max(1, x1 - x0 - dpr), lane);
@@ -895,7 +1096,7 @@ function drawOverview(d) {
 function drawPhrase(d) {
   const wave = waves[d];
   const bar = wave && state.decks[d].title
-    ? WaveMath.phraseBar(wave.downbeats || [], wave.first_downbeat, playheadNow(d)) : 0;
+    ? WaveMath.phraseBarIn(wave.phrases || [], wave.downbeats || [], playheadNow(d)) : 0;
   const box = $(`phrase-${d}`);
   if (box.dataset.bar === String(bar)) return;
   box.dataset.bar = String(bar);

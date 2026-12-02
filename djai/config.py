@@ -12,6 +12,38 @@ from __future__ import annotations
 import os
 
 __all__ = [
+    "EVAL_LOW_BAND_HZ",
+    "EVAL_LOW_DIP_DB",
+    "EVAL_LOW_DIP_MIN_S",
+    "EVAL_WINDOW_S",
+    "EVAL_VOCAL_AUDIBLE_GAIN",
+    "EVAL_CUT_WINDOW_S",
+    "EVAL_WORD_HOLD_S",
+    "EVAL_PHRASE_BARS",
+    "EVAL_VOCAL_OVERLAP_MS",
+    "ANNOTATION_TOLERANCE_BEATS",
+    "STRUCTURE_DROPS",
+    "STRUCTURE_PHRASES",
+    "STRUCTURE_BASS_RETURN_DB",
+    "DROP_MIN_CONFIDENCE",
+    "DROP_ADD_CONFIDENCE",
+    "SHOWY_MIN_CONFIDENCE",
+    "NARRATIVE_ENABLED",
+    "NARRATIVE_SEGMENTS",
+    "AGGRESSION_SPAN",
+    "SHOWY_AGGRESSION_SLACK",
+    "KEY_SHIFT_TIER2",
+    "KEY_SHIFT_ENABLED",
+    "STEMS_ENABLED",
+    "STEMS_OWN_INSTRUMENTAL",
+    "KEYSHIFT_LSD_MARGIN_DB",
+    "TRANSITION_MEMORY_PATH",
+    "MEMORY_STEP",
+    "MEMORY_DECAY",
+    "MEMORY_BOUND",
+    "MEMORY_TYPE_SCALE",
+    "SHOWY_SETUP_BARS",
+    "VOCAL_CLASH_LOW_CUT_EXCEPTION",
     "OLLAMA_BASE_URL",
     "OLLAMA_MODEL",
     "OLLAMA_TIMEOUT_S",
@@ -53,6 +85,9 @@ __all__ = [
     "PREFLIGHT_MIN_GRID_CONFIDENCE",
     "PREFLIGHT_MIN_DISK_MB",
     "PREFLIGHT_MAX_DECODE_CHECKS",
+    "PREFLIGHT_MIN_BITRATE_KBPS",
+    "CROWD_FRESH_MINUTES",
+    "TRANSITION_ZONE_BARS",
     "PREVIEW_ENABLED",
     "PREVIEW_BUDGET_MS",
     "PREVIEW_MS_PER_AUDIO_S",
@@ -77,6 +112,10 @@ __all__ = [
     "TRANSITION_HOLD_INCOMING",
     "TRANSITION_BASS_SWAP_ON_PHRASE",
     "TRANSITION_FLOOR_READS_BASS",
+    "TRANSITION_FLOOR_HOLDS_A",
+    "TRANSITION_HP_AFTER_SWAP",
+    "BASS_PRESENT_UNDER_LOUD_DB",
+    "DROP_NEEDS_LEVEL",
     "TRANSITION_VOICE_WAITS_FOR_DROP",
     "STEMS_OVERLAP",
     "STEMS_SHIFTS",
@@ -90,6 +129,10 @@ __all__ = [
     "TRANSITION_SWAP_NEAR_LINE",
     "TRANSITION_EXIT_ON_PAUSE",
     "TRANSITION_VOICE_AT_LINE_START",
+    "HANDOFF_CLOSE_GAP",
+    "HANDOFF_MAX_GAP_S",
+    "HANDOFF_BACK_BARS",
+    "HANDOFF_SPARSE_FRACTION",
     "TRANSITION_PHRASE_MATCH",
     "TRANSITION_B_CARRIES_A_BREAK",
     "TRANSITION_END_BEFORE_BREAK",
@@ -312,6 +355,19 @@ MASTER_TEMPO_LOCKED: bool = _env_bool("MASTER_TEMPO_LOCKED", False)
 #: band. See djai.room.
 CLOSED_LOOP_ENABLED: bool = _env_bool("CLOSED_LOOP_ENABLED", True)
 
+#: How long the operator's word on the floor (`floor full|thinning|empty`, or
+#: the booth's Floor buttons) steers the picks before it expires, in minutes.
+#: A floor changes; an old reading is worse than none. See djai.crowd.
+CROWD_FRESH_MINUTES: float = _env_float("CROWD_FRESH_MINUTES", 10.0)
+
+#: The longest generated blend in each tempo zone, as "below_bpm:max_bars"
+#: pairs, slowest first. Hip-hop, R&B and reggaeton are mixed short (a quick
+#: blend on a hook, or a cut on the one); long blends belong to house and EDM.
+#: The set's playing tempo picks the zone; above the last one nothing is
+#: capped. Only generated shapes are capped: a style the operator names, or a
+#: design, keeps its own length. Empty turns zones off.
+TRANSITION_ZONE_BARS: str = _env_str("TRANSITION_ZONE_BARS", "100:8,118:16")
+
 #: An optional room microphone, off by default. It only ever adds a second,
 #: noisier reading of the room beside the master proxies; the closed loop never
 #: acts on it. No input device is opened by this program yet.
@@ -399,6 +455,12 @@ PREFLIGHT_MIN_DISK_MB: int = _env_int("PREFLIGHT_MIN_DISK_MB", 3000)
 #: minutes; 0 means every track, which is the thorough pre-gig run.
 PREFLIGHT_MAX_DECODE_CHECKS: int = _env_int("PREFLIGHT_MAX_DECODE_CHECKS", 0)
 
+#: Lossy files below this bitrate, in kbps, are named by preflight. A warning,
+#: never a failure: 128 kbps MP3 smears cymbals and hats on a club system, and
+#: stem separation and key-lock stretching make codec damage louder, but a set
+#: can still be played from it. Lossless files (WAV, FLAC, AIFF) are never named.
+PREFLIGHT_MIN_BITRATE_KBPS: int = _env_int("PREFLIGHT_MIN_BITRATE_KBPS", 256)
+
 # --- the transition preview loop ----------------------------------------------
 #
 # Render the planned transition in the pre-roll window, measure the result, and
@@ -448,6 +510,27 @@ TRANSITION_BASS_SWAP_ON_PHRASE: bool = _env_bool("TRANSITION_BASS_SWAP_ON_PHRASE
 #: bass (analysis.bass_present), in both its live callers. Off: faders and EQ
 #: alone, as before 2026-10-24.
 TRANSITION_FLOOR_READS_BASS: bool = _env_bool("TRANSITION_FLOOR_READS_BASS", True)
+
+#: Where only deck A's music has bass and its fader has already faded under
+#: the floor, the floor repair keeps deck A up longer (the slow_in curve) when
+#: that leaves fewer bars with no bass. Off: deck B's levers only, as before
+#: 2026-10-31.
+TRANSITION_FLOOR_HOLDS_A: bool = _env_bool("TRANSITION_FLOOR_HOLDS_A", True)
+
+#: A blend's high-pass on deck A (hp_out) starts when the bass swap has
+#: finished ramping, not when it starts. Off: from the swap's first bar, as
+#: before 2026-10-31.
+TRANSITION_HP_AFTER_SWAP: bool = _env_bool("TRANSITION_HP_AFTER_SWAP", True)
+
+#: A bar "carries bass" (analysis.bass_present) only within this many dB of
+#: the track's loud bass (its 90th-percentile bar), as well as over its
+#: median. 0: the median test alone, as before 2026-10-31.
+BASS_PRESENT_UNDER_LOUD_DB: float = _env_float("BASS_PRESENT_UNDER_LOUD_DB", 18.0)
+
+#: A drop-aligned entry passes over a "drop" the track is quieter after (its
+#: next four bars under its median beat) while another drop qualifies. Off:
+#: the biggest rise wins whatever follows it, as before 2026-11-02.
+DROP_NEEDS_LEVEL: bool = _env_bool("DROP_NEEDS_LEVEL", True)
 
 #: When deck A's voice holds to a real drop late in a blend and deck B's
 #: intro is too short for that wait, the blend starts up to 8 bars later so
@@ -510,6 +593,23 @@ TRANSITION_EXIT_ON_PAUSE: bool = _env_bool("TRANSITION_EXIT_ON_PAUSE", True)
 #: Deck B's voice, let back in mid-line, comes back at the start of that sung
 #: line instead, after the singer's breath (round 4, #11). Off: between two words.
 TRANSITION_VOICE_AT_LINE_START: bool = _env_bool("TRANSITION_VOICE_AT_LINE_START", True)
+
+#: D40: deck B's voice comes in where deck A's ends. Waiting for deck B's
+#: next line after a fixed bar left 3-7 s with no one singing ("the vocals
+#: seem to be missing in between", 2026-11-02). Over HANDOFF_MAX_GAP_S, deck
+#: B comes in at its own line start nearest deck A's exit -- from
+#: HANDOFF_BACK_BARS before it -- and deck A's voice ends in its last pause
+#: before that. Off: as before.
+HANDOFF_CLOSE_GAP: bool = _env_bool("HANDOFF_CLOSE_GAP", True)
+HANDOFF_MAX_GAP_S: float = _env_float("HANDOFF_MAX_GAP_S", 1.0)
+HANDOFF_BACK_BARS: float = _env_float("HANDOFF_BACK_BARS", 2.0)
+
+#: D40: deck A keeps its voice while deck B barely sings. Under this share
+#: of deck B's time sung, between the planned hand-over and deck A's fader
+#: falling under Session.VOICE_BACK_UNDER, the hand-over moves there: More
+#: Than Friends lost its singer for 26 s under The Groovy Cat's few vocal
+#: chops. 0: off.
+HANDOFF_SPARSE_FRACTION: float = _env_float("HANDOFF_SPARSE_FRACTION", 0.25)
 
 #: The two decks' phrases line up unless a placement rule broke them on
 #: purpose (round 4). Off: as each rule placed it.
@@ -638,3 +738,135 @@ PREVIEW_MIN_PHASE_COHERENCE: float = _env_float("PREVIEW_MIN_PHASE_COHERENCE", 0
 #: in the window. Relative, so a quiet breakdown is not read as silence.
 PREVIEW_BAND_PRESENT_FRAC: float = _env_float("PREVIEW_BAND_PRESENT_FRAC", 0.18)
 
+
+
+# --- eval harness (`djai eval`) -----------------------------------------------
+# Measurement only: none of these change what a set does.
+
+#: The low band the eval's continuity check measures, in Hz.
+EVAL_LOW_BAND_HZ: float = _env_float("EVAL_LOW_BAND_HZ", 120.0)
+
+#: A rolling low-band level this far under the mean of the two tracks' own
+#: low band counts as a dip, in dB.
+EVAL_LOW_DIP_DB: float = _env_float("EVAL_LOW_DIP_DB", 10.0)
+
+#: Only a dip lasting at least this long is flagged, in seconds. Half a second
+#: windows: 1 s bins hid 2 s holes (listening rounds 8-9).
+EVAL_LOW_DIP_MIN_S: float = _env_float("EVAL_LOW_DIP_MIN_S", 1.0)
+
+#: Rolling window of the low-band measurement, in seconds.
+EVAL_WINDOW_S: float = _env_float("EVAL_WINDOW_S", 0.5)
+
+#: A deck's voice path (fader x trim x mid EQ, vocals in the playing mix) at or
+#: above this linear gain is audible.
+EVAL_VOCAL_AUDIBLE_GAIN: float = _env_float("EVAL_VOCAL_AUDIBLE_GAIN", 0.3)
+
+#: A voice path that falls 12 dB or more inside this window is a cut, not a
+#: fade, in seconds.
+EVAL_CUT_WINDOW_S: float = _env_float("EVAL_CUT_WINDOW_S", 0.25)
+
+#: A voice still sounding this long after (deck A) or before (deck B) a cut is
+#: inside a word or line, in seconds.
+EVAL_WORD_HOLD_S: float = _env_float("EVAL_WORD_HOLD_S", 0.15)
+
+#: The phrase grid alignment is judged against, in bars.
+EVAL_PHRASE_BARS: int = _env_int("EVAL_PHRASE_BARS", 8)
+
+#: Vocal overlap allowed on a vocal pair, in milliseconds (brief, Phase 1.2).
+EVAL_VOCAL_OVERLAP_MS: float = _env_float("EVAL_VOCAL_OVERLAP_MS", 200.0)
+
+#: An annotated drop, breakdown, phrase line or sung-line start is hit when a
+#: detector puts one within this many beats (`djai annotations compare`).
+ANNOTATION_TOLERANCE_BEATS: float = _env_float("ANNOTATION_TOLERANCE_BEATS", 1.0)
+
+# --- structure detection (djai-perform Phase 2) --------------------------------
+
+#: djai.structure scores every drop marker and bass return (rise, level after,
+#: bass return, phrase grid) and adds the confident ones the loudness markers
+#: missed. 0: the loudness markers alone.
+STRUCTURE_DROPS: bool = _env_bool("STRUCTURE_DROPS", True)
+
+#: Phrase lines follow the 8-bar grid offset the track's change points agree
+#: on. 0: the grid counted from the first downbeat.
+STRUCTURE_PHRASES: bool = _env_bool("STRUCTURE_PHRASES", True)
+
+#: The bass stem coming back by this much (4 bars over the 4 before) is a
+#: drop candidate and a change point, in dB.
+STRUCTURE_BASS_RETURN_DB: float = _env_float("STRUCTURE_BASS_RETURN_DB", 8.0)
+
+#: A drop counts at this confidence or more, 0..1.
+DROP_MIN_CONFIDENCE: float = _env_float("DROP_MIN_CONFIDENCE", 0.5)
+
+#: A drop the loudness rule missed is added -- and a marker it refused is
+#: kept -- at this confidence or more, 0..1.
+DROP_ADD_CONFIDENCE: float = _env_float("DROP_ADD_CONFIDENCE", 0.75)
+
+#: A generated showy move needs deck B's strongest drop at this confidence or
+#: more to land on (djai-perform 4.2); under it the transition blends.
+SHOWY_MIN_CONFIDENCE: float = _env_float("SHOWY_MIN_CONFIDENCE", 0.7)
+
+# --- narrative (djai-perform Phase 5) -------------------------------------------
+
+#: Score picks against the set's segment and let it nudge aggression.
+NARRATIVE_ENABLED: bool = _env_bool("NARRATIVE_ENABLED", True)
+
+#: The set's segments and their lengths in minutes, in order.
+NARRATIVE_SEGMENTS: str = _env_str("NARRATIVE_SEGMENTS", "warmup:15,rise:15,peak:20,cooldown:10")
+
+#: How far the segment and the operator may move a persona's aggression.
+AGGRESSION_SPAN: float = _env_float("AGGRESSION_SPAN", 0.25)
+
+#: Key shifts of +-2 semitones for tracks whose vocals passed the round-trip
+#: check (eval/keyshift_check.py writes cache/keyshift/two_ok.json).
+KEY_SHIFT_TIER2: bool = _env_bool("KEY_SHIFT_TIER2", True)
+
+#: Off: no automatic +-1 semitone key shift on the incoming deck (an
+#: operator's `key` request still applies). A/B switch for the "watery"
+#: hunt (2026-11-02).
+KEY_SHIFT_ENABLED: bool = _env_bool("KEY_SHIFT_ENABLED", True)
+
+#: Off: no stem moves; transitions run on EQ alone, as before stems existed.
+STEMS_ENABLED: bool = _env_bool("STEMS_ENABLED", True)
+
+#: D40: a deck "without vocals" plays the instrumental a MelBand-RoFormer
+#: instrumental model wrote (cache/stems/<id>/instrumental.flac, from
+#: `python -m djai.inst_sep`), where there is one. Off: original minus the
+#: vocals stem, as before -- "watery" to the operator with either separator.
+STEMS_OWN_INSTRUMENTAL: bool = _env_bool("STEMS_OWN_INSTRUMENTAL", True)
+
+#: +-2 passes when its round trip's log-spectral distance is at most this
+#: much over the track's own +-1, dB.
+KEYSHIFT_LSD_MARGIN_DB: float = _env_float("KEYSHIFT_LSD_MARGIN_DB", 1.0)
+
+#: At aggression 1.0 a showy move needs this much less landing confidence
+#: than SHOWY_MIN_CONFIDENCE (the slack grows from aggression 0.5).
+SHOWY_AGGRESSION_SLACK: float = _env_float("SHOWY_AGGRESSION_SLACK", 0.2)
+
+# --- long-term transition memory (djai-perform Phase 6) --------------------------
+
+#: Where the memory lives when no session cache says otherwise. In a
+#: subfolder: cache/*.json are track sidecars to the crate loader.
+TRANSITION_MEMORY_PATH: str = _env_str("TRANSITION_MEMORY_PATH", "cache/memory/transition_memory.json")
+
+#: One verdict moves a weight by at most this (w <- (1-decay) w + step s).
+MEMORY_STEP: float = _env_float("MEMORY_STEP", 0.05)
+
+#: Each verdict on a key first shrinks its weight by this share: old
+#: verdicts fade as new ones arrive.
+MEMORY_DECAY: float = _env_float("MEMORY_DECAY", 0.01)
+
+#: Weights stay within +-this.
+MEMORY_BOUND: float = _env_float("MEMORY_BOUND", 1.0)
+
+#: A type's weight at the bound is worth this many doublings of its family
+#: weight in generation.
+MEMORY_TYPE_SCALE: float = _env_float("MEMORY_TYPE_SCALE", 1.0)
+#: The vocal-clash check used to let two singers overlap while deck B's low
+#: band was still cut ("the incoming vocal is not yet carrying the mix").
+#: Off (djai-perform P1.2): a voice is a voice whatever the low EQ does, so
+#: an overlap goes to the stem hand-over instead. 1 restores the exception.
+VOCAL_CLASH_LOW_CUT_EXCEPTION: bool = _env_bool("VOCAL_CLASH_LOW_CUT_EXCEPTION", False)
+
+#: Bars of riser that build into a generated spin, brake or echo out before
+#: its gesture (the window grows by as much). 0: the bare 4-bar move.
+SHOWY_SETUP_BARS: int = _env_int("SHOWY_SETUP_BARS", 4)

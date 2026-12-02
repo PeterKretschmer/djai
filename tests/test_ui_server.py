@@ -516,7 +516,7 @@ def test_a_weak_grid_or_estimated_mix_points_raise_the_row_warning(ui):
     assert rows["mid"]["warn"] is False
 
 
-def test_a_drop_on_a_stopped_deck_loads_at_the_mix_in_point(ui):
+def test_a_drop_on_a_stopped_deck_loads_at_the_very_start(ui):
     server, _client, session = ui
     engine = session.engine
     assert engine.deck("b").track is None
@@ -529,8 +529,8 @@ def test_a_drop_on_a_stopped_deck_loads_at_the_mix_in_point(ui):
     assert deck.track is not None and deck.track.analysis.track_id == "mid"
     # Parked, not running: the operator presses PLAY.
     assert deck.playing is False
-    expected = _track(session, "mid").mix_in * SAMPLE_RATE
-    assert abs(deck.position - expected) < BLOCK * 4
+    # From the top, not the mix-in: the operator dragged it in to hear it all.
+    assert deck.position == 0
 
 
 def test_a_drop_on_a_playing_deck_waits_for_the_next_phrase(ui):
@@ -698,7 +698,8 @@ def test_cue_parks_the_deck_back_at_its_mix_in(ui):
 
     server.cue_to_mix_in("b")
     drive(engine, 2, BLOCK)
-    assert engine.deck("b").position < moved
+    # A drop starts at the very top, so the mix-in is ahead of where it played.
+    assert engine.deck("b").position != moved
     expected = _track(session, "mid").mix_in * SAMPLE_RATE
     assert abs(engine.deck("b").position - expected) < BLOCK * 4
     assert not engine.deck("b").playing

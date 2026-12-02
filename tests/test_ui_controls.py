@@ -285,3 +285,248 @@ def test_the_gain_knob_says_the_engine_has_no_gain_stage(booth):
     for d in ("a", "b"):
         assert page.locator(f"#k-trim-{d} input").is_disabled()
         assert "Not supported by the engine yet" in page.locator(f"#k-trim-{d}").get_attribute("title")
+
+
+def test_a_stem_pad_takes_its_part_out_and_the_feed_says_so(booth):
+    import dataclasses
+
+    import numpy as np
+
+    _server, page, session, errors = booth
+    live = session.live_deck
+    idle = "b" if live == "a" else "a"
+    deck = session.engine.deck(live)
+    # The test crate has no stem cache: give the live deck's buffer its parts.
+    n = deck.track.audio.shape[0]
+    deck.track = dataclasses.replace(deck.track, parts=np.zeros((n, 8), np.float16))
+    sel = f"#stem-vocals-{live}"
+    _wait_engine(page, session, f"() => !document.querySelector('{sel}').disabled")
+    box = page.locator(sel).bounding_box()
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    assert box["height"] >= 44
+    assert page.evaluate(
+        "([s, x, y]) => document.elementFromPoint(x, y) === document.querySelector(s)", [sel, x, y])
+    page.mouse.click(x, y)
+    _wait_engine(page, session, f"() => state.decks.{live}.stems[0] === 0")
+    assert deck.stem_gain[0].target == 0.0
+    assert page.locator(sel).get_attribute("aria-checked") == "false"
+    assert page.locator(f"#ctl-{live}").is_visible()  # MANUAL
+    page.mouse.click(x, y)
+    _wait_engine(page, session, f"() => state.decks.{live}.stems[0] === 1")
+    # A deck whose track has no stems: the pads cannot act, and say why.
+    if session.engine.deck(idle).track is not None:
+        pad = page.locator(f"#stem-drums-{idle}")
+        assert pad.is_disabled() and "stems" in pad.get_attribute("title")
+    assert not errors
+
+
+# --- beat jumps and the needle search ---------------------------------------------------
+
+
+def _wait_ticked(page, session, js, timeout_s=6.0):
+    """As _wait_engine, ticking the scheduler too: a jump waits for the next beat."""
+    import time
+
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        drive(session.engine, 10)
+        session.scheduler.tick(session.engine.frames_played)
+        if page.evaluate(js):
+            return
+        page.wait_for_timeout(30)
+    raise AssertionError(f"the feed never showed: {js}")
+
+
+def test_seek_goes_to_the_nearest_bar_and_keeps_the_deck_in_its_track(ui):
+    server, _client, session = ui
+    live = session.live_deck
+    deck = session.engine.deck(live)
+    a = deck.track.analysis
+    bar_s = 4 * a.beat_period
+    # Paused, a jump is immediate, so what it moved is all the jump's.
+    assert server.handle_action({"type": "transport", "deck": live, "playing": False})["ok"]
+    drive(session.engine, 4)
+    for target in (30.0, a.duration_s + 60.0, -10.0):
+        before = deck.position
+        out = server.handle_action({"type": "perform", "deck": live, "op": "seek", "value": target})
+        assert out["ok"], out
+        _past_next_beat(session)
+        moved = (deck.position - before) / SAMPLE_RATE
+        assert moved / bar_s == pytest.approx(round(moved / bar_s), abs=0.1), "whole bars"
+        assert 0 <= deck.position < a.duration_s * SAMPLE_RATE
+        if target == 30.0:
+            assert abs(deck.position / SAMPLE_RATE - 30.0) < bar_s
+    assert not server.handle_action(
+        {"type": "perform", "deck": live, "op": "seek", "value": float("nan")})["ok"]
+
+
+def test_a_jump_button_and_a_click_on_the_overview_move_the_deck(booth):
+    _server, page, session, errors = booth
+    live = session.live_deck
+    deck = session.engine.deck(live)
+    a = deck.track.analysis
+    bar_s = 4 * a.beat_period
+    sel = f"#deck-{live} .jump[data-bars='4']"
+    _wait_engine(page, session, f"() => !document.querySelector(\"{sel}\").disabled")
+    box = page.locator(sel).bounding_box()
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    assert box["height"] >= 44
+    assert page.evaluate(
+        "([s, x, y]) => document.elementFromPoint(x, y) === document.querySelector(s)", [sel, x, y])
+    before = deck.position / SAMPLE_RATE
+    page.mouse.click(x, y)
+    _wait_ticked(page, session, f"() => state.decks.{live}.position_s > {before + 3.5 * bar_s}")
+    assert page.locator(f"#ctl-{live}").is_visible()  # MANUAL
+
+    # The overview strip: a click four fifths along goes to that bar.
+    ov = f"#ov-{live}"
+    box = page.locator(ov).bounding_box()
+    x, y = box["x"] + box["width"] * 0.8, box["y"] + box["height"] / 2
+    assert page.evaluate(
+        "([s, x, y]) => document.elementFromPoint(x, y) === document.querySelector(s)", [ov, x, y])
+    page.mouse.click(x, y)
+    want = 0.8 * a.duration_s
+    _wait_ticked(page, session,
+                 f"() => Math.abs(state.decks.{live}.position_s - {want}) < {1.5 * bar_s}")
+    assert not errors
+
+
+def test_dragging_the_waveform_left_pulls_the_track_forward(booth):
+    _server, page, session, errors = booth
+    live = session.live_deck
+    a = session.engine.deck(live).track.analysis
+    bar_s = 4 * a.beat_period
+    page.wait_for_function(f"() => waves.{live} && waves.{live}.duration_s > 0")
+    sel = f"#wave-{live}"
+    box = page.locator(sel).bounding_box()
+    x, y = box["x"] + box["width"] * 0.6, box["y"] + box["height"] / 2
+    assert page.evaluate(
+        "([s, x, y]) => document.elementFromPoint(x, y) === document.querySelector(s)", [sel, x, y])
+    # A quarter of a 16-bar view: four bars.
+    bars = page.evaluate("() => BAR_STEPS[zoomI]")
+    dx = box["width"] * 4 / bars
+    before = session.engine.deck(live).position / SAMPLE_RATE
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x - dx, y, steps=12)
+    # While the hand is on it, the view moves and the deck does not.
+    assert page.evaluate(f"() => scrub.{live} && scrub.{live}.offset") == pytest.approx(4 * bar_s, rel=0.05)
+    # And the label says, before letting go, which way and where to.
+    said = page.evaluate(f"() => scrubReadout('{live}')")
+    assert said["text"].startswith("Ahead ") and said["bars"] in (3, 4, 5), said
+    page.mouse.up()
+    _wait_ticked(page, session, f"() => state.decks.{live}.position_s > {before + 3.5 * bar_s}")
+    assert session.engine.deck(live).position / SAMPLE_RATE < before + 6 * bar_s
+    assert page.locator(f"#ctl-{live}").is_visible()  # MANUAL
+    # The status line confirms where it landed, in the server's words.
+    page.wait_for_function("() => document.getElementById('status').textContent.includes(' bars)')",
+                           timeout=4000)
+    assert f"(+{said['bars']} bars)" in page.locator("#status").inner_text()
+    # The view lets go once the feed carries the jump.
+    page.wait_for_function(f"() => scrub.{live} === null", timeout=4000)
+    # A click that does not drag moves nothing.
+    at = session.engine.deck(live).position
+    page.mouse.click(x, y)
+    page.wait_for_timeout(200)
+    assert page.evaluate(f"() => scrub.{live}") is None
+    assert not [c for c in session.scheduler.pending() if getattr(c, "origin", "") == "manual:seek"]
+    assert session.engine.deck(live).position == at
+    assert not errors
+
+
+def test_dragging_right_goes_back_and_says_so_down_to_the_start(booth):
+    """The operator's report (2026-11-30): repeated drags to the right walked a
+    fresh track back to its start with nothing on screen saying which way the
+    drag went. Right is back, like pulling a record; the label says so, and a
+    drag past the start says it stops there."""
+    _server, page, session, errors = booth
+    live = session.live_deck
+    deck = session.engine.deck(live)
+    bar_s = 4 * deck.track.analysis.beat_period
+    page.wait_for_function(f"() => waves.{live} && waves.{live}.duration_s > 0")
+    box = page.locator(f"#wave-{live}").bounding_box()
+    x, y = box["x"] + box["width"] * 0.3, box["y"] + box["height"] / 2
+    bars_view = page.evaluate("() => BAR_STEPS[zoomI]")
+
+    def hold(px):
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + px, y, steps=10)
+        return page.evaluate(f"() => scrubReadout('{live}')")
+
+    def let_go_and_settle():
+        page.mouse.up()
+        page.wait_for_function(f"() => scrub.{live} === null", timeout=6000)
+
+    # At the very start, a drag back cannot go anywhere, and says so.
+    assert deck.position / SAMPLE_RATE < bar_s
+    said = hold(box["width"] * 2 / bars_view)
+    assert said["text"] == "Already at the start", said
+    page.mouse.up()
+    page.wait_for_function(
+        "() => document.getElementById('status').textContent.includes('already there')", timeout=4000)
+
+    # Ten bars in: two bars to the right is back two bars, said before letting go.
+    _wait_ticked(page, session, f"() => state.decks.{live}.position_s > {10 * bar_s}", timeout_s=20.0)
+    said = hold(box["width"] * 2 / bars_view)
+    assert said["text"].startswith("Back ") and said["bars"] in (-1, -2, -3), said
+    before = deck.position / SAMPLE_RATE
+    page.mouse.up()
+    _wait_ticked(page, session, f"() => state.decks.{live}.position_s < {before - 0.5 * bar_s}")
+    page.wait_for_function(
+        f"() => document.getElementById('status').textContent.includes('({said['bars']:+d} bars)')",
+        timeout=4000)
+    page.wait_for_function(f"() => scrub.{live} === null", timeout=6000)
+
+    # A drag further back than the track has played stops at the start, and the
+    # label says the start rather than a bar count it cannot reach.
+    played_bars = deck.position / SAMPLE_RATE / bar_s
+    assert played_bars < bars_view * 0.65
+    said = hold(box["width"] * 0.68)
+    assert said["text"].startswith("Back to the start"), said
+    assert said["to"] < bar_s
+    page.mouse.up()
+    _wait_ticked(page, session, f"() => state.decks.{live}.position_s < {said['to'] + bar_s}")
+    assert deck.position >= 0.0
+    assert not errors
+
+
+# --- the floor reading (djai.crowd) ---------------------------------------------------
+
+
+def test_the_floor_message_is_accepted_and_the_feed_carries_it(ui):
+    server, _client, session = ui
+    out = server.handle_action({"type": "crowd", "reading": "thinning"})
+    assert out["type"] == "ack" and out["ok"] and out["text"].startswith("Floor thinning")
+    assert server.state()["crowd"]["reading"] == "thinning"
+    assert server.handle_action({"type": "crowd", "reading": "loud"})["ok"] is False
+    assert server.state()["crowd"]["reading"] == "thinning"
+    assert server.handle_action({"type": "crowd", "reading": ""})["ok"]
+    assert server.state()["crowd"] == {"reading": "", "minutes_left": 0.0}
+
+
+def test_a_floor_button_takes_its_own_click_and_lights_from_the_feed(booth):
+    _server, page, session, errors = booth
+    sel = '.floor-btn[data-reading="empty"]'
+    box = page.locator(sel).bounding_box()
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    # Nothing sits over the control: it takes its own click.
+    assert page.evaluate(
+        "([s, x, y]) => document.elementFromPoint(x, y) === document.querySelector(s)", [sel, x, y])
+    assert page.locator(sel).get_attribute("aria-pressed") == "false"
+    page.mouse.click(x, y)
+    _wait_engine(page, session, "() => state.crowd.reading === 'empty'")
+    assert session.crowd_reading() == "empty"
+    page.wait_for_function(
+        f"() => document.querySelector('{sel}').getAttribute('aria-pressed') === 'true'")
+    assert "min left" in page.locator(sel).get_attribute("title")
+    # Only one reading lights.
+    assert page.evaluate("() => [...document.querySelectorAll('.floor-btn')]"
+                         ".filter(b => b.getAttribute('aria-pressed') === 'true').length") == 1
+    # Pressing the lit one clears it, end to end.
+    page.mouse.click(x, y)
+    _wait_engine(page, session, "() => state.crowd.reading === ''")
+    assert session.crowd_reading() == ""
+    page.wait_for_function(
+        f"() => document.querySelector('{sel}').getAttribute('aria-pressed') === 'false'")
+    assert not errors

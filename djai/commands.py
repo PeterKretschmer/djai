@@ -130,6 +130,29 @@ class SetEQ(Command):
 
 
 @dataclass(frozen=True)
+class SetStems(Command):
+    """Set one deck's live stem levels, 0..1. ``None`` leaves a part untouched.
+
+    The pro-deck stem pads: the deck sums its four parts (djai.stems.PARTS) at
+    these levels in the callback, at once, wherever the playhead is.
+    """
+
+    deck: DeckName = "a"
+    vocals: float | None = None
+    melody: float | None = None
+    bass: float | None = None
+    drums: float | None = None
+
+    @property
+    def levels(self) -> tuple:
+        return (self.vocals, self.melody, self.bass, self.drums)
+
+    def describe(self) -> str:
+        return (f"SetStems({self.deck} vocals={self.vocals} melody={self.melody} "
+                f"bass={self.bass} drums={self.drums})")
+
+
+@dataclass(frozen=True)
 class SetGain(Command):
     """Set one deck's channel level -- the mixer fader, in command form.
 

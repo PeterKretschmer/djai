@@ -269,8 +269,13 @@ def log_events_sup(session):
     return [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def test_no_clash_while_the_incoming_low_band_is_still_cut(session):
-    """The brief's exception: B's vocal over A's is allowed while B's bass is out."""
+def test_no_clash_while_the_incoming_low_band_is_still_cut(session, monkeypatch):
+    """The old brief's exception, now behind VOCAL_CLASH_LOW_CUT_EXCEPTION:
+    B's vocal over A's is allowed while B's bass is out only when it is on
+    (djai-perform P1.2 turned it off: a voice is a voice)."""
+    from djai import config
+
+    monkeypatch.setattr(config, "VOCAL_CLASH_LOW_CUT_EXCEPTION", True)
     a = dataclasses.replace(session.crate[0], vocal_bars=[[40, 80]])
     # Deck B sings only over the first part of the window, where a bass swap
     # keeps its low band cut.
@@ -281,6 +286,10 @@ def test_no_clash_while_the_incoming_low_band_is_still_cut(session):
     assert session.supervisor.check_vocal_clash(
         a, b, start_bar_a=48, entry_bar_b=0, bars=24, envelope=env
     ) is None
+    monkeypatch.setattr(config, "VOCAL_CLASH_LOW_CUT_EXCEPTION", False)
+    assert session.supervisor.check_vocal_clash(
+        a, b, start_bar_a=48, entry_bar_b=0, bars=24, envelope=env
+    ) is not None
 
 
 def test_vocals_on_only_one_deck_never_clash(session):
@@ -653,6 +662,23 @@ def test_the_incoming_deck_enters_for_its_strongest_real_drop(session):
     b = _with_drops(session.crate[1], level, [16, 40])
     entry = session._drop_entry_frame(b, 8.0)
     assert phrase.bar_at_frame(b, entry) == pytest.approx(32.0, abs=0.3)
+
+
+def test_a_drop_the_track_is_quieter_after_is_passed_over(session, monkeypatch):
+    """D39, eval pair 14: the detector was sure of I Want You's bar 24 (the
+    kick coming back, +11 dB) but the next four bars sit under its median; the
+    bassline lands at 32 (+5 dB). The drop swap met the kick, not the drop."""
+    from djai import phrase
+
+    def level(bar):
+        return 0.1 if bar < 16 else (0.4 if bar < 32 else 1.0)
+
+    b = _with_drops(session.crate[1], level, [16, 32])
+    monkeypatch.setattr(type(session), "_is_real_drop", staticmethod(lambda t, f: True))
+    entry = session._drop_entry_frame(b, 8.0)
+    assert phrase.bar_at_frame(b, entry) == pytest.approx(24.0, abs=0.3)
+    monkeypatch.setattr(cli.config, "DROP_NEEDS_LEVEL", False)
+    assert phrase.bar_at_frame(b, session._drop_entry_frame(b, 8.0)) == pytest.approx(8.0, abs=0.3)
 
 
 def test_a_drop_must_rise_and_land_in_a_loud_part_to_count(session):

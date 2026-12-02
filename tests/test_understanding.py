@@ -173,7 +173,10 @@ def test_older_caches_still_load(tmp_path, version):
 
 
 def test_structure_validation_rejects_nonsense():
-    assert u.validate_structure([{"label": "chorus", "start_bar": 0, "end_bar": 8}], None)
+    # Phrase names (verse, chorus, bridge: djai.sections) are valid since
+    # 2026-12-01; a name that is neither a phrase nor a role is not.
+    assert u.validate_structure([{"label": "hook", "start_bar": 0, "end_bar": 8}], None)
+    assert u.validate_structure([{"label": "chorus", "start_bar": 0, "end_bar": 8}], None) is None
     assert u.validate_structure([{"label": "drop", "start_bar": 8, "end_bar": 8}], None)
     assert u.validate_structure(
         [{"label": "drop", "start_bar": 8, "end_bar": 16},
@@ -269,7 +272,7 @@ def test_the_annotate_command_reports_then_applies(real_track, tmp_path, capsys)
     (notes / "one.json").write_text(json.dumps(
         {"track": ta.title, "sections": sections, "vocal_bars": ranges}))
     (notes / "bad.json").write_text(json.dumps(
-        {"track": ta.title, "sections": [{"label": "chorus", "start_bar": 0, "end_bar": 4}]}))
+        {"track": ta.title, "sections": [{"label": "hook", "start_bar": 0, "end_bar": 4}]}))
     report = tmp_path / "report.json"
 
     assert cli.main(["annotate", str(notes), "--cache", str(cache), "--apply",

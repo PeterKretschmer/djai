@@ -326,6 +326,44 @@ def test_an_unwritable_log_dir_fails(tmp_path, monkeypatch):
     assert not check.ok and "read-only volume" in check.detail
 
 
+# --- quality --------------------------------------------------------------------
+
+
+def test_lossless_files_are_never_named(crate):
+    check = preflight.check_quality(crate, min_kbps=256, bitrate=lambda p: 64)
+    assert check.ok and not check.warnings
+    assert "3 lossless" in check.detail
+
+
+def test_low_bitrate_lossy_files_warn_by_name_and_never_fail(tmp_path):
+    tracks = [make_analysis(n, tmp_path / f"{n}.mp3") for n in ("low", "ok", "lower")]
+    rates = {"low.mp3": 128, "ok.mp3": 320, "lower.mp3": 96}
+    check = preflight.check_quality(tracks, min_kbps=256,
+                                    bitrate=lambda p: rates[Path(p).name])
+    assert check.ok
+    [warning] = check.warnings
+    assert warning.startswith("2 of 3 track(s) are lossy below 256 kbps")
+    # Worst first, every one named with its path.
+    assert warning.index("kbps  lower") < warning.index("kbps  low\n")
+    assert str(tmp_path / "low.mp3") in warning and "ok.mp3" not in warning
+    assert "1 of 3" in check.detail
+
+
+def test_an_unreadable_bitrate_is_counted_not_guessed(tmp_path):
+    tracks = [make_analysis("x", tmp_path / "x.m4a")]
+    check = preflight.check_quality(tracks, min_kbps=256, bitrate=lambda p: None)
+    assert check.ok and check.warnings == ["1 lossy track(s) whose bitrate could not be read"]
+
+
+def test_the_real_reader_reads_an_mp3_header(tmp_path):
+    # A minimal MPEG-1 Layer III frame header at 128 kbps, 44.1 kHz, repeated.
+    frame = bytes([0xFF, 0xFB, 0x90, 0x64]) + bytes(413)
+    path = tmp_path / "t.mp3"
+    path.write_bytes(frame * 40)
+    assert preflight._bitrate_kbps(str(path)) == 128
+    assert preflight._bitrate_kbps(str(tmp_path / "missing.mp3")) is None
+
+
 # --- the whole run ------------------------------------------------------------
 
 

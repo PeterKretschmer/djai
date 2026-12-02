@@ -12,6 +12,9 @@ command is listed in full in the [commands reference](reference-commands.md).
 - [Re-analyse after an update](#re-analyse-after-an-update)
 - [Free the GPU](#free-the-gpu)
 - [Inspect one transition offline](#inspect-one-transition-offline)
+- [Tag your tracks](#tag-your-tracks)
+- [Prepare a gig](#prepare-a-gig)
+- [Tell djai how the floor is](#tell-djai-how-the-floor-is)
 - [Check everything before a gig](#check-everything-before-a-gig)
 
 ## Import grids and cues from Rekordbox or Serato
@@ -170,6 +173,12 @@ memory, run it in the foreground.
 After re-analysing, re-run `python -m djai stems` only if the audio files
 changed; stems are keyed by file content, not by the analysis.
 
+The same command also brings sections up to date. Every track with stems gets
+its sections re-found from the stems and words (verse, chorus, bridge, build,
+drop, breakdown: see [phrase research](phrase-research.md)), in a couple of
+seconds a track, without re-measuring anything else. It prints one `sections`
+line per track it changes. A structure you corrected by hand is left alone.
+
 ## Free the GPU
 
 The language model stays loaded in VRAM for the whole set
@@ -202,6 +211,97 @@ two gzipped CSVs: what the automation applied per audio block, and both decks'
 beats. It is the same engine code that plays live. Without `--keep-renders` or
 `--out`, renders are deleted on exit.
 
+## Tag your tracks
+
+The audio says how a track sounds, not what it is to a crowd. Tags say that:
+
+| Tag | What it does to the picks |
+|---|---|
+| `hit` | The room knows it: a small lift, larger when the floor is thinning or empty. |
+| `anthem` | One of the night's big moments: held back until the set peaks, then strongly preferred. An opener never reaches a peak, so it never plays them. |
+| `explicit` | Not chosen on a clean night (`"clean": true` in the gig file). `clean` clears it. |
+| `block=reggaeton` | The genre block: the next pick leans to the same block, so a run of reggaeton or hip-hop holds together until something better breaks it. |
+| `era=2000s` | The same, more gently, for throwbacks. |
+| `rating=0-5` | Familiarity for songs that are not quite hits. |
+
+```bash
+python -m djai tag gasolina hit block=reggaeton era=2000s
+python -m djai tag levels anthem
+python -m djai tag                       # list every tagged song
+```
+
+At the prompt, `tag <song> <tags>` does the same mid-set, and `tags` lists
+them. `-hit` clears one tag, `clear` clears all, and a colon separates a title
+that ends in a tag word (`tag hit the road: anthem`). Tags live in
+`<cache>/library/tags.json`, so a re-analysis keeps them.
+
+A Rekordbox import seeds tags from each track's Genre, Year and Rating. It
+never overwrites a tag you set by hand. ID3 tags from downloads are not read:
+their genre is usually "Music" and their year the download's.
+
+Tags never override tempo or key. A tagged track climbs among the tracks that
+mix as well as it does; it does not jump a better-matched one.
+
+## Prepare a gig
+
+A gig file says what tonight allows. Every key is optional:
+
+```json
+{
+  "name": "Friday main room",
+  "playlist": "Friday",
+  "crate": ["Gasolina", "Levels"],
+  "must_play": ["Mr. Brightside"],
+  "do_not_play": ["Macarena"],
+  "clean": false
+}
+```
+
+- `playlist` (one name or a list) and `crate` (songs) together are the tracks
+  the autopilot may choose from. Playlists come from `djai import`. With
+  neither, the whole crate is allowed.
+- `must_play` songs join the crate and earn more as the night runs out: twice
+  as much at the end as at the start.
+- `do_not_play` always wins.
+- `clean: true` keeps tracks tagged `explicit` out of the autopilot's picks.
+
+Songs are named as at the prompt (fuzzy title and artist). Check a file first:
+
+```bash
+python -m djai gig friday.json
+```
+
+It lists what each line resolved to and anything that matched no track or more
+than one, and exits non-zero if something did not resolve. Then play with it:
+
+```bash
+python -m djai play --ui --gig friday.json
+```
+
+The gig only limits the *autopilot*. A song you ask for still plays; the reply
+warns you when the gig would not have chosen it. At the prompt: `gig` shows
+it, `gig load <file>` and `gig off` swap it, and `gig must <song>`,
+`gig never <song>` and `gig allow <song>` edit tonight's lists without a file.
+
+## Tell djai how the floor is
+
+djai measures what it plays, not who is dancing. You tell it, in one tap: the
+**Floor** buttons in the booth's status strip, or at the prompt:
+
+```text
+djai> floor thinning
+```
+
+| Reading | What changes |
+|---|---|
+| `full` | Keep doing what works: the genre block holds twice as strongly, no energy push. |
+| `thinning` | Familiar songs count double, and the next pick leans one step up in energy. |
+| `empty` | Familiar songs count triple, the genre block stops holding, the next pick leans harder up, mixes get one step bolder, and a cued track is re-chosen if its blend is not armed yet. |
+
+A reading steers for `CROWD_FRESH_MINUTES` (10 by default) and then expires,
+because a floor changes. `floor clear`, or pressing the lit button again,
+clears it sooner. `state` shows the reading and the minutes it has left.
+
 ## Check everything before a gig
 
 ```bash
@@ -212,6 +312,12 @@ It opens the audio device, checks the cache, quarantines weak grids, decodes
 every track (`--decode-limit 20` for a quick run), checks disk space and checks
 the model. Every problem is named with the track's path. If you will play
 without the model, add `--no-llm`.
+
+The `quality` check names every lossy file below `PREFLIGHT_MIN_BITRATE_KBPS`
+(256 by default). It is a warning, not a failure, but take it seriously: a
+club system shows 128 kbps damage that laptop speakers hide, and the stems and
+the key-lock stretch make it worse. Replace those files with 320 kbps or
+lossless copies, ideally extended or DJ-intro edits.
 
 Then `python -m djai devices` to confirm the output device, and pass it to
 `play --device N` so the set does not land on a different one.

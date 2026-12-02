@@ -34,6 +34,7 @@ a personal crate, a licensing question if this is ever distributed.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import logging
@@ -44,6 +45,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from djai import config
 from djai.deck import CHANNELS, SAMPLE_RATE, LoadedTrack
 
 log = logging.getLogger(__name__)
@@ -67,6 +69,10 @@ DEEP_HEADROOM_GAIN: float = 0.25
 
 #: Named mixes, as the stems they sum. These are what a deck actually plays
 #: during a stem move: one array, built here, swapped in at a bar line.
+#: The instrumental-trained model's own instrumental (D40), beside the four
+#: stems; written by :mod:`djai.inst_sep`, optional.
+INSTRUMENTAL_FILE = "instrumental.flac"
+
 MIXES: dict[str, tuple[str, ...]] = {
     "full": STEM_NAMES,
     "instrumental": ("drums", "bass", "other"),
@@ -295,7 +301,18 @@ def load_mix(
         return data * np.float32(level)
 
     removed = [name for name in STEM_NAMES if name not in names]
-    if removed and mix != "acapella" and _one_model(manifest, removed):
+    own = manifest.get("stems", {}).get("instrumental")
+    if (mix == "instrumental" and own is not None and config.STEMS_OWN_INSTRUMENTAL
+            and (folder / INSTRUMENTAL_FILE).is_file()):
+        # D40: the instrumental an instrumental-trained model wrote itself
+        # (inst_sep). original - vocals leaves a ghost of whatever the vocal
+        # stem missed, and that ghost is the "watery" sound -- with HDemucs
+        # and with a RoFormer vocal alike (operator, 2026-11-02, clips 2/3).
+        # Stored with its own gain: it can peak where the four stems do not.
+        data, _sr = sf.read(str(folder / INSTRUMENTAL_FILE), dtype="float32", always_2d=True)
+        own_gain = float(own.get("gain", 1.0)) or 1.0
+        total = data * np.float32(level * gain / own_gain)
+    elif removed and mix != "acapella" and _one_model(manifest, removed):
         # original - removed stems (Phase 7a D6). A sum of the kept stems loses
         # the -18.8 to -26.5 dB residual no stem carries -- transients, reverb
         # tails, air -- which is the "thinner, duller" symptom. Subtracting
@@ -340,6 +357,90 @@ def load_mix(
         audio = audio[:want]
     return LoadedTrack(analysis=analysis, audio=audio)
 
+#: The four parts a deck plays live, in the order of ``LoadedTrack.parts``
+#: columns and of the booth's stem pads: the split the pro apps show (Serato,
+#: rekordbox, Traktor, djay, Engine DJ). Not the model's four: ``melody`` is
+#: everything that is not vocals, drums or bass -- the model's "other" plus the
+#: residual no stem carries -- so the four sum back to the track exactly.
+PARTS: tuple[str, ...] = ("vocals", "melody", "bass", "drums")
+
+#: The AI's stem moves the live parts play exactly, as levels in PARTS order.
+#: Each is load_mix's mix exactly: the track minus the removed stems. Not
+#: ``acapella`` or ``drums_only`` (load_mix's keep the residual no stem
+#: carries, the parts put it in melody) or ``full`` (a sum of stems).
+LIVE_MIXES: dict[str, tuple[float, float, float, float]] = {
+    "original": (1.0, 1.0, 1.0, 1.0),
+    "instrumental": (0.0, 1.0, 1.0, 1.0),
+    "no_bass": (1.0, 1.0, 0.0, 1.0),
+    "no_drums": (1.0, 1.0, 1.0, 0.0),
+    "vocals_and_other": (1.0, 1.0, 0.0, 0.0),
+}
+
+
+def parts(track: LoadedTrack, cache_dir: Path) -> np.ndarray | None:
+    """The track's four live parts, ``(frames, 4 * CHANNELS)`` float16, sample
+    aligned with ``track.audio`` (guard frames included). None without stems.
+
+    CONTROL THREAD: decodes four or five FLACs, about a second. ``vocals`` is
+    the track minus the instrumental-trained model's own instrumental when it
+    exists (D40: that instrumental is the clean one), else the vocals stem;
+    ``melody`` is what is left once drums and bass come off that instrumental.
+    So vocals + melody + bass + drums == the track, to float16 rounding, and
+    muting vocals plays exactly the instrumental ``load_mix`` would.
+
+    float16 halves the memory four extra copies of a track cost (~150 MB for
+    3.5 minutes instead of ~300): its rounding sits ~66 dB under each part.
+    """
+    track = track.source if track.source is not None else track
+    if track.segments is not None or track.stretch_rate != 1.0:
+        return None
+    analysis = track.analysis
+    manifest = cached(analysis.track_id, Path(cache_dir))
+    if manifest is None:
+        return None
+    folder = stems_dir(analysis.track_id, Path(cache_dir))
+    gain = float(manifest.get("gain", 1.0)) or 1.0
+    level = 10.0 ** (float(getattr(analysis, "track_gain_db", 0.0) or 0.0) / 20.0) / gain
+    n = track.audio.shape[0]
+
+    def read(name: str, scale: float) -> np.ndarray:
+        data, _sr = sf.read(str(folder / name), dtype="float32", always_2d=True)
+        out = np.zeros((n, CHANNELS), dtype=np.float32)
+        m = min(n - 2, data.shape[0])
+        out[:m] = data[:m, :CHANNELS] * np.float32(scale)
+        return out
+
+    orig = np.zeros((n, CHANNELS), dtype=np.float32)
+    orig[:n - 2] = track.audio[:n - 2]
+    own = manifest.get("stems", {}).get("instrumental")
+    if own is not None and config.STEMS_OWN_INSTRUMENTAL and (folder / INSTRUMENTAL_FILE).is_file():
+        base = read(INSTRUMENTAL_FILE, level * gain / (float(own.get("gain", 1.0)) or 1.0))
+    else:
+        base = orig - read("vocals.flac", level)
+    drums = read("drums.flac", level)
+    bass = read("bass.flac", level)
+    out = np.empty((n, len(PARTS) * CHANNELS), dtype=np.float16)
+    for k, part in enumerate((orig - base, base - drums - bass, bass, drums)):
+        out[:, k * CHANNELS:(k + 1) * CHANNELS] = part
+    out[n - 2:] = 0.0
+    return out
+
+
+def with_parts(track: LoadedTrack, cache_dir: Path) -> LoadedTrack:
+    """``track`` carrying its live parts when its stems are cached; else as is.
+    CONTROL THREAD. Never raises: a deck without parts plays as it always did."""
+    if track is None or track.parts is not None or not config.STEMS_ENABLED:
+        return track
+    try:
+        got = parts(track, cache_dir)
+    except Exception as exc:  # noqa: BLE001 - stems are an extra, never a load failure
+        log.warning("live stems for %s failed: %s", track.title, exc)
+        return track
+    if got is None:
+        return track
+    return dataclasses.replace(track, parts=got)
+
+
 def vocal_levels(track_id: str, cache_dir: Path, bounds: list[float]) -> list[float] | None:
     """Vocals-stem level in dB for each span between consecutive ``bounds``
     (original frames). Reads only that window of the file. None without stems."""
@@ -357,6 +458,133 @@ def vocal_levels(track_id: str, cache_dir: Path, bounds: list[float]) -> list[fl
         seg = mono[max(0, int(a) - lo):max(0, int(b) - lo)]
         out.append(10.0 * np.log10(float(np.mean(seg * seg)) + 1e-12) if seg.size else -120.0)
     return out
+
+
+#: Hop of :func:`vocal_activity`, in seconds.
+VOCAL_HOP_S: float = 0.02
+#: The vocals stem is a singer only above this level, in dBFS: under it an
+#: instrumental's vocals stem is separation bleed (Animals: p95 -29 dBFS).
+VOCAL_FLOOR_DBFS: float = -36.0
+#: ... and above its own loud passages (95th percentile) minus this, in dB.
+VOCAL_RANGE_DB: float = 24.0
+#: ... and within this of its own level over the surrounding second, in dB: a
+#: pop vocal with doubles and backings never goes silent, but it dips this
+#: far between words and at breaths, and that dip is where a DJ cuts.
+VOCAL_DIP_DB: float = 6.0
+_activity: dict[tuple[str, str], tuple | None] = {}
+_activity_lock = threading.Lock()
+
+
+def vocal_activity(track_id: str, cache_dir: Path):
+    """Is the singer sounding? ``(active, hop_s)`` per :data:`VOCAL_HOP_S`
+    of the original, from the vocals stem; None without stems.
+
+    djai-perform P1.2: the one definition of "mid-word" that the hand-over
+    rules and the eval share. Sounding: over the floor (:data:`VOCAL_FLOOR_DBFS`,
+    :data:`VOCAL_RANGE_DB`) and within :data:`VOCAL_DIP_DB` of the median of
+    the surrounding second. Gaps under 40 ms (consonants) are closed so a word
+    reads as one run. Cached per track: decodes the stem once.
+    """
+    if cache_dir is None:
+        return None
+    key = (track_id, str(Path(cache_dir).resolve()))
+    with _activity_lock:
+        if key in _activity:
+            return _activity[key]
+    path = stems_dir(track_id, Path(cache_dir)) / "vocals.flac"
+    if not path.is_file():
+        out = None
+    else:
+        x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        mono = x.mean(axis=1)
+        hop = int(VOCAL_HOP_S * sr)
+        n = len(mono) // hop
+        rms = np.sqrt(np.mean(mono[: n * hop].reshape(n, hop) ** 2, axis=1) + 1e-12)
+        db = 20 * np.log10(rms)
+        floor = max(float(np.percentile(db, 95)) - VOCAL_RANGE_DB, VOCAL_FLOOR_DBFS) if n else 0.0
+        from scipy.ndimage import median_filter
+
+        local = median_filter(db, size=int(round(1.0 / VOCAL_HOP_S)) | 1, mode="nearest") if n else db
+        active = (db > floor) & (db > local - VOCAL_DIP_DB)
+        gap = int(0.04 / VOCAL_HOP_S)
+        k = 0
+        while k < n:
+            if not active[k]:
+                j = k
+                while j < n and not active[j]:
+                    j += 1
+                if 0 < k and j < n and j - k <= gap:
+                    active[k:j] = True
+                k = j
+            else:
+                k += 1
+        out = (active, hop / sr)
+    with _activity_lock:
+        _activity[key] = out
+    return out
+
+
+def voice_at(track_id: str, cache_dir: Path, frame: float) -> bool | None:
+    """Is the singer sounding at ``frame`` (original frames)? None unknown."""
+    act = vocal_activity(track_id, cache_dir)
+    if act is None:
+        return None
+    active, hop = act
+    k = int(frame / SAMPLE_RATE / hop)
+    return bool(0 <= k < len(active) and active[k])
+
+
+def voice_gap(track_id: str, cache_dir: Path, frame: float, quiet_s: float,
+              back_s: float, ahead_s: float = 0.0) -> float | None:
+    """The point nearest ``frame`` -- looking back ``back_s`` first, then
+    ahead ``ahead_s`` -- after which the singer is silent for ``quiet_s``:
+    where a voice can end without cutting a word. None if there is none or
+    no stems."""
+    act = vocal_activity(track_id, cache_dir)
+    if act is None:
+        return None
+    active, hop = act
+    need = max(1, int(round(quiet_s / hop)))
+    k0 = int(frame / SAMPLE_RATE / hop)
+
+    def quiet_from(k):
+        return 0 <= k and not active[k:k + need].any() and k + need <= len(active)
+
+    if quiet_from(k0) or (k0 >= need and not active[k0 - need:k0].any()):
+        # Already in a silence, or just at its end (a fade over a breath that
+        # ends on the bar line): nothing to move.
+        return float(frame)
+    for d in range(1, int(back_s / hop) + 1):
+        if quiet_from(k0 - d):
+            k = k0 - d
+            while k > 0 and not active[k - 1] and k0 - k < int(back_s / hop):
+                k -= 1  # the start of that silence: the word's own end
+            return (k + need / 2.0) * hop * SAMPLE_RATE  # inside the silence
+    for d in range(1, int(ahead_s / hop) + 1):
+        if quiet_from(k0 + d):
+            return (k0 + d + need / 2.0) * hop * SAMPLE_RATE
+    return None
+
+
+def line_start(track_id: str, cache_dir: Path, frame: float, quiet_s: float,
+               ahead_s: float) -> float | None:
+    """Just before the first point at or after ``frame``, within ``ahead_s``,
+    where the singer starts after at least ``quiet_s`` of silence -- inside
+    that silence: a sung line or phrase starting, never the middle of one. ``frame`` itself when the
+    singer is silent there and stays so (nothing to cut into). None if there
+    is no such point or no stems."""
+    act = vocal_activity(track_id, cache_dir)
+    if act is None:
+        return None
+    active, hop = act
+    need = max(1, int(round(quiet_s / hop)))
+    k0 = max(0, int(frame / SAMPLE_RATE / hop))
+    if k0 < len(active) and not active[k0] and k0 >= need and not active[k0 - need:k0].any():
+        return frame
+    for k in range(k0, min(len(active), k0 + int(ahead_s / hop) + 1)):
+        if active[k] and k >= need and not active[k - need:k].any():
+            return (k - need / 2.0) * hop * SAMPLE_RATE  # in the silence before it
+    return None
 
 
 def words(track_id: str, cache_dir: Path) -> list[dict] | None:

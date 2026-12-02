@@ -41,6 +41,12 @@ cut.
   muddies or clips.
 - **Plans the night** with a persona (`default`, `guetta`, `hype`, `warmup`),
   routes around your song requests, and reacts when the room's energy drops.
+  Slower sets get shorter blends (8 bars under 100 BPM, 16 under 118), as
+  hip-hop and reggaeton are mixed.
+- **Plays the gig, not just the crate.** Tag what the audio can't say (hit,
+  anthem, explicit, era, genre block); a gig file sets tonight's crate,
+  must-plays, do-not-plays and a clean mode; and one tap on **Floor** (full,
+  thinning, empty) tells it how the room is doing.
 - **Learns your taste** from "that worked" and "too early", in small bounded
   steps you can roll back.
 - **Never goes silent.** The audio callback cannot be blocked by anything else
@@ -50,8 +56,6 @@ cut.
 ## Quick start
 
 ```bash
-git clone https://github.com/PeterKretschmer/djai
-cd djai
 ollama pull llama3.1:8b
 pip install -e ".[beats,keylock]"
 
@@ -60,13 +64,13 @@ python -m djai stems                    # offline, GPU: drums/bass/vocals/other
 python -m djai analyze ./tracks/        # again: reads the stems into the analysis
 python -m djai preflight                # check everything before you play
 python -m djai play --ui --autostart    # play, with the web UI
+python -m djai play --ui --gig friday.json   # or play tonight's gig (docs/how-to.md)
 ```
 
 Python 3.11 or newer. For GPU analysis and stems, install PyTorch with
 torchaudio from PyTorch's CUDA index first. Key lock uses the Rubber Band
-command-line tool (GPL); install it so `rubberband` is on your `PATH`: macOS
-`brew install rubberband`, Debian/Ubuntu `apt install rubberband-cli`, Windows
-from [breakfastquay.com/rubberband](https://breakfastquay.com/rubberband/). The `beats` extra adds the Beat
+command-line tool, vendored for Windows under `djai/bin/rubberband/` (GPL);
+elsewhere, put `rubberband` on your `PATH`. The `beats` extra adds the Beat
 This! beat tracker and the `keylock` extra adds pylibrb for pitch-locked
 glides; without them, analysis falls back to librosa and glides resample.
 
@@ -83,12 +87,13 @@ tracks to a playing set, step by step.
 | [Tutorial: your first set](docs/tutorial-first-set.md) | install, analyse, play, steer, take over |
 | [How-to guides](docs/how-to.md) | import grids, fix a grid, take a song request, take over and hand back, record, re-analyse, free the GPU, render one transition, pre-gig checks |
 | [Commands reference](docs/reference-commands.md) | every subcommand and flag, every prompt command, the action language |
-| [Configuration reference](docs/reference-configuration.md) | all 53 environment variables, with defaults (generated from `djai/config.py`) |
+| [Configuration reference](docs/reference-configuration.md) | every environment variable, with defaults (generated from `djai/config.py`) |
 | [How djai is built](docs/explanation-architecture.md) | the three layers, the real-time rules, scheduler bands, the feature bus, the supervisor, track analysis, where data lives |
 | [How a transition is made](docs/explanation-transitions.md) | placement, generation, the energy floor, stems and vocal handoff, preview and critic |
 | [Tempo and key](docs/explanation-tempo-and-key.md) | key lock, the travelling master tempo, rides and glides, the stretch cap, key tiers and key-shift |
 | [Choosing, planning and learning](docs/explanation-planning-and-learning.md) | the selector, the set planner and personas, the closed loop, feedback |
 | [Tuning against reference sets](docs/tuning.md) | how transition defaults were measured from real DJ sets |
+| [Phrases and sections](docs/phrase-research.md) | what intros, verses, choruses, bridges, builds, drops and breakdowns are, how DJs and rekordbox tell them apart, and how djai finds them from the stems |
 | [SPEC.md](SPEC.md) | what the system must do, section by section, and how each is checked |
 | [PROGRESS.md](PROGRESS.md) | the first brief's phase reports and measurements |
 | [BLOCKERS.md](BLOCKERS.md) | known limits, deferrals and open items |
@@ -98,9 +103,13 @@ tracks to a playing set, step by step.
 The full list, with evidence, is in [BLOCKERS.md](BLOCKERS.md). The ones you
 are most likely to meet:
 
-- **Drop detection is a loudness heuristic.** "Real" drops are found from the
-  full mix's level; a vocal-only breakdown reads as quiet, and a labelled drop
-  can be wrong.
+- **Sections are heuristics.** With stems, each section is named as a DJ would
+  (verse, chorus, bridge, build, drop, breakdown) from where the drums play,
+  who sings, and which lines come back
+  ([phrase research](docs/phrase-research.md)); none was checked against a
+  person's marking, and a song that repeats its hook everywhere reads as all
+  chorus. Without stems, sections are named by loudness alone, and "real"
+  drops are found from the full mix's level.
 - **Sung words are a manual batch.** A new track gets no transcribed words
   until `scratch/phase7b/transcribe.py` runs on it, and its handovers use the
   vocal stem's level alone until then. On the test crate, 8 of 101 tracks have

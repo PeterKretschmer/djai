@@ -21,7 +21,7 @@ from djai.analysis import TrackAnalysis, load_crate
 
 #: Every check's name, in the order they run. Kept explicit so the CLI can
 #: report "not reached" for checks after an aborted one.
-CHECK_NAMES = ("devices", "crate", "grid", "decode", "ollama", "disk")
+CHECK_NAMES = ("devices", "crate", "grid", "quality", "decode", "ollama", "disk")
 
 
 @dataclass
@@ -206,6 +206,66 @@ def check_grid(
     return Check("grid", bool(selectable), detail, warnings)
 
 
+#: Formats with no encoder loss: never named by the quality check.
+LOSSLESS_EXTENSIONS = (".wav", ".flac", ".aiff", ".aif")
+
+
+def _bitrate_kbps(path: str) -> int | None:
+    """A lossy file's bitrate in kbps, or None when it cannot be read."""
+    try:
+        import mutagen
+
+        info = getattr(mutagen.File(path), "info", None)
+        rate = int(getattr(info, "bitrate", 0) or 0)
+    except Exception:
+        return None
+    return rate // 1000 if rate > 0 else None
+
+
+def check_quality(
+    crate: list[TrackAnalysis], min_kbps: int | None = None,
+    bitrate: Callable[[str], int | None] = _bitrate_kbps,
+) -> Check:
+    """Low-bitrate lossy files are named. Never a failure.
+
+    A club system shows codec damage that laptop speakers hide, and the stem
+    split and the key-lock stretch both make it louder. The fix is better
+    files (320 kbps or lossless, extended or DJ-intro edits), not code.
+    """
+    if min_kbps is None:
+        min_kbps = config.PREFLIGHT_MIN_BITRATE_KBPS
+    if not crate:
+        return Check("quality", True, "no tracks to check")
+    low: list[tuple[int, TrackAnalysis]] = []
+    unread = 0
+    lossless = 0
+    for t in crate:
+        if Path(t.path).suffix.lower() in LOSSLESS_EXTENSIONS:
+            lossless += 1
+            continue
+        kbps = bitrate(t.path)
+        if kbps is None:
+            unread += 1
+        elif kbps < min_kbps:
+            low.append((kbps, t))
+    low.sort(key=lambda p: p[0])
+    warnings = []
+    if low:
+        warnings.append(
+            f"{len(low)} of {len(crate)} track(s) are lossy below {min_kbps} kbps: "
+            f"audible on a club system, and the stems and the key-lock stretch "
+            f"make it worse. Replace them with 320 kbps or lossless copies."
+            + "".join(f"\n    {k:4d} kbps  {t.title}\n          {t.path}" for k, t in low)
+        )
+    if unread:
+        warnings.append(f"{unread} lossy track(s) whose bitrate could not be read")
+    detail = (
+        f"{len(crate) - len(low) - unread} of {len(crate)} track(s) at or above "
+        f"{min_kbps} kbps or lossless ({lossless} lossless)"
+    )
+    return Check("quality", True, detail, warnings)
+
+
 def check_decode(
     crate: list[TrackAnalysis],
     limit: int | None = None,
@@ -364,9 +424,11 @@ def run_preflight(
 
     if crate:
         checks.append(check_grid(crate))
+        checks.append(check_quality(crate))
         checks.append(check_decode(crate, limit=decode_limit, progress=progress))
     else:
         checks.append(Check("grid", False, "not reached: the crate is empty"))
+        checks.append(Check("quality", False, "not reached: the crate is empty"))
         checks.append(Check("decode", False, "not reached: the crate is empty"))
 
     checks.append(check_ollama(required=require_ollama))

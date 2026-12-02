@@ -14,8 +14,8 @@ between a blend and a clash. So each deck has **key lock**, on by default
 (`KEY_LOCK_DEFAULT`): the deck plays a copy time-stretched to the new tempo at
 the original pitch.
 
-The copy is made by the **Rubber Band** command-line tool (R3 engine, GPL;
-install it on your `PATH`), on a worker thread, never in
+The copy is made by the **Rubber Band** command-line tool (R3 engine, vendored
+for Windows under `djai/bin/rubberband/`, GPL), on a worker thread, never in
 the callback. Measured at +6%: 0.00 cents of pitch shift, transients 14 times
 cleaner than the phase vocoder it replaced, 69.5 MB peak memory per stretch.
 

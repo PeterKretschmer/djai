@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import math
 import re
+import zlib
 from dataclasses import dataclass, field
 
 from djai import config
+from djai import energy as energy_mod
+from djai import gig as gig_mod
 from djai.analysis import TrackAnalysis
 
 #: Tempo window, as a fraction of the current track's BPM. +-6% is about the
@@ -269,6 +272,17 @@ PHASE_STEP: float = 0.08
 #: how few tracks in this crate are that intense within the tempo window, not
 #: by the weight. Heavier weights do no better.
 W_PHASE: float = 3.0
+#: Weight of the set's segment target (djai-perform Phase 5): heavier than a
+#: hand-set phase, because the segment is the set's story and the score has
+#: to beat the pull of the track before.
+W_SEGMENT: float = 6.0
+#: Weight of the operator's 1-10 energy target (djai.energy): as heavy as a
+#: segment, which it replaces while one is set.
+W_ENERGY_TARGET: float = 6.0
+
+#: A remembered verdict on a hand-over (djai.memory, -1..1) is worth this
+#: much score: at the bound, about one key relation's worth.
+MEMORY_PAIR_SCALE: float = 0.8
 
 #: The same artist within this many tracks is penalised.
 ARTIST_WINDOW: int = 5
@@ -279,6 +293,22 @@ KEY_WINDOW: int = 3
 KEY_REPEAT_PENALTY: float = 0.6
 #: Two vocal-led tracks back to back is penalised.
 VOCAL_BACK_TO_BACK_PENALTY: float = 0.8
+
+#: Most score a set's seed can add to one track. Measured on the 105-track
+#: crate: the top five openers sat within 0.013 of each other, so without this
+#: the same tie broke the same way and every set opened with the same tracks.
+#: Small enough that a clear winner (Animals over the next pick by 0.4) stays.
+#: ponytail: flat uniform nudge; scale it by the score spread if 0.25 ever
+#: reshuffles too much or too little.
+VARIETY: float = 0.25
+
+
+def _variety(seed: int, current: TrackAnalysis | None, track: TrackAnalysis) -> float:
+    """0..VARIETY, fixed by the set's seed and the pair; 0 when unseeded."""
+    if not seed:
+        return 0.0
+    key = f"{seed}|{current.track_id if current else ''}|{track.track_id}"
+    return VARIETY * zlib.crc32(key.encode()) / 2 ** 32
 
 _CAMELOT_RE = re.compile(r"^(\d{1,2})([AB])$")
 
@@ -687,8 +717,28 @@ def rank_candidates(
     travel: bool = False,
     key_shift: bool = False,
     harmonic: str = "auto",
+    narrative: dict | None = None,
+    seed: int = 0,
+    gig: dict | None = None,
 ) -> list[Candidate]:
     """Score every eligible track, best first: by tier, then by score.
+
+    ``gig`` (:func:`djai.gig.score`): tags and tonight's gig --
+    ``{"tags", "must", "urgency", "familiar", "block", "peak"}``. ``peak`` may be
+    left out: the set is then at its peak when the phase is ``peak`` or the
+    segment's target reaches :data:`djai.gig.PEAK_TARGET`.
+
+    ``narrative`` (djai-perform Phase 5): ``{"target": intensity the set's
+    segment asks for now, "intensity_bias", "vocal_bias"}`` -- the set phase
+    term scores against the segment's target instead of the track before,
+    and the persona's taste tilts the score. ``narrative["energies"]``
+    (track id -> 1-10, djai.energy) keeps each pick within
+    :data:`djai.energy.MAX_JUMP` of the track before unless
+    ``narrative["energy_jump"]``; ``narrative["energy_target"]`` scores
+    tracks within one point of it best, in place of the segment target.
+
+    ``seed`` (the set's seed) adds up to :data:`VARIETY` per track, so near
+    ties break differently from one set to the next. 0 keeps it pure.
 
     The tier (:func:`pick_tier`) comes first, lexicographically: any tier-1
     pair outranks any tier-2 one, whatever the score says. Within a tier the
@@ -724,8 +774,19 @@ def rank_candidates(
     if not crate:
         return eligible
 
+    at_peak = False
+    if gig:
+        at_peak = gig.get("peak")
+        if at_peak is None:
+            target = (narrative or {}).get("target")
+            at_peak = phase == "peak" or (
+                target is not None and float(target) >= gig_mod.PEAK_TARGET)
     current_bpm = playing_bpm if playing_bpm else (current.bpm if current else None)
     current_energy = normalised_energy(current, crate) if current else 0.5
+    energies = (narrative or {}).get("energies") or {}
+    energy_target = (narrative or {}).get("energy_target")
+    energy_now = energies.get(current.track_id) if current is not None else None
+    energy_jump = bool((narrative or {}).get("energy_jump"))
     target_energy = min(
         1.0, max(0.0, current_energy + energy_direction * ENERGY_STEP * 2.0)
     )
@@ -740,6 +801,10 @@ def rank_candidates(
         # and cueable by hand -- this is the only gate, and it is not one the
         # operator passes through. See TrackAnalysis.quarantined.
         if getattr(track, "quarantined", False):
+            continue
+        track_energy = energies.get(track.track_id)
+        if (energy_now is not None and track_energy is not None and not energy_jump
+                and abs(track_energy - energy_now) > energy_mod.MAX_JUMP):
             continue
 
         path = TempoPath("direct")
@@ -778,12 +843,42 @@ def rank_candidates(
             sim = texture_similarity(current, track, history, cache_dir)
             score += _similarity_score(sim, weights)
             terms.update(_similarity_terms(sim))
-        if phase:
+        target = (narrative or {}).get("target")
+        if energy_target is not None:
+            fit = 0.5 if track_energy is None else energy_mod.target_fit(
+                track_energy, float(energy_target))
+            score += W_ENERGY_TARGET * fit
+            terms["energy_target"] = round(fit, 3)
+        elif target is not None:
+            inten = _intensity(track)
+            fit = 0.5 if inten is None else max(0.0, 1.0 - 4.0 * abs(inten - float(target)))
+            score += W_SEGMENT * fit
+            terms["segment"] = round(fit, 3)
+        elif phase:
             score += W_PHASE * phase_fit(track, current, phase)
+        pair = float(((narrative or {}).get("pair_bias") or {}).get(track.track_id, 0.0))
+        if pair:
+            # djai-perform 6.2: what the operator said about this hand-over.
+            score += MEMORY_PAIR_SCALE * pair
+            terms["memory"] = round(pair, 3)
+        ib = float((narrative or {}).get("intensity_bias", 0.0))
+        vb = float((narrative or {}).get("vocal_bias", 0.0))
+        if ib or vb:
+            inten = _intensity(track)
+            tilt = ib * (0.5 if inten is None else inten) + vb * float(
+                getattr(track, "vocal_fraction", None) or 0.0)
+            score += tilt
+            terms["taste"] = round(tilt, 3)
         if getattr(track, "review_needed", False):
             score -= REVIEW_PENALTY
+        score += _variety(seed, current, track)
 
         penalties: list[str] = []
+        if gig:
+            add, gig_terms, gig_penalties = gig_mod.score(track, current, gig, at_peak)
+            score += add
+            terms.update(gig_terms)
+            penalties.extend(gig_penalties)
         artist = getattr(track, "artist", "")
         if artist and artist.lower() in recent_artists:
             score -= ARTIST_PENALTY
@@ -875,6 +970,9 @@ def plan_journey(
     travel: bool = False,
     key_shift: bool = False,
     harmonic: str = "auto",
+    narrative: dict | None = None,
+    seed: int = 0,
+    gig: dict | None = None,
 ) -> Journey:
     """Plan the next few tracks together, and return the best plan.
 
@@ -913,10 +1011,11 @@ def plan_journey(
             ranked = rank_candidates(
                 crate, tip, seen, energy_direction, set_phase=set_phase,
                 history=list(history or []) + [c.track for c in chain],
-                cache_dir=cache_dir, weights=weights,
+                cache_dir=cache_dir, weights=weights, narrative=narrative,
                 playing_bpm=tip_bpm or None, travel=travel, key_shift=key_shift,
                 # A boost is one move, not three in a row: only the first step.
                 harmonic=harmonic if depth == 0 or harmonic != "boost" else "auto",
+                seed=seed, gig=gig,
             )
             if not ranked:
                 extended.append((score, chain, tip, seen, tip_bpm))
@@ -1004,14 +1103,16 @@ def select_next(
     weights: dict[str, float] | None = None,
     key_shift: bool = False,
     harmonic: str = "auto",
+    seed: int = 0,
+    gig: dict | None = None,
 ) -> Candidate | None:
     """Best next track, or None if nothing in the crate fits.
 
-    Pure: same inputs always give the same answer.
+    Pure: same inputs (seed included) always give the same answer.
     """
     ranked = rank_candidates(
         crate, current, played, energy_direction, bpm_tolerance,
         set_phase=set_phase, history=history, cache_dir=cache_dir, weights=weights,
-        key_shift=key_shift, harmonic=harmonic,
+        key_shift=key_shift, harmonic=harmonic, seed=seed, gig=gig,
     )
     return ranked[0] if ranked else None

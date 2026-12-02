@@ -27,6 +27,8 @@ dependencies = [
     "uvicorn[standard]>=0.27",
     # Embedded cover art for the deck strips (ID3 APIC), read by ui_server.
     "mutagen>=1.47",
+    # Progress bar for `analyze-energy` (djai.energy).
+    "tqdm>=4.66",
 ]
 
 [project.optional-dependencies]
@@ -42,6 +44,9 @@ beats = ["beat-this>=1.1", "torch>=2.0"]
 # render tempo glides and rides at original pitch -- see
 # djai.engine._RampWorker. Without it those ramps resample, as before.
 keylock = ["pylibrb>=0.1.2"]
+# Essentia danceability as an extra energy feature (djai.energy). Optional:
+# the energy score is computed without it.
+energy = ["essentia>=2.1b5"]
 
 [tool.setuptools.packages.find]
 include = ["djai*"]

@@ -639,3 +639,104 @@ def test_running_is_false_for_a_closed_stream():
     engine = Engine(blocksize=BLOCK)
     engine._stream = Closed()
     assert engine.running is False
+
+
+# --- 2026-11-25/26: a stall mid-set ----------------------------------------------
+
+
+def test_a_takeover_plays_the_live_song_from_its_playhead(engine_with_audio):
+    """Both sets: a 400 ms stall put the opening track in for 5 s, mid-set."""
+    engine = engine_with_audio
+    drive(engine, 40, BLOCK)
+    deck = engine.deck_a
+    p = player(freq=300.0)
+    dog = Watchdog(engine, p)
+    dog.take_over("audio callback stalled for 407 ms")
+    at = int(deck.position)
+    assert p.title == deck.track.title
+    assert p.position == pytest.approx(at, abs=1)
+    out = np.zeros((BLOCK, CHANNELS), dtype=np.float32)
+    engine.callback(out, BLOCK, None, None)
+    want = deck.track.audio[at:at + BLOCK] * p.gain
+    assert np.allclose(out, want, atol=1e-6), "the song carries on where it was"
+
+
+def test_with_nothing_playing_the_takeover_keeps_its_own_track(engine_with_audio):
+    engine = engine_with_audio
+    engine.deck_a.playing = False
+    p = player(freq=300.0)
+    title = p.title
+    Watchdog(engine, p).take_over("test")
+    assert p.title == title and p.position == 0
+
+
+def test_a_stream_that_stops_calling_back_is_reopened(engine_with_audio, monkeypatch):
+    """Set 1: the stream kept saying it ran, called back no more, and the
+    room heard 48 s of nothing."""
+    engine = engine_with_audio
+    engine.device = 3
+
+    class Wedged:
+        active = True
+        channels = CHANNELS
+
+        def close(self):
+            self.active = False
+
+    engine._stream = Wedged()
+    opened = _streams(monkeypatch)
+    told = []
+    dog = Watchdog(engine, player(), on_stream=told.append)
+    dog.take_over("audio callback stalled for 453 ms")
+    engine.last_callback_at = time.monotonic() - 1.0
+    dog._reopen_wedged_stream()
+    assert opened == [], "a second's stall is not a wedged stream"
+    engine.last_callback_at = time.monotonic() - 2.5
+    dog._reopen_wedged_stream()
+    assert opened == [3] and engine.running
+    assert "stopped calling back" in told[0] and "reopened on device 3" in told[0]
+
+
+def test_the_mix_runs_on_under_the_fallback_so_a_hand_back_carries_on(engine_with_audio):
+    """It froze the decks: the room heard the 5 s the fallback played again.
+    Now the hand-back sounds as if the engine had never been taken over."""
+    engine, twin = engine_with_audio, Engine(blocksize=BLOCK)
+    twin.submit(LoadTrack(deck="a", track=engine.deck_a.track, master=True))
+    twin.deck_a.gain.jump(1.0)
+    drive(twin, 2, BLOCK)
+    p = player(freq=300.0)
+    dog = Watchdog(engine, p)
+    dog.take_over("audio callback stalled for 407 ms")
+    drive(engine, 20, BLOCK)
+    drive(twin, 20, BLOCK)
+    assert p.frames_played == 20 * BLOCK, "the room heard the fallback"
+    assert engine.frames_played == twin.frames_played
+    assert engine.deck_a.position == twin.deck_a.position
+    dog.release()
+    assert np.allclose(drive(engine, 4, BLOCK), drive(twin, 4, BLOCK), atol=1e-6),         "the hand-back carries on where an untouched engine would be"
+
+
+def test_the_output_tap_stays_on_the_engine_clock_under_the_fallback(engine_with_audio):
+    """Set 2026-11-27: unheard blocks skipped the tap, so each takeover left it
+    5 s behind frames_played, and the room loop judged every later bar against
+    audio from bars away (a -20 dB "drop" on a plain breakdown)."""
+    engine = engine_with_audio
+    tap, start = engine.attach_output_tap()
+    dog = Watchdog(engine, player())
+    drive(engine, 3, BLOCK)
+    dog.take_over("test")
+    drive(engine, 10, BLOCK)
+    dog.release()
+    drive(engine, 3, BLOCK)
+    assert tap.written == engine.frames_played - start
+
+
+def test_a_render_that_throws_is_kept_for_the_monitor_to_log(engine_with_audio):
+    """The callback may not log, so it keeps the error: the set that failed
+    every block for 45 s left no trace of why."""
+    engine = engine_with_audio
+    engine._mix = None
+    out = np.zeros((BLOCK, CHANNELS), dtype=np.float32)
+    engine.callback(out, BLOCK, None, None)
+    assert isinstance(engine.render_error, TypeError)
+    assert level(out) == 0.0

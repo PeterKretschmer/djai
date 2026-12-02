@@ -1,0 +1,14 @@
+{
+  "weights": {
+    "rms_mean": 1.0,
+    "rms_p90": 0.5,
+    "low_share": 1.0,
+    "kick": 1.5,
+    "onset_rate": 1.0,
+    "flux": 1.0,
+    "centroid": 0.3,
+    "perc_ratio": 1.0,
+    "danceability": 0.5
+  },
+  "note": "Hand-set starting point. `python -m djai calibrate-energy` rewrites this file."
+}

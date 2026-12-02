@@ -269,6 +269,34 @@ h2 { font: 700 18px var(--text); color: var(--ink-2); margin: 18px 0 8px; }
 }
 .badge.on { color: #000; background: var(--c); border-color: var(--c); }
 
+/* Live stem pads. Quiet while their part plays; a part that is off is a dashed
+ * outline in the deck colour, the same "something is missing" as an empty deck. */
+.stems { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.btn.stem { min-width: 0; padding: 0 6px; font-size: 17px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn.stem[aria-checked="false"] { background: transparent; border-style: dashed; border-color: var(--c); color: var(--c); text-decoration: line-through; }
+.deck.empty .pads { display: none; }
+/* Beat jumps, quiet until pressed. Where the deck has room for eight
+ * 44px pads they share the stems' row and cost no height; else a row of their
+ * own, which a short screen with a narrow deck has no room for: there the
+ * overview strip's needle search is the way through the track. */
+.pads { display: grid; gap: 8px; }
+.jumps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.btn.jump { min-width: 0; padding: 0 4px; font-size: 16px; color: var(--ink-2); white-space: nowrap; }
+@container (min-width: 400px) { .pads { grid-template-columns: 1fr 1fr; gap: 14px; } }
+@media (max-height: 880px) { @container (max-width: 399px) { .jumps { display: none; } } }
+/* The overview strip is a needle search; the zoomed waveform is pulled by hand. */
+.ov-wrap canvas { cursor: pointer; }
+.wave-wrap canvas { cursor: grab; touch-action: none; }
+.wave-wrap canvas:active { cursor: grabbing; }
+:is(.ov-wrap, .wave-wrap) canvas.off { cursor: not-allowed; }
+/* A narrow deck (1024 wide), or the stems sharing their row with the jumps:
+ * the short names, as on a controller. */
+@container (max-width: 360px) or ((min-width: 400px) and (max-width: 640px)) {
+  .btn.stem { font-size: 0; padding: 0 2px; }
+  /* inline-block: the line-through is drawn at the short name's own size. */
+  .btn.stem::before { content: attr(data-short); font-size: 16px; display: inline-block; text-decoration: inherit; }
+}
+
 /* Where the deck is in its 8-bar phrase, and its energy: each a number over
  * its label, as BPM and Key are, with the lit cells beside it. */
 .deck-foot { display: grid; grid-template-columns: auto minmax(0, 1.4fr) minmax(0, 0.8fr); gap: 14px; align-items: end; }
@@ -832,6 +860,23 @@ body.panicking .panic { background: var(--panic); animation: hold 1.2s ease-in-o
   cursor: pointer;
 }
 .statusbar-toggle:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+/* The floor reading: three quiet steel pills, one tap each. Pressed is the
+ * feed's reading, filled in steel; nothing louder than the strip around it. */
+.floor { flex: none; display: inline-flex; align-items: center; gap: 6px; align-self: center; }
+.floor-cap { color: var(--ink-2); font-size: 14px; }
+.floor-btn {
+  min-width: var(--hit);
+  height: 28px;
+  padding: 0 10px;
+  font: 700 14px var(--text);
+  color: var(--steel);
+  background: none;
+  border: 1px solid color-mix(in srgb, var(--steel) 45%, transparent);
+  border-radius: 14px;
+  cursor: pointer;
+}
+.floor-btn[aria-pressed="true"] { color: #000; background: var(--steel); border-color: var(--steel); }
+.floor-btn:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 #status { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 700; color: var(--ink); }
 #status.quiet { color: var(--ink-2); font-weight: 500; }
 #status.pending { color: var(--ink-2); font-weight: 700; }

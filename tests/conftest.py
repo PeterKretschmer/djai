@@ -77,3 +77,23 @@ def _transition_preview_off_by_default(request, monkeypatch):
 
     monkeypatch.setattr(config, "PREVIEW_ENABLED", False)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _transition_memory_in_tmp(tmp_path, monkeypatch):
+    """Sessions in tests use the real cache/; the long-term transition memory
+    (djai-perform Phase 6) they would write there goes to the test's tmp dir."""
+    from pathlib import Path
+
+    from djai import memory
+
+    real = Path("cache").resolve()
+    original = memory.Memory.__init__
+
+    def init(self, path=None):
+        p = Path(path) if path else Path("cache/memory/transition_memory.json")
+        if real in p.resolve().parents:
+            p = tmp_path / p.name
+        original(self, p)
+
+    monkeypatch.setattr(memory.Memory, "__init__", init)

@@ -28,6 +28,7 @@ import json
 import logging
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -48,6 +49,7 @@ from djai.commands import (
     SetLoop,
     SetPitch,
     SetRate,
+    SetStems,
     StartTransition,
     SyncDeck,
 )
@@ -355,6 +357,7 @@ class Supervisor:
 
         self.interventions: int = 0
         self._last_underruns: int = 0
+        self._last_render_error: BaseException | None = None
         self._last_limiter_heavy: int = 0
         self._last_frames: int = -1
         self._last_progress: float = time.monotonic()
@@ -787,6 +790,18 @@ class Supervisor:
 
     def check_underruns(self) -> None:
         """Surface buffer underruns. The callback can only count them."""
+        exc = self.engine.render_error
+        if exc is not None and exc is not self._last_render_error:
+            self._last_render_error = exc
+            where = traceback.extract_tb(exc.__traceback__)[-3:]
+            self.log.write(
+                "render_error",
+                track_pair=self._track_pair(),
+                trigger=f"{type(exc).__name__}: {exc}",
+                action="block silenced (reported)",
+                at=[f"{f.filename.rsplit('djai', 1)[-1]}:{f.lineno} {f.name}" for f in where],
+            )
+            self._emit(f"[supervisor] audio render failed: {type(exc).__name__}: {exc}")
         current = self.engine.underruns
         if current > self._last_underruns:
             delta = current - self._last_underruns
@@ -1105,6 +1120,7 @@ class Supervisor:
         A clash of at least :data:`VOCAL_CLASH_MIN_BARS` is rejected and logged.
         Returns the reason, or None.
         """
+        from djai import config
         from djai import transition as tr
 
         if bars <= 0 or envelope is None or len(envelope) < 2:
@@ -1123,8 +1139,8 @@ class Supervisor:
             row = envelope[i]
             if row[tr.FROM_GAIN] <= VOCAL_AUDIBLE_GAIN or row[tr.TO_GAIN] <= VOCAL_AUDIBLE_GAIN:
                 continue
-            if row[tr.TO_LOW] < 0.5:
-                continue  # incoming bass still cut: the exception
+            if row[tr.TO_LOW] < 0.5 and config.VOCAL_CLASH_LOW_CUT_EXCEPTION:
+                continue  # incoming bass still cut: the old brief's exception
             if vocal_at(track_a, start_bar_a + t * bars) and vocal_at(
                 track_b, entry_bar_b + t * bars
             ):
@@ -1260,6 +1276,16 @@ class Supervisor:
                     continue
                 if not isinstance(value, (int, float)) or not 0.0 <= value <= 2.0:
                     return f"{band} gain {value!r} is out of range 0..2"
+            return None
+
+        if isinstance(cmd, SetStems):
+            if cmd.deck not in ("a", "b"):
+                return f"unknown deck {cmd.deck!r}"
+            for part, value in zip(("vocals", "melody", "bass", "drums"), cmd.levels):
+                if value is None:
+                    continue
+                if not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+                    return f"{part} level {value!r} is out of range 0..1"
             return None
 
         if isinstance(cmd, SetGain):

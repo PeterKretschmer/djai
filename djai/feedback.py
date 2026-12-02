@@ -89,6 +89,8 @@ EVENTS = (
     "forced_next", "transition_complete", "manual_control",
     # Phase 4: what was suggested, and what the operator cued.
     "suggestions_shown", "cue_added",
+    # Each transition's two 1-10 energies, the target and the style (djai.energy).
+    "energy_transition",
 )
 
 #: How many verdicts must exist before any weight moves at all.

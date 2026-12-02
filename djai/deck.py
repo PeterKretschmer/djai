@@ -73,6 +73,13 @@ DTYPE = np.float32
 #: Largest block the audio callback may ask for. Buffers are sized to this.
 MAX_BLOCK: int = 8192
 
+#: Live stems per deck (djai.stems.PARTS: vocals, melody, bass, drums).
+STEM_PARTS: int = 4
+#: Frames over which a deck crosses between its track and the sum of its live
+#: parts (~23 ms). A stem pad fades its part over a block; this covers the
+#: change of source, which on a stretched deck is not sample-identical.
+STEM_BLEND_FRAMES: int = 1024
+
 # --- EQ ----------------------------------------------------------------------
 
 #: Crossover frequencies for the 3-band EQ, in Hz.
@@ -158,6 +165,11 @@ class LoadedTrack:
     #: track's own key. A key-shifted deck's renders carry their shift, and a
     #: stem mix rendered for that deck is given the same one.
     pitch_scale: float = 1.0
+    #: Live stems (djai.stems.PARTS): ``(n_frames, 4 * CHANNELS)`` float16,
+    #: frame-for-frame with ``audio`` and rendered with it -- a stretched copy
+    #: or ramp carries its own. None when the track has no stems, or for a
+    #: stem mix, which is already one.
+    parts: np.ndarray | None = None
 
     @property
     def n_frames(self) -> int:
@@ -301,12 +313,50 @@ def time_stretch(track: LoadedTrack, rate: float) -> LoadedTrack:
             f"rate {rate:.4f} exceeds the +-{config.MAX_STRETCH_RATIO:.0%} limit"
         )
 
+    return LoadedTrack(
+        analysis=track.analysis, audio=_rubberband_tempo(track.audio, rate, f"{id(track)}"),
+        stretch_rate=float(rate), source=track,
+    )
+
+
+def render_parts(source: LoadedTrack, copy: LoadedTrack, render) -> None:
+    """Give ``copy`` -- a render of ``source`` -- its own live parts.
+
+    WORKER THREAD, after the copy has been delivered: the deck plays it at
+    once and its stem pads join it when this lands (``copy.parts`` is bound
+    once, whole, and the audio thread reads it once a block). Each part goes
+    through ``render`` (stereo in, stereo with guard frames out) exactly as the
+    track did, all four at once. Summed, stretched parts are not the stretched
+    track -- a phase vocoder is not linear: measured, the difference is as loud
+    as the music -- which is why the deck plays the track and crosses to the
+    parts only while one is off. A failure leaves ``copy`` without parts.
+    """
+    if source.parts is None:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    width = source.parts.shape[1]
+    cols = [np.ascontiguousarray(source.parts[:, k:k + CHANNELS], dtype=DTYPE)
+            for k in range(0, width, CHANNELS)]
+    with ThreadPoolExecutor(len(cols)) as pool:
+        got = list(pool.map(render, cols))
+    n = copy.audio.shape[0]
+    parts = np.zeros((n, width), dtype=source.parts.dtype)
+    for k, p in enumerate(got):
+        m = min(n - 2, p.shape[0])
+        parts[:m, k * CHANNELS:(k + 1) * CHANNELS] = p[:m]
+    copy.parts = parts
+
+
+def _rubberband_tempo(audio: np.ndarray, rate: float, tag: str) -> np.ndarray:
+    """``audio`` (guard frames included) through the Rubber Band CLI at
+    ``rate``; the result has its two guard frames again. Raises StretchError."""
     # Drop the two interpolation guard frames before stretching, then put them
     # back, so they stay silent rather than being smeared into the audio.
-    source = track.audio[:-2] if track.audio.shape[0] > 2 else track.audio
+    source = audio[:-2] if audio.shape[0] > 2 else audio
     n_in = int(source.shape[0])
 
-    stem = f"{os.getpid()}_{id(track)}_{time.monotonic_ns()}"
+    stem = f"{os.getpid()}_{tag}_{time.monotonic_ns()}"
     infile = STRETCH_TEMP_DIR / f"{stem}_in.wav"
     outfile = STRETCH_TEMP_DIR / f"{stem}_out.wav"
     try:
@@ -357,10 +407,7 @@ def time_stretch(track: LoadedTrack, rate: float) -> LoadedTrack:
                 path.unlink()
             except OSError:
                 pass
-
-    return LoadedTrack(
-        analysis=track.analysis, audio=out, stretch_rate=float(rate), source=track
-    )
+    return out
 
 
 def ramps_available() -> bool:
@@ -372,6 +419,49 @@ def ramps_available() -> bool:
 
 #: Input frames handed to the real-time stretcher per call.
 _RAMP_CHUNK: int = 1024
+
+
+def ramp_renderer(start: int, start_rate: float, steps: list[tuple[int, float]],
+                  end: int, pitch_scale: float = 1.0):
+    """The render :func:`render_ramp` makes, as a function of the stereo audio
+    it is run on -- so a track's live parts can follow the same map. Checked
+    arguments only (render_ramp checks them). WORKER THREAD."""
+    import pylibrb as rb
+
+    def body_of(data: np.ndarray) -> np.ndarray:
+        options = rb.Option.PROCESS_REALTIME | rb.Option.ENGINE_FINER
+        if pitch_scale != 1.0:
+            # A transposed voice keeps its own formants: shifted with the pitch,
+            # a singer a semitone down sounds slowed and "a bit off" once the
+            # blend is over and it plays alone (operator, 7a step 8 ear check).
+            options |= rb.Option.FORMANT_PRESERVED
+        s = rb.RubberBandStretcher(
+            SAMPLE_RATE, CHANNELS, options, 1.0 / start_rate, float(pitch_scale),
+        )
+        s.set_max_process_size(_RAMP_CHUNK)
+        pad = int(s.get_preferred_start_pad())
+        drop = int(s.get_start_delay())
+        if pad:
+            s.process(np.zeros((CHANNELS, pad), dtype=np.float32))
+        pending = list(steps)
+        rate = start_rate
+        outs = []
+        a = start
+        while a < end:
+            while pending and a >= pending[0][0]:
+                rate = pending.pop(0)[1]
+            # A chunk ends at the next step, so each rate change lands on the
+            # exact frame the segment map assumes, not up to a chunk late.
+            b = min(end, a + _RAMP_CHUNK, pending[0][0] if pending else end)
+            s.time_ratio = 1.0 / rate
+            s.process(np.ascontiguousarray(data[a:b].T, dtype=np.float32), final=b >= end)
+            got = s.retrieve_available()
+            if got.size:
+                outs.append(got)
+            a = b
+        return np.concatenate(outs, axis=1)[:, drop:].T
+
+    return body_of
 
 
 def render_ramp(
@@ -402,7 +492,7 @@ def render_ramp(
     Raises :class:`StretchError` on any failure; the caller resamples instead.
     """
     try:
-        import pylibrb as rb
+        import pylibrb  # noqa: F401 - ramp_renderer's engine
     except ImportError as exc:
         raise StretchError("pylibrb is not installed (the keylock extra)") from exc
     rates = [start_rate] + [r for _, r in steps]
@@ -414,37 +504,7 @@ def render_ramp(
     if not (0 <= start < end) or any(not (start < f <= end) for f, _ in steps):
         raise StretchError(f"ramp frames out of order: {start}..{end}, steps {steps}")
     try:
-        options = rb.Option.PROCESS_REALTIME | rb.Option.ENGINE_FINER
-        if pitch_scale != 1.0:
-            # A transposed voice keeps its own formants: shifted with the pitch,
-            # a singer a semitone down sounds slowed and "a bit off" once the
-            # blend is over and it plays alone (operator, 7a step 8 ear check).
-            options |= rb.Option.FORMANT_PRESERVED
-        s = rb.RubberBandStretcher(
-            SAMPLE_RATE, CHANNELS, options, 1.0 / start_rate, float(pitch_scale),
-        )
-        s.set_max_process_size(_RAMP_CHUNK)
-        pad = int(s.get_preferred_start_pad())
-        drop = int(s.get_start_delay())
-        if pad:
-            s.process(np.zeros((CHANNELS, pad), dtype=np.float32))
-        pending = list(steps)
-        rate = start_rate
-        outs = []
-        a = start
-        while a < end:
-            while pending and a >= pending[0][0]:
-                rate = pending.pop(0)[1]
-            # A chunk ends at the next step, so each rate change lands on the
-            # exact frame the segment map assumes, not up to a chunk late.
-            b = min(end, a + _RAMP_CHUNK, pending[0][0] if pending else end)
-            s.time_ratio = 1.0 / rate
-            s.process(np.ascontiguousarray(audio[a:b].T), final=b >= end)
-            got = s.retrieve_available()
-            if got.size:
-                outs.append(got)
-            a = b
-        body = np.concatenate(outs, axis=1)[:, drop:].T
+        body = ramp_renderer(start, start_rate, steps, end, pitch_scale)(audio)
     except Exception as exc:
         raise StretchError(f"ramp render failed: {type(exc).__name__}: {exc}") from exc
     out = np.zeros((body.shape[0] + 2, CHANNELS), dtype=DTYPE)
@@ -664,6 +724,15 @@ class Deck:
         self.eq_low = _Smoothed(1.0)
         self.eq_mid = _Smoothed(1.0)
         self.eq_high = _Smoothed(1.0)
+        #: Live stem levels, 0..1, in djai.stems.PARTS order (vocals, melody,
+        #: bass, drums). Ramped per block like the EQ; they only sound while
+        #: the buffer under the playhead carries parts.
+        self.stem_gain = [_Smoothed(1.0) for _ in range(STEM_PARTS)]
+        #: 0 plays the track, 1 the sum of its parts at those levels. Moves
+        #: over STEM_BLEND_FRAMES whenever a level leaves or returns to 1, so a
+        #: stretched deck -- whose stretched parts do not sum to its stretched
+        #: track -- crosses between the two without a step.
+        self._stem_w: float = 0.0
 
         # --- filter knob and key lock ---
         #: -1..1. Negative sweeps a low-pass down, positive a high-pass up, and
@@ -755,6 +824,23 @@ class Deck:
         self._unit = np.zeros((MAX_BLOCK, 1), dtype=DTYPE)
         self._unit_n = -1
 
+        # --- live stems (preallocated) ---
+        width = STEM_PARTS * CHANNELS
+        self._pa = np.zeros((MAX_BLOCK, width), dtype=DTYPE)
+        self._pb = np.zeros((MAX_BLOCK, width), dtype=DTYPE)
+        self._praw = np.zeros((MAX_BLOCK, width), dtype=DTYPE)
+        #: Stems are float16 (djai.stems.parts) and every buffer here float32.
+        #: numpy 2.4 refuses that cast inside np.take (2.5 allows it), so they
+        #: are taken through this scratch of their own dtype: see _take.
+        self._p16 = np.zeros((MAX_BLOCK, width), dtype=np.float16)
+        self._pxf = (np.zeros((_LOOP_XFADE, width), dtype=DTYPE),
+                     np.zeros((_LOOP_XFADE, width), dtype=DTYPE),
+                     np.zeros((_LOOP_XFADE, width), dtype=DTYPE))
+        self._pmix = np.zeros((MAX_BLOCK, CHANNELS), dtype=DTYPE)
+        self._pacc = np.zeros((MAX_BLOCK, CHANNELS), dtype=DTYPE)
+        self._ramp_s = np.zeros((MAX_BLOCK, 1), dtype=DTYPE)
+        self._ramp_w = np.zeros((MAX_BLOCK, 1), dtype=DTYPE)
+
         # --- EQ filters (Linkwitz-Riley 4th order = Butterworth 2nd, twice) ---
         # Coefficients and state stay float64 on purpose: a low-frequency
         # crossover at 250 Hz / 44.1 kHz is at a normalised frequency of 0.011,
@@ -798,6 +884,10 @@ class Deck:
             # A new record starts at its own level: no trim carried over.
             self.trim = self._trim_from = self._trim_to = 1.0
             self._trim_len = self._trim_left = 0
+            # ... and with every stem on, as a new load does on the pro decks.
+            for g in self.stem_gain:
+                g.jump(1.0)
+            self._stem_w = 0.0
         self.track = track
         exit_copy = self.ramp_exit
         if exit_copy is not None and (track is None or exit_copy.analysis is not track.analysis):
@@ -903,6 +993,18 @@ class Deck:
             self.eq_mid.set(mid)
         if high is not None:
             self.eq_high.set(high)
+
+    def set_stems(self, levels) -> None:
+        """Live stem levels, one per djai.stems.PARTS; ``None`` leaves one alone."""
+        for g, v in zip(self.stem_gain, levels):
+            if v is not None:
+                g.set(max(0.0, min(1.0, float(v))))
+
+    @property
+    def stems_live(self) -> bool:
+        """Does the buffer under the playhead carry live parts?"""
+        track = self.track
+        return track is not None and track.parts is not None
 
     def set_rate(self, rate: float) -> None:
         self.rate = float(rate)
@@ -1115,6 +1217,7 @@ class Deck:
         last: int,
         n: int,
         w0: int = 0,
+        bufs: tuple | None = None,
     ) -> None:
         """Crossfade a loop seam. AUDIO THREAD, preallocated throughout.
 
@@ -1148,9 +1251,10 @@ class Deck:
         np.subtract(cont_pos, floor, out=cont_pos)
         np.copyto(frac[:, 0], cont_pos, casting="unsafe")
 
-        a = np.take(data, i0, axis=0, out=self._xf_a[:k])
-        b = np.take(data, i1, axis=0, out=self._xf_b[:k])
-        cont = self._xf_cont[:k]
+        xa, xb, xc = bufs if bufs is not None else (self._xf_a, self._xf_b, self._xf_cont)
+        a = self._take(data, i0, xa[:k])
+        b = self._take(data, i1, xb[:k])
+        cont = xc[:k]
         np.subtract(b, a, out=cont)
         np.multiply(cont, frac, out=cont)
         np.add(cont, a, out=cont)
@@ -1257,6 +1361,84 @@ class Deck:
                     self._flt_side = -1
                     self._flt_coef = (-1, -1, -1)
             i += m
+
+    def _take(self, data: np.ndarray, idx: np.ndarray, out: np.ndarray) -> np.ndarray:
+        """Rows ``idx`` of ``data`` into ``out``. AUDIO THREAD, no allocation.
+
+        Set 2026-11-27 went silent for 45 s on numpy 2.4: a vocal hand-off
+        took float16 stems into float32 buffers, which raised every block.
+        """
+        if data.dtype == out.dtype or data.dtype != self._p16.dtype:
+            return np.take(data, idx, axis=0, out=out)
+        got = np.take(data, idx, axis=0, out=self._p16[:out.shape[0]])
+        np.copyto(out, got)
+        return out
+
+    def _mix_parts(self, raw, parts, n, step, rate, start_position, seam, seam_pos0,
+                   span, carried, carried_from, exiting, left_ramp, swapped) -> None:
+        """Blend ``raw`` toward the sum of the live parts at their levels. AUDIO THREAD.
+
+        The parts are read at exactly the positions ``raw`` was (``read`` left
+        them in ``_i0``/``_i1``/``_frac``), and every seam ``raw`` was
+        crossfaded at -- loop wrap, loop exit, jump, buffer swap -- is
+        crossfaded here from the same place, so the two layers never disagree
+        by a sample. Preallocated throughout; nothing here allocates but numpy
+        views.
+        """
+        frac = self._frac[:n]
+        pa = self._take(parts, self._i0[:n], self._pa[:n])
+        pb = self._take(parts, self._i1[:n], self._pb[:n])
+        praw = self._praw[:n]
+        np.subtract(pb, pa, out=praw)
+        np.multiply(praw, frac, out=praw)
+        np.add(praw, pa, out=praw)
+
+        last = parts.shape[0] - 2
+        bufs = self._pxf
+        if carried:
+            self._declick_seam(praw, 0, carried_from, step, 0.0, parts, last, n,
+                               w0=_LOOP_XFADE - carried, bufs=bufs)
+        if seam >= 0:
+            self._declick_seam(praw, seam, seam_pos0, step, span, parts, last, n, bufs=bufs)
+        if exiting:
+            src = left_ramp if left_ramp is not None else self.track
+            if src.parts is not None:
+                exit_base, exit_stretch = src.buffer_pos(self._exit_pos)
+                exit_step = rate / exit_stretch if exit_stretch != 1.0 else rate
+                self._declick_seam(
+                    praw, 0, exit_base, -exit_step if self._exit_flip else exit_step, 0.0,
+                    src.parts, src.parts.shape[0] - 2, n, bufs=bufs,
+                )
+        if swapped is not None and swapped.parts is not None:
+            old_base, old_stretch = swapped.buffer_pos(start_position)
+            self._declick_seam(
+                praw, 0, old_base, rate / old_stretch if old_stretch != 1.0 else rate,
+                0.0, swapped.parts, swapped.parts.shape[0] - 2, n, bufs=bufs,
+            )
+
+        mix = self._pmix[:n]
+        acc = self._pacc[:n]
+        for k, g in enumerate(self.stem_gain):
+            level = self._ramp(g, self._ramp_s, n)
+            np.multiply(praw[:, k * CHANNELS:(k + 1) * CHANNELS], level, out=acc if k else mix)
+            if k:
+                np.add(mix, acc, out=mix)
+
+        w0 = self._stem_w
+        want = 0.0 if all(g.target == 1.0 for g in self.stem_gain) else 1.0
+        move = n / STEM_BLEND_FRAMES
+        w1 = min(want, w0 + move) if want > w0 else max(want, w0 - move)
+        self._stem_w = w1
+        # raw += w * (mix - raw), w ramped from w0 to w1 across the block.
+        np.subtract(mix, raw, out=mix)
+        if w0 == w1 == 1.0:
+            np.add(raw, mix, out=raw)
+            return
+        w = self._ramp_w[:n]
+        np.multiply(self._unit[:n], DTYPE(w1 - w0), out=w)
+        np.add(w, DTYPE(w0), out=w)
+        np.multiply(mix, w, out=mix)
+        np.add(raw, mix, out=raw)
 
     def read(self, n: int) -> np.ndarray:
         """Render ``n`` frames. Returns a view of a preallocated (n, 2) buffer.
@@ -1433,6 +1615,9 @@ class Deck:
         np.add(raw, a, out=raw)
 
         carried = self._seam_rest
+        carried_from = self._seam_cont
+        exiting = self._exit_pending
+        swapped = self._swap_from
         if carried:
             # Finish the previous block's seam before anything else.
             self._seam_rest = 0
@@ -1459,7 +1644,6 @@ class Deck:
                     raw, 0, exit_base, -step if self._exit_flip else step, 0.0,
                     data, last, n,
                 )
-        swapped = self._swap_from
         if swapped is not None:
             # Key lock changed which buffer is under the playhead. Blend in
             # from the one it left, read at the same musical position.
@@ -1472,6 +1656,19 @@ class Deck:
                 rate / old_stretch if old_stretch != 1.0 else rate,
                 0.0, old_data, old_data.shape[0] - 2, n,
             )
+
+        # --- live stems ------------------------------------------------------
+        parts = track.parts
+        if parts is None:
+            # Nothing to play them from (a stem mix, a render without parts):
+            # the track as it is, and the levels wait for a buffer that has them.
+            self._stem_w = 0.0
+            for g in self.stem_gain:
+                g.cur = g.target
+        elif self._stem_w > 0.0 or any(g.target != 1.0 for g in self.stem_gain):
+            self._mix_parts(raw, parts, n, step, rate, start_position,
+                            seam, seam_pos0, span, carried, carried_from,
+                            exiting, left_ramp, swapped)
 
         # Past the end: silence the tail rather than looping the last sample.
         # Compared in buffer indices, which is what `last` and `_floor` are in.

@@ -80,6 +80,22 @@ def test_rejects_only_tracks_with_no_way_to_reach_them():
     )
 
 
+def test_seed_breaks_near_ties_but_not_clear_winners():
+    """Without a seed every set opened on the same near-tie (the 105-track
+    crate's top five openers sat within 0.013). A set's seed spreads the ties,
+    repeats itself for the same seed, and never overturns a clear winner."""
+    tied = [track(f"t{i}", 124.0) for i in range(6)]
+    assert select_next(tied, None).track.track_id == "t0"
+    openers = {select_next(tied, None, seed=s).track.track_id for s in range(1, 40)}
+    assert len(openers) >= 4
+    assert (select_next(tied, None, seed=7).track.track_id
+            == select_next(tied, None, seed=7).track.track_id)
+    current = track("now", 124.0, camelot="8A")
+    crate = [current, track("match", 124.0, camelot="8A"), track("clash", 124.0, camelot="2A")]
+    assert all(select_next(crate, current, seed=s).track.track_id == "match"
+               for s in range(1, 40))
+
+
 def test_never_returns_the_current_track():
     current = track("cur", 124.0)
     assert select_next([current], current) is None

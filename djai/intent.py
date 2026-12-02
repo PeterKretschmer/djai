@@ -69,6 +69,9 @@ ACTIONS: frozenset[str] = frozenset(
         "set_volume",
         "set_tempo",
         "set_persona",
+        # djai-perform 6.3: the operator's verdict on the last transition. The
+        # model only names the verdict; djai.memory does the arithmetic.
+        "feedback",
         "none",
     }
 )
@@ -117,6 +120,9 @@ RESPONSE_SCHEMA: dict[str, Any] = {
                 "db": {"type": "number"},
                 "bpm": {"type": "number"},
                 "persona": {"type": "string", "enum": list(PERSONA_NAMES)},
+                "verdict": {"type": "string", "enum": [
+                    "worked", "didnt", "too_early", "too_late", "more_like_this",
+                    "less_like_this"]},
             },
         },
         "reply": {"type": "string"},
@@ -140,8 +146,9 @@ set_transition_style - how the next blend is done. {"style": a style below}
 set_phase - where the set is. {"phase": "warmup"|"build"|"peak"|"cooldown", "minutes": optional}
 set_harmonic - key rules. {"key": "strict" in key, "boost" lift key once, "free" ignore key, "auto" normal}
 set_volume - master level. {"change_db": minus is quieter} or {"db": 0 is full}
-set_tempo - aim the set at a BPM. {"bpm": 60 to 200, 0 to stop}
+set_tempo - aim for a BPM. {"bpm": 60 to 200, 0 to stop}
 set_persona - DJ style. {"persona": "default"|"guetta"|"hype"|"warmup"}
+feedback - verdict. {"verdict": "worked"|"didnt"|"too_early"|"too_late"|"more_like_this"|"less_like_this"}
 cue_track - play a named song. {"query": its name, "mode": "next"|"now"|"after", "after": integer}
 none - anything else. {}
 
@@ -183,6 +190,60 @@ User: let this one trail off into a delay
 Example 6
 User: build the energy for the next 20 minutes
 {"action": "set_phase", "params": {"phase": "build", "minutes": 20}, "reply": "Building for 20 minutes."}
+"""
+
+# --- the energy tools (djai.energy) ------------------------------------------------
+#
+# Their own short call, not more lines in SYSTEM_PROMPT: that prompt is held
+# under 400 words for the 8B (tests/test_intent_ollama.py). This one runs only
+# for a line that reads as an energy request, or that the main call took for
+# set_energy or set_phase, and its "none" hands the line back unchanged.
+
+ENERGY_TOOLS: tuple[str, ...] = ("set_target_energy", "nudge_energy", "plan_energy_curve")
+
+ENERGY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "tool": {"type": "string", "enum": list(ENERGY_TOOLS) + ["none"]},
+        "level": {"type": "number", "minimum": 1, "maximum": 10},
+        "delta": {"type": "integer", "enum": [-3, -2, -1, 1, 2, 3]},
+        "minutes": {"type": "integer", "minimum": 1, "maximum": 240},
+        "jump": {"type": "boolean"},
+        "points": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
+                "clock": {"type": "string", "pattern": "^[0-2][0-9]:[0-5][0-9]$"},
+                "energy": {"type": "number", "minimum": 1, "maximum": 10},
+            },
+            "required": ["energy"],
+        }},
+    },
+    "required": ["tool"],
+}
+
+ENERGY_PROMPT = """\
+You map a DJ's energy request to one tool. Return ONLY JSON.
+Energy is 1 (opener) to 10 (peak).
+
+set_target_energy - hold the set at a level. {"level": 1 to 10, "jump": true only if told to go straight there}
+nudge_energy - move it by steps. {"delta": -3 to 3, "minutes": optional, then it returns}
+plan_energy_curve - energy over time. {"points": [{"minutes": from now, or "clock": "HH:MM" 24h, "energy": 1 to 10}]}
+none - no level, step or time named.
+
+Use only these numbers: a notch is 1, a lot is 2, cool it down is -2, peak is
+9, or the number the user said.
+
+User: bring it up a notch
+{"tool": "nudge_energy", "delta": 1}
+User: cool it down for 20 minutes
+{"tool": "nudge_energy", "delta": -2, "minutes": 20}
+User: peak at 1am
+{"tool": "plan_energy_curve", "points": [{"clock": "01:00", "energy": 9}]}
+User: keep it around 6
+{"tool": "set_target_energy", "level": 6}
+User: build the energy for the next 20 minutes
+{"tool": "none"}
 """
 
 # --- the narrative critic's note (SPEC §6) --------------------------------------
@@ -490,6 +551,53 @@ def _cue_from_text(lowered: str) -> "Intent | None":
                   reply=f"Looking up {params['query']!r}.")
 
 
+#: The energy tools from plain words: which lines go to the energy call, and
+#: the answer when the model is down. Only phrasings that carry their own
+#: number, or the fixed ones ENERGY_PROMPT names.
+_ENERGY_LEVEL_RE = re.compile(
+    r"\b(?:keep|hold|stay|sit)(?: it| things| the energy)? (?:around|at|near|about) "
+    r"(?P<n>\d{1,2}(?:\.\d)?)\b|\benergy (?:to|at|of|level) (?P<m>\d{1,2}(?:\.\d)?)\b")
+_ENERGY_PEAK_RE = re.compile(
+    r"\bpeak (?:at|by|around) (?P<h>\d{1,2})(?::(?P<min>\d{2}))? ?(?P<ampm>am|pm)?\b")
+_ENERGY_NUDGE_RE = re.compile(
+    r"\b(?:(?P<dir>up|down) a (?:notch|step)|notch (?P<dir2>up|down)|"
+    r"(?:take|bring|push|kick|pick|knock) (?:it|things|the energy) (?P<dir3>up|down)"
+    r"(?! to \d))|\b(?P<cool>cool (?:it|things) (?:down|off))\b")
+_JUMP_RE = re.compile(r"\b(straight|right away|jump|immediately|now)\b")
+
+
+def _energy_from_words(lowered: str) -> "Intent | None":
+    m = _ENERGY_LEVEL_RE.search(lowered)
+    if m:
+        level = float(m.group("n") or m.group("m"))
+        if 1 <= level <= 10:
+            params = {"level": level, "jump": bool(_JUMP_RE.search(lowered))}
+            return Intent(action="set_target_energy", params=params,
+                          reply=f"Holding around {level:g}.")
+    m = _ENERGY_PEAK_RE.search(lowered)
+    if m:
+        hour = int(m.group("h")) % 12 if m.group("ampm") else int(m.group("h"))
+        if m.group("ampm") == "pm":
+            hour += 12
+        clock = f"{hour % 24:02d}:{int(m.group('min') or 0):02d}"
+        return Intent(action="plan_energy_curve",
+                      params={"points": [{"clock": clock, "energy": 9}]},
+                      reply=f"Building to a peak at {clock}.")
+    m = _ENERGY_NUDGE_RE.search(lowered)
+    if m:
+        if m.group("cool"):
+            delta = -2
+        else:
+            delta = 1 if (m.group("dir") or m.group("dir2") or m.group("dir3")) == "up" else -1
+        params: dict[str, Any] = {"delta": delta}
+        minutes = re.search(r"\bfor (\d{1,3}) ?(minutes?|mins?)\b", lowered)
+        if minutes:
+            params["minutes"] = int(minutes.group(1))
+        return Intent(action="nudge_energy", params=params,
+                      reply="Taking the energy up." if delta > 0 else "Bringing the energy down.")
+    return None
+
+
 def keyword_intent(text: str) -> "Intent | None":
     """Best-effort action from the raw text alone. None if nothing matches.
 
@@ -500,6 +608,15 @@ def keyword_intent(text: str) -> "Intent | None":
     cue = _cue_from_text(lowered)
     if cue is not None:
         return cue
+    energy = _energy_from_words(lowered)
+    if energy is not None:
+        return energy
+    from djai import feedback as feedback_mod
+
+    verdict = feedback_mod.parse_phrase(lowered)
+    if verdict is not None:
+        return Intent(action="feedback", params={"verdict": verdict},
+                      reply=f"Noted: {verdict.replace('_', ' ')}.")
     for pattern, action in _KEYWORD_RULES:
         if not re.search(pattern, lowered):
             continue
@@ -961,6 +1078,20 @@ class IntentEngine:
         if cue is not None:
             return cue
 
+        # A line that reads as an energy request goes straight to the energy
+        # tools: the model sets the numbers, the words only route it.
+        worded = _energy_from_words((user_text or "").lower())
+        if worded is not None:
+            if self.available:
+                tool, reason = self.energy_call(user_text)
+                if tool is not None:
+                    tool.latency_s = time.time() - started
+                    return tool
+            else:
+                reason = "ollama unavailable (warmup failed)"
+            worded.fallback = worded.error = reason
+            return worded
+
         if not self.available:
             return self._fallback(
                 user_text, "ollama unavailable (warmup failed)", started
@@ -1002,8 +1133,36 @@ class IntentEngine:
             log.warning("intent parse failed (%s): %r", intent.error, text)
             return self._fallback(user_text, intent.error or "parse failed", started, text)
 
+        if intent.action in ("set_energy", "set_phase"):
+            tool, _ = self.energy_call(user_text)
+            if tool is not None:
+                intent = tool
         intent.latency_s = time.time() - started
         return intent
+
+    def energy_call(self, user_text: str) -> tuple["Intent | None", str]:
+        """Map one line onto an energy tool (:data:`ENERGY_TOOLS`). Never raises.
+
+        ``(intent, "")``, or ``(None, reason)`` when the model said "none" or
+        failed. The numbers are bounded by :data:`ENERGY_SCHEMA` here and
+        again by djai.energy.tool_args before anything uses them.
+        """
+        body = self._body(f"User: {user_text}", num_predict=120)
+        body["messages"][0]["content"] = ENERGY_PROMPT
+        body["format"] = ENERGY_SCHEMA
+        try:
+            response = self._client.post(f"{self.base_url}/api/chat", json=body)
+            response.raise_for_status()
+            data = json.loads(response.json()["message"]["content"])
+        except httpx.RequestError as exc:  # includes timeouts
+            return None, f"energy call failed: {type(exc).__name__}"
+        except (httpx.HTTPStatusError, KeyError, TypeError, ValueError) as exc:
+            return None, f"energy call unreadable: {exc}"
+        tool = data.get("tool") if isinstance(data, dict) else None
+        if tool not in ENERGY_TOOLS:
+            return None, "not an energy request"
+        params = {k: v for k, v in data.items() if k != "tool"}
+        return Intent(action=tool, params=params, reply=""), ""
 
     # --- fallback chain ------------------------------------------------------
 

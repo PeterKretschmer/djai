@@ -234,3 +234,22 @@ def test_the_grid_is_aligned_at_one_bar_zoom():
     p0, p1 = result["bucket"]
     assert p1 > p0
     assert p0 == int(np.floor((view[0] + 500 / width * span) * 400.9))
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is not installed")
+def test_the_phrase_counter_restarts_on_the_mixing_phrase_lines():
+    """Bar x/8 counts from the AI's phrase lines (phrase.phrase_lines): a drop
+    on bar 4 restarts it at 1 there, as the triangles do."""
+    result = _node("""
+      const bar = 2.0, downbeats = []; for (let i = 0; i < 40; i++) downbeats.push(i * bar);
+      const phrases = [0, 4, 12, 20].map((b) => b * bar);
+      const at = (b) => W.phraseBarIn(phrases, downbeats, b * bar + 0.3);
+      console.log(JSON.stringify({
+        bars: [0, 1, 3, 4, 5, 11, 12, 19, 20, 27, 28, 29].map(at),
+        before: W.phraseBarIn([4], downbeats, 1.0),
+        none: W.phraseBarIn([], downbeats, 10.0),
+      }));
+    """)
+    #                        0  1  3  4  5 11 12 19 20 27 28 29
+    assert result["bars"] == [1, 2, 4, 1, 2, 8, 1, 8, 1, 8, 1, 2]
+    assert result["before"] == 0 and result["none"] == 0

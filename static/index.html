@@ -61,6 +61,23 @@
         <div><span class="num" id="time-a">-:--</span><span class="cap">Elapsed</span></div>
         <div><span class="num" id="left-a">-:--</span><span class="cap">Left</span></div>
       </div>
+      <!-- Live stems, as on the pro decks: a pad per part, on until pressed. -->
+      <div class="pads">
+        <div class="stems" role="group" aria-label="Deck A stems">
+          <button class="btn stem" id="stem-vocals-a" data-part="vocals" data-short="Vox" role="switch" aria-checked="true">Vocals</button>
+          <button class="btn stem" id="stem-melody-a" data-part="melody" data-short="Mel" role="switch" aria-checked="true">Melody</button>
+          <button class="btn stem" id="stem-bass-a" data-part="bass" data-short="Bass" role="switch" aria-checked="true">Bass</button>
+          <button class="btn stem" id="stem-drums-a" data-part="drums" data-short="Drum" role="switch" aria-checked="true">Drums</button>
+        </div>
+        <!-- Beat jumps, bars each way on the next beat. The strip under the
+             waveform is the needle search: a click there goes to that bar. -->
+        <div class="jumps" role="group" aria-label="Deck A beat jump">
+          <button class="btn jump" data-bars="-16" aria-label="Deck A back 16 bars">&#9664; 16</button>
+          <button class="btn jump" data-bars="-4" aria-label="Deck A back 4 bars">&#9664; 4</button>
+          <button class="btn jump" data-bars="4" aria-label="Deck A forward 4 bars">4 &#9654;</button>
+          <button class="btn jump" data-bars="16" aria-label="Deck A forward 16 bars">16 &#9654;</button>
+        </div>
+      </div>
       <!-- Phrase and energy read like BPM and key: a number over its label. -->
       <div class="deck-foot">
         <!-- Bottom left, as on a CDJ. Either one takes the deck over. -->
@@ -143,6 +160,23 @@
         <div><span class="num" id="key-b">--</span><span class="cap">Key</span></div>
         <div><span class="num" id="time-b">-:--</span><span class="cap">Elapsed</span></div>
         <div><span class="num" id="left-b">-:--</span><span class="cap">Left</span></div>
+      </div>
+      <!-- Live stems, as on the pro decks: a pad per part, on until pressed. -->
+      <div class="pads">
+        <div class="stems" role="group" aria-label="Deck B stems">
+          <button class="btn stem" id="stem-vocals-b" data-part="vocals" data-short="Vox" role="switch" aria-checked="true">Vocals</button>
+          <button class="btn stem" id="stem-melody-b" data-part="melody" data-short="Mel" role="switch" aria-checked="true">Melody</button>
+          <button class="btn stem" id="stem-bass-b" data-part="bass" data-short="Bass" role="switch" aria-checked="true">Bass</button>
+          <button class="btn stem" id="stem-drums-b" data-part="drums" data-short="Drum" role="switch" aria-checked="true">Drums</button>
+        </div>
+        <!-- Beat jumps, bars each way on the next beat. The strip under the
+             waveform is the needle search: a click there goes to that bar. -->
+        <div class="jumps" role="group" aria-label="Deck B beat jump">
+          <button class="btn jump" data-bars="-16" aria-label="Deck B back 16 bars">&#9664; 16</button>
+          <button class="btn jump" data-bars="-4" aria-label="Deck B back 4 bars">&#9664; 4</button>
+          <button class="btn jump" data-bars="4" aria-label="Deck B forward 4 bars">4 &#9654;</button>
+          <button class="btn jump" data-bars="16" aria-label="Deck B forward 16 bars">16 &#9654;</button>
+        </div>
       </div>
       <!-- Phrase and energy read like BPM and key: a number over its label. -->
       <div class="deck-foot">
@@ -265,6 +299,17 @@
     <span id="status" aria-live="polite">Connecting</span>
     <span id="s-llm" class="llm">Model --</span>
     <span id="s-tempo" class="tempo-mode">Tempo --</span>
+    <!-- The operator's one-tap word on the dance floor (djai.crowd). The
+         pressed one is the feed's reading; pressing it again clears it. -->
+    <span class="floor" role="group" aria-label="How full is the dance floor">
+      <span class="floor-cap">Floor</span>
+      <button class="floor-btn" type="button" data-reading="full" aria-pressed="false"
+        title="Floor full: stay in the groove and keep the genre block going">Full</button>
+      <button class="floor-btn" type="button" data-reading="thinning" aria-pressed="false"
+        title="Floor thinning: reach for songs the room knows, one step up in energy">Thinning</button>
+      <button class="floor-btn" type="button" data-reading="empty" aria-pressed="false"
+        title="Floor empty: switch it up with familiar songs and bolder mixes; re-picks the cued track">Empty</button>
+    </span>
     <button class="statusbar-toggle" id="status-toggle" type="button" aria-expanded="false" aria-controls="statusbar">More</button>
   </footer>
 </div>

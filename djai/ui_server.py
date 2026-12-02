@@ -55,6 +55,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from djai import config, glue, phrase
+from djai import sections as sections_mod
 from djai import transition as tr_module
 from djai import waveform as waveform_mod
 from djai.selector import SET_PHASES
@@ -67,6 +68,7 @@ from djai.commands import (
     LoadTrack,
     SetEQ,
     SetGain,
+    SetStems,
     Stop,
 )
 from djai.deck import SAMPLE_RATE
@@ -170,6 +172,8 @@ class UIServer:
         #: the deck's existing audio, and a re-drag of a recent track should
         #: not pay for a second decode.
         self._decoded: dict[str, Any] = {}
+        #: Track id -> has cached stems: the pads' disabled title, read once.
+        self._has_stems: dict[str, bool] = {}
         #: Whether the loop's exception handler has been quietened yet.
         self._quietened: bool = False
 
@@ -379,6 +383,14 @@ class UIServer:
                 "remaining_s": st.remaining_seconds,
                 "gain": st.gain,
                 "eq": list(st.eq),
+                # The live stem pads: levels in djai.stems.PARTS order, and why
+                # they cannot act when they cannot (None when they can).
+                "stems": [round(g.target, 3) for g in d.stem_gain],
+                "stems_off": self._stems_off(d),
+                # Why the jump buttons and the needle search cannot act, or None.
+                "move_off": ("Load a track first" if d.track is None
+                             else "The deck is in a mix: jumps come back after it"
+                             if engine.deck_in_transition(name) else None),
                 "rate": st.rate,
                 "stretched": bool(d.track.is_stretched) if d.track else False,
                 "key_lock": st.key_lock,
@@ -428,6 +440,9 @@ class UIServer:
                 "target": session.tempo_target,
                 "curve": list(session.tempo_curve[:2]) if session.tempo_curve else None,
             },
+            # The operator's word on the floor (djai.crowd): the reading while
+            # it is fresh ("" when none) and how many minutes it still steers.
+            "crowd": session.crowd_state(),
             "live_deck": session.live_deck,
             "decks": decks,
             "drift_ms": self._drift_ms(),
@@ -440,6 +455,10 @@ class UIServer:
                 "requested_style": session.transition_style,
                 "planned_style": session.last_transition_choice[0],
                 "planned_rule": session.last_transition_choice[1],
+                # One line each on why the armed transition and the cued track
+                # were chosen (djai-perform P0.2); the full record is in the log.
+                "why": getattr(session, "transition_why", ""),
+                "pick_why": getattr(session, "pick_why", ""),
                 "styles": list(tr_module.STYLE_CHOICES),
                 # The set arc: where the operator (or the model) says the set
                 # is, and the phases it may be set to.
@@ -613,13 +632,12 @@ class UIServer:
         if cached is not None:
             return cached
 
-        bar_s = phrase.BEATS_PER_BAR * 60.0 / analysis.bpm if analysis.bpm else 2.0
-        first = analysis.first_downbeat
-        phrases = []
-        t = first
-        while t < analysis.duration_s:
-            phrases.append(round(t, 3))
-            t += bar_s * 8
+        # The phrase lines the AI mixes on (phrase.phrase_lines): the 8-bar
+        # grid of the section in force, not a count from bar 1. A track whose
+        # breakdown starts on bar 4 phrases on 4, 12, 20 through it.
+        phrases = [round(phrase.frame_at_bar(analysis, n) / SAMPLE_RATE, 3)
+                   for n in phrase.phrase_lines(analysis)]
+        phrases = [t for t in phrases if 0.0 <= t < analysis.duration_s]
         payload = {
             "track_id": analysis.track_id,
             "title": analysis.title,
@@ -640,9 +658,12 @@ class UIServer:
             "review_needed": bool(analysis.review_needed),
             "tempo_ambiguous": bool(analysis.tempo_ambiguous),
             # Structure, as times, for the section strip above the bands.
+            # The phrase is the name (verse, chorus, ...); the role colours it
+            # (drop: the full beat; build; breakdown: no beat): djai.sections.
             "sections": [
                 {
                     "label": s["label"],
+                    "role": sections_mod.role(s),
                     "start_s": round(phrase.frame_at_bar(analysis, s["start_bar"]) / SAMPLE_RATE, 4),
                     "end_s": round(phrase.frame_at_bar(analysis, s["end_bar"]) / SAMPLE_RATE, 4),
                 }
@@ -949,7 +970,9 @@ class UIServer:
             self._decoded[analysis.track_id] = loaded
             if len(self._decoded) > 6:
                 self._decoded.pop(next(iter(self._decoded)))
-        return loaded
+        # Parts outside the memo: they are twice the track (D41), and six
+        # memoised tracks with parts held 1.3 GB. Only a loaded deck keeps them.
+        return cli.stems_mod.with_parts(loaded, self.session.cache_dir)
 
     def _takes_master_clock(self, deck_name: str) -> bool:
         """Should a deck about to play drive the master beat clock?
@@ -1006,9 +1029,11 @@ class UIServer:
     def load_deck(self, deck_name: str, track_id: str) -> dict[str, Any]:
         """Drop a library track on a deck. **Worker thread only** -- decodes.
 
-        A stopped deck takes the track at once, parked at its mix-in. A playing
-        deck is never interrupted: the load is quantized to the next phrase
-        boundary, which is the same rule every manual action in the REPL obeys.
+        A stopped deck takes the track at once, parked at its very start (the
+        operator dragged it in to hear it from the top; CUE still jumps to the
+        mix-in). A playing deck is never interrupted: the load is quantized to
+        the next phrase boundary, which is the same rule every manual action
+        in the REPL obeys.
         """
         if deck_name not in ("a", "b"):
             return {"ok": False, "error": f"unknown deck {deck_name!r}"}
@@ -1021,7 +1046,7 @@ class UIServer:
         engine = self.session.engine
         deck = engine.deck(deck_name)
         loaded = self._decode(analysis)
-        start = int(analysis.mix_in * SAMPLE_RATE)
+        start = 0
         self.hold_automation(True, reason=f"load onto deck {deck_name.upper()}")
 
         if deck.track is None or not deck.playing:
@@ -1248,6 +1273,50 @@ class UIServer:
         self.session.operator_touched(deck_name)
         return {"ok": True, "deck": deck_name, "handed_over": handed_over}
 
+    def _stems_off(self, d) -> str | None:
+        """Why a deck's stem pads cannot act right now, or None if they can."""
+        if d.track is None:
+            return "Load a track first"
+        if d.stems_live:
+            return None
+        if not config.STEMS_ENABLED:
+            return "Live stems are off (STEMS_ENABLED=0)"
+        track_id = d.track.analysis.track_id
+        has = self._has_stems.get(track_id)
+        if has is None:
+            from djai import stems
+
+            has = self._has_stems[track_id] = (
+                stems.cached(track_id, self.session.cache_dir) is not None)
+        if not has:
+            return "No stems for this track yet: run python -m djai stems"
+        return "The AI's stem move is playing; the pads come back after it"
+
+    def apply_stems(self, deck_name: str, part: str, level: object) -> dict[str, Any]:
+        """A stem pad: one live part of one deck to ``level`` (0 off, 1 on)."""
+        from djai.stems import PARTS
+
+        if deck_name not in ("a", "b"):
+            return {"ok": False, "error": f"unknown deck {deck_name!r}"}
+        if part not in PARTS:
+            return {"ok": False, "error": f"unknown stem {part!r}; one of {', '.join(PARTS)}"}
+        try:
+            v = float(level)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            v = float("nan")
+        if not np.isfinite(v):
+            return {"ok": False, "error": "bad stem level: not a number"}
+        why = self._stems_off(self.session.engine.deck(deck_name))
+        if why is not None:
+            return {"ok": False, "error": why}
+        v = max(0.0, min(1.0, v))
+        # The hand wins: an AI stem level queued for this deck would undo it.
+        self.session.scheduler.cancel_matching(
+            lambda c: isinstance(c, SetStems) and c.deck == deck_name)
+        self._submit(SetStems(deck=deck_name, **{part: v}, execute_at=IMMEDIATE, origin="ui:stems"))
+        self.session.operator_touched(deck_name)
+        return {"ok": True, "deck": deck_name, "part": part, "level": v}
+
     def apply_filter(
         self, deck_name: str, position: object, resonance: object = None
     ) -> dict[str, Any]:
@@ -1431,7 +1500,7 @@ class UIServer:
     #: Performance ops the page may send, and the Session method each runs.
     PERFORM_OPS = (
         "loop_in", "loop_out", "loop_exit", "loop_halve", "loop_double", "auto_loop",
-        "roll", "roll_off", "jump", "pitch", "pitch_reset", "sync", "quantize",
+        "roll", "roll_off", "jump", "seek", "pitch", "pitch_reset", "sync", "quantize",
     )
 
     def perform(self, deck_name: str, op: str, value: object = None) -> dict[str, Any]:
@@ -1456,6 +1525,8 @@ class UIServer:
                 text = session.roll_off(deck_name)
             elif op == "jump":
                 text = session.beat_jump(deck_name, int(value))  # type: ignore[arg-type]
+            elif op == "seek":
+                text = session.seek(deck_name, float(value))  # type: ignore[arg-type]
             elif op == "pitch":
                 text = session.set_pitch(deck_name, float(value))  # type: ignore[arg-type]
             elif op == "pitch_reset":
@@ -1471,6 +1542,14 @@ class UIServer:
         refused = text.startswith("Refused")
         return {"ok": not refused, "deck": deck_name, "op": op, "text": text,
                 "refused": refused}
+
+    def set_crowd(self, reading: str) -> dict[str, Any]:
+        """The floor reading, through the same Session method as `floor`."""
+        reading = str(reading or "").strip().lower()
+        if reading not in ("full", "thinning", "empty", ""):
+            return {"ok": False, "error": f"unknown floor reading {reading!r}"}
+        text = self.session.set_crowd(reading, origin="booth")
+        return {"ok": True, "reading": reading, "text": text}
 
     def apply_phase(self, phase: str) -> dict[str, Any]:
         """Set the set phase, through the same Session method as the REPL."""
@@ -1510,6 +1589,8 @@ class UIServer:
             out = self.apply_eq(
                 deck, msg.get("low"), msg.get("mid"), msg.get("high")
             )
+        elif kind == "stems":
+            out = self.apply_stems(deck, str(msg.get("part", "")), msg.get("level"))
         elif kind == "filter":
             out = self.apply_filter(deck, msg.get("position", 0.0), msg.get("resonance"))
         elif kind == "keylock":
@@ -1531,6 +1612,8 @@ class UIServer:
             out = self.set_style(str(msg.get("style", "auto")))
         elif kind == "phase":
             out = self.apply_phase(str(msg.get("phase", "auto")))
+        elif kind == "crowd":
+            out = self.set_crowd(str(msg.get("reading", "")))
         elif kind == "perform":
             out = self.perform(deck, str(msg.get("op", "")), msg.get("value"))
         elif kind == "frame_stats":

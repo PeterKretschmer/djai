@@ -51,6 +51,40 @@ from djai import config
 #: Total length of the transition, in bars. Config-driven; default 16.
 TRANSITION_BARS: float = config.TRANSITION_BARS
 
+
+def parse_zones(text: str) -> tuple[tuple[float, float], ...]:
+    """``"100:8,118:16"`` -> ``((100.0, 8.0), (118.0, 16.0))``, sorted by tempo.
+    A pair that does not read is skipped rather than failing the set."""
+    zones = []
+    for part in (text or "").split(","):
+        bpm, _, bars = part.strip().partition(":")
+        try:
+            zones.append((float(bpm), float(bars)))
+        except ValueError:
+            continue
+    return tuple(sorted(z for z in zones if z[0] > 0 and z[1] > 0))
+
+
+#: The longest generated blend per tempo zone (config.TRANSITION_ZONE_BARS).
+TEMPO_ZONES: tuple[tuple[float, float], ...] = parse_zones(config.TRANSITION_ZONE_BARS)
+
+
+def zone_max_bars(bpm: float | None,
+                  zones: tuple[tuple[float, float], ...] | None = None) -> float | None:
+    """The longest blend a set at ``bpm`` gets, or None when uncapped.
+
+    Open-format craft: below ~100 BPM (hip-hop, R&B, reggaeton) a mix is a
+    quick blend on a hook or a cut on the one; long blends belong to house and
+    EDM. Unknown tempo is uncapped.
+    """
+    zones = TEMPO_ZONES if zones is None else zones
+    if not bpm or bpm <= 0:
+        return None
+    for below, bars in zones:
+        if bpm < below:
+            return bars
+    return None
+
 #: Where the low band hands over, as a fraction of the transition. 0.5 puts it
 #: at the midpoint, where both decks are at equal gain.
 BASS_SWAP_AT: float = 0.5
@@ -457,6 +491,13 @@ class TransitionParams:
             return None
 
 
+#: Styles that are only themselves when both tracks' drops line up.
+DROP_STYLES: frozenset = frozenset({"drop_swap", "double_drop"})
+#: What a drop style plays when no drops line up (P1.3, DECISIONS.md): the
+#: same low-end hand-over, on a phrase line.
+DROP_STYLE_ALTERNATIVE: str = "bass_swap"
+
+
 def preset_params(style: str, transition_bars: float | None = None) -> TransitionParams:
     """The named styles, expressed in the parameter space.
 
@@ -544,6 +585,9 @@ def preset_params(style: str, transition_bars: float | None = None) -> Transitio
             filter_resonance=FILTER_SWEEP_RESONANCE, echo_bars=2,
             intensity=0.85, name="filter_echo",
         )
+    if style != "bass_swap":
+        import logging
+        logging.getLogger(__name__).warning("unknown style %r: bass_swap preset", style)
     swap = bass_swap_bar(length) if config.TRANSITION_BASS_SWAP_ON_PHRASE else length * BASS_SWAP_AT
     return TransitionParams(
         length_bars=length, curve="equal_power",
@@ -937,6 +981,12 @@ def _curve_pair(shape: str, t: float) -> tuple[float, float]:
     if shape == "s_curve":
         s = t * t * (3.0 - 2.0 * t)
         return math.cos(_HALF_PI * s), math.sin(_HALF_PI * s)
+    if shape == "hold_out":
+        # Floor repair only, never designed (not in CURVES): the outgoing deck
+        # holds like slow_in, the incoming arrives on the s_curve. slow_in held
+        # deck B down too, and She Makes Me Go came in "a bit weak" (D39).
+        s = t * t * (3.0 - 2.0 * t)
+        return math.cos(_HALF_PI * (t * t)), math.sin(_HALF_PI * s)
     # equal_power, and anything unrecognised, which the supervisor will have
     # rejected long before it reaches here.
     return math.cos(_HALF_PI * t), math.sin(_HALF_PI * t)
@@ -990,8 +1040,18 @@ def _row_from_params(p: TransitionParams, t: float, row) -> None:
         # it took deck A's bass away before deck B's arrived (Phase 7b D24;
         # ear check: #5's "gap with no energy", #6). Swap the bass, then
         # filter the outgoing.
-        start = 0.0 if p.low_swap_bar is None else min(0.85, float(p.low_swap_bar) / length)
-        row[FROM_FILTER] = depth * _segment(t, start, 0.9)
+        # From the swap's END: from its start, deck A was high-passed out of
+        # its bass while deck B's low band was still ramping up (eval pair 6,
+        # 1.5 s with neither).
+        # The old 0.85 cap started it before a late swap (bar 21 of 24).
+        if p.low_swap_bar is None:
+            start, end = 0.0, 0.9
+        elif config.TRANSITION_HP_AFTER_SWAP:
+            start = (float(p.low_swap_bar) + float(p.low_swap_bars)) / length
+            end = max(0.9, start + 0.05)
+        else:
+            start, end = min(0.85, float(p.low_swap_bar) / length), 0.9
+        row[FROM_FILTER] = depth * _segment(t, start, end)
         row[FILTER_RES] = p.filter_resonance
     elif p.filter_sweep == "lp_in":
         # Deck B arrives low-passed and opens up.
@@ -1364,10 +1424,27 @@ def carry_when_a_thins(params: "TransitionParams", a_bass=None, b_bass=None,
             f"deck B carries from bar {gap}, where deck A's music loses its bass ({what})")
 
 
+#: Blend presets the floor repair covers (djai-perform P1.1): their whole
+#: point is a continuous low end. Short exits and drop styles break the
+#: floor on purpose.
+FLOOR_PRESETS: frozenset = frozenset({"bass_swap", "filter_sweep"})
+
+#: In the floor repair's choice, one bar with no bass at all costs as much as
+#: this many bars of two basslines (djai-perform P1.1): a hole is dead space
+#: in the room, a doubled bar is mud. Only options that add no doubled bar
+#: are weighed, so today this orders holes alone.
+FLOOR_HOLE_COST: float = 2.0
+
+
 def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
                  bpm: float, sample_rate: int = 44100, a_level=None, b_level=None,
-                 a_bass=None, b_bass=None):
+                 a_bass=None, b_bass=None, a_voice_until: float | None = None):
     """Bring deck B's low end in where a designed blend would leave no floor.
+
+    ``a_voice_until``: the design bar by which deck A's voice has gone (its
+    instrumental stem move). Only then may deck A be kept up for bars only
+    it can fill (``TRANSITION_FLOOR_HOLDS_A``): kept up while it still sings,
+    its voice rides over deck B's (eval pair 15, 1.8 s). None: not kept up.
 
     Returns ``(params, note)``; the note is None when nothing changed. The
     envelope-only cut-out is a high-pass taking deck A's bass away before
@@ -1395,11 +1472,20 @@ def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
         a_bass = b_bass = None
     bars = float(params.length_bars)
     before = (params.deck_b_low_delay_bars, params.low_swap_bar)
+    curve_before = params.curve
 
     def repaired(params, a_bass, b_bass):
-        for _ in range(8):
+        for _ in range(10):
             env = build_envelope_from_params(params, total_frames, blocksize, bpm, sample_rate)
             bad = floor_bars(env, bars, a_bass=a_bass, b_bass=b_bass)
+            faded = []
+            # Bars only deck A can fill: its music has bass there and deck B's
+            # has none yet, but deck A's fader is already too low (pair 6 of
+            # the eval: There She Goes faded to 0.18 two bars before She Makes
+            # Me Go's bass arrived, 6 s with none). Deck B's levers cannot help.
+            a_only = ([k for k in bad if int(k) < min(len(a_bass), len(b_bass))
+                       and a_bass[int(k)] and not b_bass[int(k)]]
+                      if a_bass is not None and b_bass is not None else [])
             if b_bass is not None:
                 # Round 6 (#11, "some dead zone between tracks"): only a bar
                 # deck B's low end can fill -- its music has bass there, before
@@ -1409,9 +1495,32 @@ def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
                 ramp = int(-(-float(params.low_swap_bars) // 1))
                 reach = max(float(params.deck_b_low_delay_bars),
                             float(params.low_swap_bar + ramp) if params.low_swap_bar is not None else 0.0)
-                bad = [k for k in bad if int(k) < len(b_bass) and b_bass[int(k)] and k < reach]
-            if not bad:
+                fillable = [k for k in bad if int(k) < len(b_bass) and b_bass[int(k)]]
+                bad = [k for k in fillable if k < reach]
+                # djai-perform P1.1: past the swap, deck B's low end is open
+                # and its music has bass, but its fader is too low to carry
+                # the floor -- deck A's music lost its bass early (Wild Ones
+                # into Animals: 11 bars with none). Only deck B's fader can
+                # fill those bars.
+                faded = [k for k in fillable if k >= reach]
+            if not bad and not faded:
+                if (a_only and config.TRANSITION_FLOOR_HOLDS_A
+                        and a_voice_until is not None and a_voice_until <= a_only[0]
+                        and params.curve not in ("slow_in", "fast_in", "hold_out")):
+                    # Deck A stays up (hold_out), the mirror of the fast_in
+                    # lever below; deck B still arrives on time. Kept by the
+                    # choice at the end only if it leaves fewer holes.
+                    params = dataclasses.replace(params, curve="hold_out")
+                    continue
                 break
+            if not bad:
+                # Only with a managed swap: without one both low bands stay
+                # open, and a louder deck B under deck A's returning bass is
+                # two basslines (to-do 4.9).
+                if params.curve == "fast_in" or params.low_swap_bar is None:
+                    break
+                params = dataclasses.replace(params, curve="fast_in")
+                continue
             first = int(bad[0])
             if params.deck_b_low_delay_bars > first:
                 params = dataclasses.replace(params, deck_b_low_delay_bars=first)
@@ -1422,6 +1531,10 @@ def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
                 params = dataclasses.replace(
                     params, low_swap_bar=max(0, min(int(params.low_swap_bar) - 1, first - ramp))
                 )
+            elif b_bass is not None and params.curve != "fast_in":
+                # The swap is at the start (low_swap_bar 0) and the floor is
+                # still missing: deck B's fader has to come up sooner.
+                params = dataclasses.replace(params, curve="fast_in")
             else:
                 break
         return params
@@ -1439,6 +1552,10 @@ def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
             env = build_envelope_from_params(p, total_frames, blocksize, bpm, sample_rate)
             return bass_overlap_bars(env, bars, a_bass, b_bass)
 
+        def holes(p):
+            env = build_envelope_from_params(p, total_frames, blocksize, bpm, sample_rate)
+            return len(floor_bars(env, bars, a_bass=a_bass, b_bass=b_bass))
+
         # Nor may it move the swap earlier than the faders-only repair: its only
         # other lever, and the wrong one -- swapped near the blend's start,
         # deck B's fader is still nearly closed, the hole BLOCKERS.md records
@@ -1454,7 +1571,33 @@ def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
             env = build_envelope_from_params(aware, total_frames, blocksize, bpm, sample_rate)
             row = min(env.shape[0] - 1, int(float(aware.low_swap_bar) / max(1e-6, bars) * env.shape[0]))
             earlier = float(env[row, TO_GAIN]) < FLOOR_GAIN
-        params = aware if not earlier and doubled(aware) <= doubled(plain) else plain
+        # djai-perform P1.1: a repair that leaves fewer bars with no bass at
+        # all is kept even when it moves the swap earlier -- a hole is what
+        # the room hears as dead space. Scored as holes x FLOOR_HOLE_COST + doubled bars; the old rule
+        # breaks a tie. A third option: a swap that hands the low end over
+        # just before a gap in deck B's own bass (deck A still has some) waits
+        # until deck B's bass is back for two bars (Animals into Club Can't
+        # Handle Me: swapped at 12, B's bass gone at 15).
+        options = [plain if earlier or doubled(aware) > doubled(plain) else aware, aware, plain]
+        if aware.low_swap_bar is not None and a_bass is not None and b_bass is not None:
+            env = build_envelope_from_params(aware, total_frames, blocksize, bpm, sample_rate)
+            swap = int(aware.low_swap_bar)
+            late = [k for k in floor_bars(env, bars, a_bass=a_bass, b_bass=b_bass)
+                    if k >= swap and k < len(a_bass) and k < len(b_bass)
+                    and a_bass[k] and not b_bass[k]]
+            if late:
+                back = next((k for k in range(late[0] + 1, int(bars) - 1)
+                             if k + 1 < len(b_bass) and b_bass[k] and b_bass[k + 1]), None)
+                if back is not None:
+                    options.append(dataclasses.replace(aware, low_swap_bar=back))
+
+        def cost(p):
+            return holes(p) * FLOOR_HOLE_COST + doubled(p)
+
+        # Never more bars of two basslines than the faders-only repair (to-do
+        # 4.9); among the rest, the fewest holes. min keeps the first of equals.
+        limit = doubled(plain)
+        params = min([o for o in options if doubled(o) <= limit] or [plain], key=cost)
     else:
         params = plain
     notes = []
@@ -1462,6 +1605,10 @@ def repair_floor(params: "TransitionParams", total_frames: int, blocksize: int,
     if after != before:
         notes.append(f"floor kept: incoming bass delay {before[0]} -> {after[0]} bars, "
                      f"bass swap bar {before[1]} -> {after[1]}")
+    if params.curve != curve_before:
+        who = ("deck A carries longer" if params.curve == "hold_out"
+               else "deck B carries sooner")
+        notes.append(f"floor kept: {who} (curve {curve_before} -> {params.curve})")
     if b_level is not None and len(b_level) and bars >= 2:
         waiting = next((k for k, v in enumerate(b_level) if v >= ARRIVED_LEVEL), len(b_level))
         hold = min(waiting, int(bars))
@@ -1815,6 +1962,11 @@ CLOSE_BPM_DELTA: float = 0.03
 #: How much of a rise counts as rising energy.
 ENERGY_RISE: float = 1.05
 
+#: On the 1-10 energy scale (djai.energy): within this is a long blend, and
+#: at least ENERGY_SWING either way is a build/drop or an echo-out.
+ENERGY_BLEND: float = 1.0
+ENERGY_SWING: float = 2.0
+
 #: How far into deck A's track counts as its outro, in bars before mix-out.
 OUTRO_BARS: float = 32.0
 
@@ -1992,6 +2144,38 @@ def choose_transition(deck_a, track_b, context=None) -> TransitionChoice:
             f"BPM delta {delta:.1%} above {MAX_BPM_DELTA:.0%}{entry_rule}",
         )
 
+    # The 1-10 energy of both tracks (djai.energy), when the session has it:
+    # a step this size is a long blend, a big rise a build or a drop, a big
+    # fall an echo-out -- or a blend, if deck A has already broken down to
+    # deck B's level where it mixes out (``energy_a_tail``, its phrase curve).
+    ea, eb = context.get("energy_a"), context.get("energy_b")
+    if ea is not None and eb is not None:
+        rise = float(eb) - float(ea)
+        tail = context.get("energy_a_tail")
+        if rise >= ENERGY_SWING:
+            style = "drop_swap" if entry == "cue_jump_in" else "filter_sweep"
+            return TransitionChoice(
+                style, entry, cue_index,
+                f"energy up {rise:+.1f} ({ea:g} -> {eb:g}): "
+                f"{'swap on the drop' if style == 'drop_swap' else 'filter build'}{entry_rule}",
+            )
+        if rise <= -ENERGY_SWING:
+            if tail is not None and abs(float(tail) - float(eb)) <= ENERGY_BLEND:
+                return TransitionChoice(
+                    "bass_swap", entry, cue_index,
+                    f"energy down {rise:+.1f} but deck A's breakdown ({tail:g}) is at "
+                    f"deck B's level{entry_rule}",
+                )
+            return TransitionChoice(
+                "echo_out", entry, cue_index,
+                f"energy down {rise:+.1f} ({ea:g} -> {eb:g}): echo out{entry_rule}",
+            )
+        if abs(rise) <= ENERGY_BLEND and camelot_compatible(track_a.camelot, track_b.camelot):
+            return TransitionChoice(
+                "bass_swap", entry, cue_index,
+                f"energy level ({ea:g} -> {eb:g}) and keys compatible: long blend{entry_rule}",
+            )
+
     position_s = float(getattr(deck_a, "position", 0.0)) / 44100.0
     if _in_outro(track_a, position_s) and _energy_falling(track_a, position_s):
         return TransitionChoice(
@@ -2054,7 +2238,13 @@ FAMILIES: dict[str, str] = {
     "backspin": "showy",
     "brake": "showy",
     "double_drop": "showy",
+    # djai-perform 4.3: deck A's voice alone over deck B's instrumental, only
+    # where the vocals stem shows clean line boundaries (PairContext).
+    "acapella": "showy",
 }
+
+#: Generated shapes that layer two decks' vocal material on purpose.
+VOCAL_LAYER_STYLES: frozenset = frozenset({"gen_acapella"})
 
 #: Families the autopilot never designs (operator, 2026-09-29: "loop isn't
 #: good"). The named preset ``loop_roll_out`` stays for the operator to ask for.
@@ -2099,6 +2289,13 @@ class PairContext:
     #: Both decks' drop cues are drops the room hears (7a D19/D21), not just
     #: markers: an energy lift. ``drops`` alone only lets a double drop run.
     real_drops: bool = False
+    #: djai-perform 4.3: how clean the vocal hand-over points are, 0..1 --
+    #: deck A's line ending and deck B's next line starting in the vocals
+    #: stem near the blend's 3/4 point (cli.Session._vocal_confidence).
+    vocal_confidence: float = 0.0
+    #: The longest blend this set's tempo zone wants (:func:`zone_max_bars`),
+    #: or None. Blend families are built inside it rather than filtered out.
+    max_bars: float | None = None
 
 
 class Generated(NamedTuple):
@@ -2109,6 +2306,9 @@ class Generated(NamedTuple):
     #: Why this transition (:func:`transition_reason`); "<reason> (relaxed)"
     #: when the supervisor refused every family the reason allows.
     reason: str = ""
+    #: The best few families weighed, best first, as ``(name, score, why)``:
+    #: the chosen one and its runners-up, for the decision log.
+    candidates: tuple = ()
 
 
 #: Phase 7b (operator-approved table, Q7): why a transition is the shape it
@@ -2123,9 +2323,9 @@ REASONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # A plain blend into the hook "just happens, no build up" (ear check #4,
     # #10): the incoming filter opening, a riser or a stutter builds to it.
     ("lyric_hook", ("lp_blend", "riser", "beat_repeat")),
-    ("vocal_gap", ("long_blend", "blend", "lp_blend")),
+    ("vocal_gap", ("long_blend", "blend", "lp_blend", "acapella")),
     ("key_shift", ("blend", "long_blend", "filter_blend")),
-    ("phrase", ("blend", "filter_blend", "lp_blend", "echo_out")),
+    ("phrase", ("blend", "filter_blend", "lp_blend", "echo_out", "acapella")),
 )
 
 
@@ -2211,6 +2411,11 @@ def _family_fit(family: str, ctx: PairContext) -> tuple[float, str]:
     if family in ("echo_out", "reverb_out", "brake", "backspin", "beat_repeat") and q < 0.4:
         fit += 0.4
         why.append("weak mix point, short gesture")
+    if family == "acapella":
+        if ctx.vocal_confidence < VOCAL_CONFIDENCE_MIN:
+            return -9.0, "vocal line boundaries not clear enough"
+        fit += 0.4
+        why.append(f"clean vocal lines ({ctx.vocal_confidence:.2f})")
     if family == "double_drop":
         if not ctx.drops:
             return -9.0, "no drop cues to line up"
@@ -2223,9 +2428,19 @@ def _family_fit(family: str, ctx: PairContext) -> tuple[float, str]:
     return fit, ", ".join(why) or "neutral"
 
 
+#: An acapella is offered only at this vocal confidence or more, 0..1.
+VOCAL_CONFIDENCE_MIN: float = 0.7
+
+
 def _build_family(family: str, ctx: PairContext, rng) -> TransitionParams:
     """One point in the family's region, set from context and varied by rng."""
     q = 0.6 if ctx.mix_quality is None else ctx.mix_quality
+    if family == "acapella":
+        # A plain 16-bar blend under the stem moves that make it an acapella:
+        # deck B carries the low end from the middle, deck A's voice rides
+        # over it (cli.Session._acapella_moves).
+        return TransitionParams(length_bars=16, curve="equal_power", low_swap_bar=8,
+                                low_swap_bars=1, intensity=0.6, name="gen_acapella")
 
     def jitter(x: float, d: float) -> float:
         return round(_clamp01(x + rng.uniform(-d, d)), 3)
@@ -2237,6 +2452,11 @@ def _build_family(family: str, ctx: PairContext, rng) -> TransitionParams:
         else:
             # A good mix point earns a longer overlap.
             length = rng.choice((16.0, 24.0) if q >= 0.5 else (8.0, 16.0))
+        if ctx.max_bars:
+            # A slow set's zone: the blend is as long as the zone allows, on
+            # a 4-bar line, and never under the 8 bars a blend needs to land.
+            cap = max(8.0, math.floor(float(ctx.max_bars) / 4.0) * 4.0)
+            length = min(length, cap)
         curve = rng.choice(
             ("equal_power", "slow_in") if family == "lp_blend"
             else ("equal_power", "s_curve", "linear")
@@ -2252,10 +2472,16 @@ def _build_family(family: str, ctx: PairContext, rng) -> TransitionParams:
             intensity=jitter(0.5, 0.15),
             name=name,
         )
+    # djai-perform: a short exit with a setup -- SHOWY_SETUP_BARS of riser
+    # building into the gesture, then the drop -- not a 4-bar snippet
+    # (operator scorecard: "feels more like a drop snippet than a full
+    # hand-over", "minimal content, incomplete").
+    setup = int(config.SHOWY_SETUP_BARS)
     if family == "echo_out":
         return TransitionParams(
-            length_bars=4.0, curve="fast_in", low_swap_bar=2,
-            echo_bars=rng.choice((2, 4)), intensity=jitter(0.8, 0.1), name=name,
+            length_bars=4.0 + setup, curve="fast_in", low_swap_bar=2 + setup,
+            echo_bars=rng.choice((2, 4)), riser_bars=setup,
+            intensity=jitter(0.8, 0.1), name=name,
         )
     if family == "filter_echo":
         return TransitionParams(
@@ -2289,13 +2515,13 @@ def _build_family(family: str, ctx: PairContext, rng) -> TransitionParams:
         )
     if family == "backspin":
         return TransitionParams(
-            length_bars=4.0, curve="fast_in", backspin_bars=rng.choice((0.5, 1.0)),
-            intensity=jitter(0.9, 0.08), name=name,
+            length_bars=4.0 + setup, curve="fast_in", backspin_bars=rng.choice((0.5, 1.0)),
+            riser_bars=setup, intensity=jitter(0.9, 0.08), name=name,
         )
     if family == "brake":
         return TransitionParams(
-            length_bars=4.0, curve="fast_in", low_swap_bar=3,
-            brake_beats=rng.choice((1, 2)), intensity=0.9, name=name,
+            length_bars=4.0 + setup, curve="fast_in", low_swap_bar=3 + setup,
+            brake_beats=rng.choice((1, 2)), riser_bars=setup, intensity=0.9, name=name,
         )
     # double_drop
     return TransitionParams(
@@ -2361,21 +2587,43 @@ def generate_transition(
                 age = len(window) - 1 - max(k for k, s in enumerate(window) if s == shape)
                 score -= 100.0 + (DIVERSITY_WINDOW - age)
                 why += "; shape used recently"
+            elif window and FAMILIES.get(family) == "showy" and window[-1].split("/", 1)[0] == family:
+                # djai-perform Phase 5: the same showy move twice running is a
+                # gimmick; never while anything else is acceptable.
+                score -= 50.0
+                why += "; same showy move as the last"
             elif family in recent_families:
                 score -= FAMILY_REPEAT_PENALTY
                 why += "; family used recently"
             scored.append((score, i, params, why))
         scored.sort(key=lambda s: (-s[0], s[1]))
+        weighed, seen = [], set()
+        for score, _i, params, why in scored:
+            if params.name not in seen and len(weighed) < 5:
+                seen.add(params.name)
+                weighed.append((params.name, round(score, 3), why))
         for score, _i, params, why in scored:
             if accept is not None and not accept(params)[0]:
                 continue
             return Generated(params, shape_signature(params), round(score, 3),
-                             f"{mode}: {params.name} ({why})")
+                             f"{mode}: {params.name} ({why})", candidates=tuple(weighed))
         return None
 
     usable = [f for f in allowed if f in FAMILIES and f not in AUTOPILOT_EXCLUDED]
     in_mode = [f for f in usable if mode not in MODES or FAMILIES[f] == mode]
     chosen = pick(in_mode or usable)
+    if (chosen is None and in_mode and in_mode != usable
+            and all(_family_fit(f, ctx)[0] <= -9.0 for f in in_mode)):
+        # The mode's families all refused themselves (an acapella without
+        # clean vocal lines): the reason's other families before relaxing.
+        chosen = pick(usable)
+    if (chosen is not None and window and FAMILIES.get(chosen.params.name[4:]) == "showy"
+            and window[-1].split("/", 1)[0] == chosen.params.name[4:]):
+        # The mode offered only the move just played: the reason's other
+        # families, rather than the same showy move twice running.
+        other = pick([f for f in usable if f != chosen.params.name[4:]])
+        if other is not None:
+            chosen = other
     if chosen is not None:
         return chosen._replace(reason=reason)
     # The supervisor refused every family the reason allows: today's whole

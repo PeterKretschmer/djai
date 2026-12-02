@@ -260,8 +260,12 @@ class TrackAnalysis:
     key_imported: bool = False
 
     #: Structure, as ``{"label", "start_bar", "end_bar"}`` dicts in bars from
-    #: ``first_downbeat``, end exclusive, in order. Labels are those in
-    #: :data:`SECTION_LABELS`. Empty until measured.
+    #: ``first_downbeat``, end exclusive, in order. From the stems
+    #: (djai.sections) each also carries ``role`` (its energy role, one of
+    #: :data:`SECTION_LABELS`), ``beat``, ``sung`` and ``source``, and its
+    #: ``label`` is the phrase (verse, chorus, bridge, ...); from the mix
+    #: alone the label is the role. Read roles through djai.sections.role.
+    #: Empty until measured.
     sections: list[dict] = field(default_factory=list)
     #: Bars with a voice in them, as ``[start_bar, end_bar]`` pairs, end
     #: exclusive. Empty is "none found" once ``vocal_fraction`` is set.
@@ -364,8 +368,12 @@ class TrackAnalysis:
         return (self.vocal_fraction or 0.0) >= VOCAL_LED_FRACTION
 
     def sections_labelled(self, label: str) -> list[dict]:
-        """Every section with this label, in order."""
-        return [s for s in self.sections if s.get("label") == label]
+        """Every section with this energy role (djai.sections.role: intro,
+        build, drop, breakdown, outro), in order. A verse or chorus over the
+        full beat is a drop here; one sung over no beat a breakdown."""
+        from djai import sections as sections_mod
+
+        return [s for s in self.sections if sections_mod.role(s) == label]
 
     def has_vocals_between(self, start_bar: float, end_bar: float) -> list[tuple[float, float]]:
         """The parts of ``[start_bar, end_bar)`` that carry vocals."""
@@ -1785,10 +1793,15 @@ def bass_present(ta: "TrackAnalysis", first_bar: float, bars: int) -> list[bool]
     if not db:
         return None
     bar0 = int(bb.get("bar0", 0))
+    floor = BASS_PRESENT_DB
+    if config.BASS_PRESENT_UNDER_LOUD_DB > 0:
+        # Against the median alone, Levels' breakdown (24 dB under its drop)
+        # "carried bass", so the floor counted it as one (eval pair 15).
+        floor = max(floor, float(np.percentile(db, 90)) - config.BASS_PRESENT_UNDER_LOUD_DB)
     out = []
     for k in range(max(0, int(bars))):
         i = int(math.floor(first_bar + k + 0.5)) - bar0
-        out.append(0 <= i < len(db) and db[i] >= BASS_PRESENT_DB)
+        out.append(0 <= i < len(db) and db[i] >= floor)
     return out
 
 
@@ -2219,6 +2232,25 @@ def _vocal_cues(ta: TrackAnalysis, cache_dir: Path) -> bool:
     return changed
 
 
+def _stem_sections(ta: TrackAnalysis, cache_dir: Path) -> bool:
+    """:func:`djai.sections.apply_stem_sections` where the sections are not
+    from the stems yet; a bad file never aborts the crate. True when the
+    entry changed and should be written."""
+    from djai import sections as sections_mod
+
+    try:
+        if sections_mod.needs_stem_sections(ta, cache_dir):
+            return sections_mod.apply_stem_sections(ta, cache_dir)
+    except Exception as exc:  # the track keeps the sections it has
+        log.error("stem sections failed for %s: %s", ta.title, exc)
+    return False
+
+
+def _sections_line(ta: TrackAnalysis) -> str:
+    """``intro 0, chorus 9, verse 25, ...`` for the analyse log."""
+    return ", ".join(f"{s['label']} {int(s['start_bar'])}" for s in ta.sections or [])
+
+
 def _previous_for_carry(track_id: str, cache_dir: Path):
     """The previous analysis of a track, for what re-analysis carries forward.
 
@@ -2324,6 +2356,9 @@ def analyze_folder(
                     write_sidecar(cached, cache_dir)
                     print(f"[{i}/{len(files)}] stems    {p.name} stem features "
                           f"({cached.vocal_cues.get('hook_label') or 'no hook'})")
+                if _stem_sections(cached, cache_dir):
+                    write_sidecar(cached, cache_dir)
+                    print(f"[{i}/{len(files)}] sections {p.name}: {_sections_line(cached)}")
                 results.append(cached)
                 skipped += 1
                 print(f"[{i}/{len(files)}] cached   {p.name}")
@@ -2354,6 +2389,7 @@ def analyze_folder(
             continue
         _stem_vocals(ta, cache_dir)
         _vocal_cues(ta, cache_dir)
+        _stem_sections(ta, cache_dir)
         write_sidecar(ta, cache_dir)
         results.append(ta)
         analyzed += 1

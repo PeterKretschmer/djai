@@ -30,6 +30,7 @@ import time
 from dataclasses import dataclass, field
 
 from djai import config, selector
+from djai import gig as gig_mod
 from djai.analysis import TrackAnalysis
 
 #: Default set length, in minutes.
@@ -61,14 +62,26 @@ class Persona:
     name: str
     #: Energy arc: (fraction of the set, target intensity 0..1), piecewise linear.
     arc: tuple[tuple[float, float], ...]
-    #: "invisible", "showy" or "auto" for generated transitions (SPEC §4).
-    mode: str = "auto"
-    #: Risky picks allowed per 30 minutes.
-    risk_per_30: float = 1.0
+    #: djai-perform 5.2: one number, 0..1, for how bold this DJ is. It sets
+    #: the transition mode and the risk budget that were separate knobs, and
+    #: the segment and the operator nudge it (djai.narrative.aggression).
+    aggression: float = 0.5
     #: Weight on following the arc, on contrast, and on callbacks.
     w_arc: float = 3.0
     w_contrast: float = 0.6
     w_callback: float = 0.8
+
+    @property
+    def mode(self) -> str:
+        """showy at 0.6+, invisible at 0.25 or less, else auto."""
+        from djai import narrative
+
+        return narrative.mode_for(self.aggression) or "auto"
+
+    @property
+    def risk_per_30(self) -> float:
+        """Risky picks allowed per 30 minutes: 2 x aggression."""
+        return 2.0 * self.aggression
 
 
 #: Hand-set. The two reference DJs from the SPEC's quality bar are described
@@ -80,14 +93,14 @@ PERSONAS: dict[str, Persona] = {
     # Big-room: a quick climb, repeated peaks with short releases, showy.
     "guetta": Persona("guetta", ((0.0, 0.5), (0.15, 0.8), (0.3, 0.6), (0.45, 0.9),
                                  (0.6, 0.65), (0.8, 0.95), (1.0, 0.8)),
-                      mode="showy", risk_per_30=1.5, w_contrast=0.9),
+                      aggression=0.75, w_contrast=0.9),
     # Relentless and fast-moving: high throughout, more risk, more callbacks.
     "hype": Persona("hype", ((0.0, 0.6), (0.2, 0.85), (0.5, 0.75), (0.7, 0.95),
                              (1.0, 0.9)),
-                    mode="showy", risk_per_30=2.0, w_callback=1.2),
+                    aggression=1.0, w_callback=1.2),
     # Warm-up: low and slow, invisible, no risk.
     "warmup": Persona("warmup", ((0.0, 0.2), (0.7, 0.4), (1.0, 0.5)),
-                      mode="invisible", risk_per_30=0.0, w_contrast=0.3),
+                      aggression=0.0, w_contrast=0.3),
 }
 
 
@@ -211,8 +224,13 @@ def plan_set(
     excluded: set[str] | None = None,
     weights: dict[str, float] | None = None,
     cache_dir=None,
+    seed: int = 0,
+    gig: dict | None = None,
 ) -> Plan:
-    """Plan from now to the end of the set. Deterministic.
+    """Plan from now to the end of the set. Deterministic for a given ``seed``.
+
+    ``gig`` is the selector's tags-and-gig context (:func:`djai.gig.score`);
+    each slot's peak comes from the persona's arc at that slot.
 
     ``cues`` is the operator's queue (djai.setstate entries), in order: each
     is a fixed slot. ``history`` is the tracks played so far, oldest first,
@@ -293,7 +311,10 @@ def plan_set(
                 ranked = selector.rank_candidates(
                     crate, tip, used, history=list(history) + [s.track for s in slots],
                     cache_dir=cache_dir, weights=weights, playing_bpm=tip_bpm or None,
-                    travel=True,
+                    travel=True, seed=seed,
+                    gig=(dict(gig, peak=target >= gig_mod.PEAK_TARGET,
+                              urgency=minute / minutes if minutes > 0 else 1.0)
+                         if gig else None),
                 )
                 if peak is not None and tip is not None:
                     ranked = selector.apply_harmonic(ranked, tip.camelot, "boost")

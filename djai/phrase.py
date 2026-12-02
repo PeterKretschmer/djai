@@ -29,6 +29,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from djai import sections as sections_mod
 from djai.analysis import TrackAnalysis
 from djai.deck import SAMPLE_RATE, Deck
 
@@ -210,6 +211,23 @@ def phrase_phase(analysis: TrackAnalysis, bar: float) -> int:
     return phase
 
 
+def phrase_lines(analysis: TrackAnalysis) -> list[int]:
+    """Every bar a phrase starts on, as the mixing sees it: bar ``n`` begins a
+    phrase when it sits on the :data:`ENTRY_PHRASE_BARS` grid of the section
+    in force there (:func:`phrase_phase`) -- the grid :func:`phrase_offset_bars`
+    lines two decks up on. A track whose breakdown starts on bar 4 phrases on
+    4, 12, 20 through it, not on 0, 8, 16 counted from bar 1.
+
+    The booth draws these, so what it shows is what the AI mixes on. Whole
+    bars from 0 to the track's last bar.
+    """
+    if analysis.beats_np.size == 0 or not analysis.bpm:
+        return []
+    total = int(math.floor(bar_at_frame(analysis, analysis.duration_s * SAMPLE_RATE)))
+    return [n for n in range(0, total + 1)
+            if (n - phrase_phase(analysis, float(n))) % ENTRY_PHRASE_BARS == 0]
+
+
 def phrase_offset_bars(a: TrackAnalysis, start_frame: float, b: TrackAnalysis,
                        entry_frame_b: float) -> int:
     """Whole bars to move deck B's entry so the two decks' phrases line up, -3..4.
@@ -222,6 +240,117 @@ def phrase_offset_bars(a: TrackAnalysis, start_frame: float, b: TrackAnalysis,
         return 0
     off = ((round(sa) - phrase_phase(a, sa)) - (round(eb) - phrase_phase(b, eb))) % ENTRY_PHRASE_BARS
     return int(off - ENTRY_PHRASE_BARS if off > ENTRY_PHRASE_BARS // 2 else off)
+
+
+def section_lines(t: TrackAnalysis) -> list[float]:
+    """Bars where something new starts: each section, and each return of the
+    hook (``vocal_cues["hook_bars"]``, in seconds). The analyser labels by
+    level alone, so a pop track's verses and choruses are one long "drop"
+    (Forever: bars 4-132); the hook's returns are its chorus lines.
+    """
+    hooks = (getattr(t, "vocal_cues", None) or {}).get("hook_bars") or []
+    return sorted([float(s["start_bar"]) for s in getattr(t, "sections", None) or []]
+                  + [bar_at_frame(t, float(h) * SAMPLE_RATE) for h in hooks])
+
+
+def section_offset_bars(b: TrackAnalysis, entry_frame_b: float, bars: float,
+                        earliest: int = -8, latest: int = 4) -> int | None:
+    """Whole bars to move deck B's entry so one of its :func:`section_lines`
+    is the hand-over, ``bars`` after the entry; None when none is in reach.
+
+    The pros' rule (Mixed In Key: "the first verse of your new song should
+    start as the chorus of the outgoing track is ending"): deck A already
+    leaves on a section line, so deck B's next section should arrive on it.
+    On the 60-minute crate set only 8 of 26 blends did. Up to 8 bars earlier
+    (deck A is held until deck B's music arrives, so entering early costs
+    little) and 4 later (entering late drops deck B's music); the nearest
+    start wins, the earlier on a tie. Off a bar line there is no grid: None.
+    """
+    eb = bar_at_frame(b, entry_frame_b)
+    if abs(eb - round(eb)) > 0.05:
+        return None
+    end = round(eb) + bars
+    offs = [round(line - end) for line in section_lines(b)]
+    offs = [o for o in offs if earliest <= o <= latest and round(eb) + o >= 0]
+    return min(offs, key=lambda o: (abs(o), o)) if offs else None
+
+
+def intro_skip_bars(a: TrackAnalysis, a_start_frame: float, b: TrackAnalysis,
+                    entry_frame_b: float, bars: float, latest: int = 4) -> int | None:
+    """Whole bars to enter deck B later so a drop does not hand over to its
+    intro; None when it does not, or when the intro is too long to skip.
+
+    High energy into an intro is on every pro's avoid list (docs: Mixed In
+    Key, DJ TechTools): the room drops to an intro's thin groove. Hot In
+    Herre's drop handed over at bar 8 of Rock Your Body's 12-bar intro, 4
+    bars before its drop. Up to ``latest`` bars of deck B's intro are
+    skipped, so its next section is the hand-over; a longer intro stays.
+    """
+    a_end = bar_at_frame(a, a_start_frame) + bars
+    b_end = bar_at_frame(b, entry_frame_b) + bars
+    if section_label(a, a_end - 0.5) != "drop" or section_label(b, b_end + 0.5) != "intro":
+        return None
+    intro_end = next(float(s["end_bar"]) for s in b.sections
+                     if float(s["start_bar"]) <= b_end + 0.5 < float(s["end_bar"]))
+    off = math.ceil(intro_end - b_end - 0.05)
+    return off if 0 < off <= latest else None
+
+
+def section_label(analysis: TrackAnalysis, bar: float) -> str | None:
+    """The energy role (djai.sections.role: intro, build, drop, breakdown,
+    outro) of the section ``bar`` falls in, or None outside them all. The
+    mixing rules reason in roles; the phrase name (verse, chorus, ...) is
+    :func:`section_phrase`."""
+    s = _section_at(analysis, bar)
+    return sections_mod.role(s) if s is not None else None
+
+
+def section_phrase(analysis: TrackAnalysis, bar: float) -> str | None:
+    """The phrase name (verse, chorus, drop, ...) of the section at ``bar``."""
+    s = _section_at(analysis, bar)
+    return s["label"] if s is not None else None
+
+
+def _section_at(analysis: TrackAnalysis, bar: float) -> dict | None:
+    return next((s for s in getattr(analysis, "sections", None) or []
+                 if float(s["start_bar"]) <= bar < float(s["end_bar"])), None)
+
+
+def section_pair(a: TrackAnalysis, a_start_bar: float, b: TrackAnalysis,
+                 b_entry_bar: float, bars: float) -> dict:
+    """Which sections a blend lays over each other, for the log and the evals.
+
+    ``a``: deck A's section where the blend starts and the one it leaves at
+    the hand-over (``bars`` in). ``b``: deck B's section where it enters and
+    the one it arrives in at the hand-over. ``*_on_section``: a section of
+    that deck starts within half a bar of the hand-over -- the pros' rule
+    that the incoming track's next section lands as the outgoing one ends
+    (Mixed In Key: "the first verse of your new song should start as the
+    chorus of the outgoing track is ending"). ``a`` and ``b`` are energy
+    roles (intro, build, drop, breakdown, outro), the vocabulary the evals
+    have always read; ``a_phrase`` and ``b_phrase`` the same places as
+    phrases (verse, chorus, bridge, ...: djai.sections).
+    """
+    def starts_near(track, bar):
+        return any(abs(float(s["start_bar"]) - bar) <= 0.5
+                   for s in getattr(track, "sections", None) or [])
+
+    a_end, b_end = a_start_bar + bars, b_entry_bar + bars
+    return {
+        "a": [section_label(a, a_start_bar), section_label(a, a_end - 0.5)],
+        # Half a bar past the hand-over: what deck B arrives in, not the end
+        # of what it leaves when the hand-over sits a hair before a line.
+        "b": [section_label(b, b_entry_bar), section_label(b, b_end + 0.5)],
+        "a_phrase": [section_phrase(a, a_start_bar), section_phrase(a, a_end - 0.5)],
+        "b_phrase": [section_phrase(b, b_entry_bar), section_phrase(b, b_end + 0.5)],
+        "a_on_section": starts_near(a, a_end),
+        "b_on_section": starts_near(b, b_end),
+        # Deck B's section or hook return on the hand-over, and the signed
+        # bars from it to the nearest one (section_lines).
+        "b_on_line": any(abs(line - b_end) <= 0.5 for line in section_lines(b)),
+        "b_nearest_bars": min((round(line - b_end, 1) for line in section_lines(b)),
+                              key=abs, default=None),
+    }
 
 
 #: Outro-over-intro placement is only used when deck A's outro starts at least
@@ -241,7 +370,7 @@ def blend_end_bar(analysis: TrackAnalysis) -> float:
     outro-over-intro placement, which started the blend at the outro.
     """
     end = float(analysis.mix_out_bar)
-    outros = [s for s in getattr(analysis, "sections", None) or [] if s.get("label") == "outro"]
+    outros = [s for s in getattr(analysis, "sections", None) or [] if sections_mod.role(s) == "outro"]
     if not outros:
         return end
     start = float(outros[-1]["start_bar"])

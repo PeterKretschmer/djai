@@ -57,6 +57,7 @@ from djai.commands import (
     SetReverse,
     SetRiser,
     SwapStems,
+    SetStems,
     SetLoop,
     SetPitch,
     SetRate,
@@ -72,6 +73,9 @@ from djai.deck import (
     Deck,
     LoadedTrack,
     ramps_available,
+    _rubberband_tempo,
+    ramp_renderer,
+    render_parts,
     render_ramp,
     time_stretch,
 )
@@ -419,6 +423,53 @@ def riser_gate(n: int, beat_frames: float, offset: int = 0) -> np.ndarray:
     return np.where(into < attack, rise, fall)
 
 
+class _PartsWorker:
+    """Renders a finished copy's live stem parts after the copy is delivered.
+
+    THREADING CONTEXT: one daemon thread for the process, shared by every
+    engine. A copy goes to its deck as soon as the track itself is rendered --
+    a glide's ramp has about two bars -- and its parts (djai.stems.PARTS,
+    four more renders) follow here, bound onto it whole when done. Until then
+    that copy plays as the track, stem pads or not.
+    """
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue = queue.Queue()
+        threading.Thread(target=self._run, name="djai-parts", daemon=True).start()
+
+    def submit(self, source: LoadedTrack, copy: LoadedTrack, render) -> None:
+        if source.parts is not None:
+            self._queue.put((source, copy, render))
+
+    def _run(self) -> None:
+        while True:
+            item = None  # nothing pinned while waiting: these are whole tracks
+            item = self._queue.get()
+            source, copy, render = item
+            try:
+                started = time.time()
+                render_parts(source, copy, render)
+                log.info("live stems for %r rendered in %.1fs", source.title, time.time() - started)
+            except Exception as exc:  # noqa: BLE001 - the copy plays on without parts
+                log.warning("live stems not rendered for %r: %s", source.title, exc)
+            source = copy = render = item = None
+
+
+_parts_worker: _PartsWorker | None = None
+_parts_lock = threading.Lock()
+
+
+def _parts_later(source: LoadedTrack, copy: LoadedTrack, render) -> None:
+    """Queue ``copy``'s live parts on the shared parts worker. Any thread."""
+    global _parts_worker
+    if source.parts is None:
+        return
+    with _parts_lock:
+        if _parts_worker is None:
+            _parts_worker = _PartsWorker()
+    _parts_worker.submit(source, copy, render)
+
+
 class _StretchWorker:
     """Pre-stretches cued tracks on a background thread.
 
@@ -492,6 +543,8 @@ class _StretchWorker:
             try:
                 started = time.time()
                 stretched = time_stretch(track, rate)
+                _parts_later(track, stretched,
+                             lambda part, r=rate: _rubberband_tempo(part, r, f"part{id(part)}"))
                 with self._lock:
                     self._ready[k] = stretched
                     self._order.append(k)
@@ -592,6 +645,9 @@ class _RampWorker:
             try:
                 started = time.time()
                 ramp = render_ramp(source, start, start_rate, steps, end, pitch_scale)
+                _parts_later(source, ramp, ramp_renderer(
+                    int(start), start_rate, steps,
+                    min(int(end), source.audio.shape[0] - 2), pitch_scale))
                 self.completed += 1
                 log.info("ramp %r %.4f->%.4f over %d step(s) rendered in %.1fs",
                          source.title, start_rate,
@@ -714,6 +770,10 @@ class Engine:
         # --- diagnostics (audio thread writes, monitor thread reads) ---
         self.underruns: int = 0
         self.callbacks: int = 0
+        #: The last exception a block's render raised, kept for the monitor
+        #: thread to log (the callback may not). Set 2026-11-27 failed every
+        #: block for 45 s and the log could not say why.
+        self.render_error: BaseException | None = None
         #: How many loads got a pitch-preserving stretch, and how many fell back
         #: to resampling because the stretch was not ready or not attempted.
         self.stretched_loads: int = 0
@@ -927,6 +987,8 @@ class Engine:
         self._cx_dst: Deck | None = None
         self._cx_from: tuple[float, float, float, float, float] = (1.0, 1.0, 1.0, 1.0, 0.0)
         self._mix = np.zeros((MAX_BLOCK, CHANNELS), dtype=DTYPE)
+        #: Where the engine renders, unheard, while the fallback has the output.
+        self._shadow = np.zeros((MAX_BLOCK, CHANNELS), dtype=DTYPE)
         self._stream: sd.OutputStream | None = None
         want_stretch = config.TIME_STRETCH_ENABLED if stretch is None else stretch
         self._stretcher: _StretchWorker | None = (
@@ -1705,6 +1767,11 @@ class Engine:
             if deck is not None:
                 deck.set_eq(cmd.low, cmd.mid, cmd.high)
 
+        elif isinstance(cmd, SetStems):
+            deck = self._decks.get(cmd.deck)
+            if deck is not None:
+                deck.set_stems(cmd.levels)
+
         elif isinstance(cmd, CancelTransition):
             self._cancel_transition(cmd.fade_frames)
 
@@ -2036,7 +2103,9 @@ class Engine:
         envelope array and the delay time. The audio thread then only reads
         them. Returns the style actually armed.
         """
-        style = style if style in tr.STYLES else "bass_swap"
+        if style not in tr.STYLES:
+            log.warning("unknown transition style %r armed as bass_swap", style)
+            style = "bass_swap"
         env = tr.build_envelope(
             style, int(total_frames), self.blocksize, bpm, SAMPLE_RATE,
             loop_delay_beats=loop_delay_beats, loop_word_beats=loop_word_beats,
@@ -2543,113 +2612,139 @@ class Engine:
             fallback = self.fallback
             if fallback is not None:
                 fallback.fill(outdata, frames)
-                self.last_callback_at = time.monotonic()
-                self.callbacks += 1
+                # The engine runs on underneath, unheard, so the hand-back
+                # finds the decks, the clock and any blend where they would
+                # have been. It once froze them: the room heard the 5 s the
+                # fallback had played over again (2026-11-26). Broken, it
+                # counts an underrun a block, which keeps the fallback.
+                try:
+                    self._render(self._shadow[:frames], frames, heard=False)
+                except Exception as exc:
+                    # Counted as called all the same: the fallback was heard.
+                    self.render_error = exc
+                    self.underruns += 1
+                    self.last_callback_at = time.monotonic()
+                    self.callbacks += 1
+                    return
+                # The tap carries what the room hears, and it must stay frame
+                # for frame with frames_played: the room loop places it on the
+                # set's timeline by counting. Skipped, every takeover left it
+                # 5 s behind for the rest of the night, and the loop "corrected"
+                # breakdowns and drops it was comparing against the wrong bar.
+                tap = self.output_tap
+                if tap is not None:
+                    tap.write(outdata[:, 0:CHANNELS], frames)
                 return
+            self._render(outdata, frames)
+        except Exception as exc:
+            # An exception escaping the callback tears down the stream. Silence
+            # is survivable; a dead stream is not. The monitor thread notices
+            # via the underrun/callback counters, and the watchdog promotes the
+            # fallback if this keeps happening.
+            outdata.fill(0.0)
+            self.render_error = exc
+            self.underruns += 1
 
-            self._drain()
+    def _render(self, outdata: np.ndarray, frames: int, heard: bool = True) -> None:
+        """One block of the mix into ``outdata``, and the clock advanced.
+        AUDIO THREAD. Unheard (under the fallback), it feeds no cue output,
+        recorder or tap: what they carry is what the room hears."""
+        self._drain()
 
-            if self._trans_active:
-                self._advance_transition(frames)
-            elif self._cx_src is not None:
-                self._advance_cancel(frames)
+        if self._trans_active:
+            self._advance_transition(frames)
+        elif self._cx_src is not None:
+            self._advance_cancel(frames)
 
-            a = self.deck_a.read(frames)
-            b = self.deck_b.read(frames)
+        a = self.deck_a.read(frames)
+        b = self.deck_b.read(frames)
 
-            mix = self._mix[:frames]
-            np.add(a, b, out=mix)
+        mix = self._mix[:frames]
+        np.add(a, b, out=mix)
 
-            # Only `echo_out` ever sets a send, so every other style pays one
-            # float comparison for this.
-            # The echo runs while its send is open and until its repeats have
-            # died away after that, including past the hand-over.
-            if (self._echo_send > 0.0 and self._trans_from is not None) or (
-                self._echo_ring_left > 0
-            ):
-                self._apply_echo(self._trans_from, frames, mix)
-                if self._echo_send > 0.0:
-                    self._echo_ring_left = self._echo_ring_repeats * self._echo_delay
-                else:
-                    self._echo_ring_left -= frames
-
-            # The reverb runs while its send is open and for its tail after;
-            # the riser while its gain, or its last ramp down, is non-zero.
-            # Every other block pays two float comparisons.
-            if self._rv_send > 0.0 or self._rv_tail > 0:
-                self._apply_reverb(frames, mix)
-                if self._rv_send > 0.0:
-                    self._rv_tail = self._rv_tail_frames
-                else:
-                    self._rv_tail -= frames
-            if self._riser_gain > 0.0 or self._riser_prev > 0.0:
-                self._apply_riser(frames, mix)
-
-            gain, prev = self._master_gain * self._master_level, self._master_prev
-            if gain != prev:
-                ramp = self._mg_ramp[:frames]
-                np.multiply(self._rs_steps[:frames], (gain - prev) / frames, out=ramp)
-                np.add(ramp, prev, out=ramp)
-                np.multiply(mix, ramp, out=mix)
-                self._master_prev = gain
-            elif gain != 1.0:
-                np.multiply(mix, gain, out=mix)
-
-            # Last stage before the output, and before the cue tap and the
-            # recorder, so all three carry the same audio the room hears.
-            self._limit(mix, frames)
-            if outdata.shape[1] == CHANNELS:
-                outdata[:] = mix
+        # Only `echo_out` ever sets a send, so every other style pays one
+        # float comparison for this.
+        # The echo runs while its send is open and until its repeats have
+        # died away after that, including past the hand-over.
+        if (self._echo_send > 0.0 and self._trans_from is not None) or (
+            self._echo_ring_left > 0
+        ):
+            self._apply_echo(self._trans_from, frames, mix)
+            if self._echo_send > 0.0:
+                self._echo_ring_left = self._echo_ring_repeats * self._echo_delay
             else:
-                # A wider stream: master on 1/2, cue on its own pair. Anything
-                # we do not drive has to be zeroed or the card repeats the last
-                # block into it.
-                outdata.fill(0.0)
-                outdata[:, 0:CHANNELS] = mix
+                self._echo_ring_left -= frames
 
+        # The reverb runs while its send is open and for its tail after;
+        # the riser while its gain, or its last ramp down, is non-zero.
+        # Every other block pays two float comparisons.
+        if self._rv_send > 0.0 or self._rv_tail > 0:
+            self._apply_reverb(frames, mix)
+            if self._rv_send > 0.0:
+                self._rv_tail = self._rv_tail_frames
+            else:
+                self._rv_tail -= frames
+        if self._riser_gain > 0.0 or self._riser_prev > 0.0:
+            self._apply_riser(frames, mix)
+
+        gain, prev = self._master_gain * self._master_level, self._master_prev
+        if gain != prev:
+            ramp = self._mg_ramp[:frames]
+            np.multiply(self._rs_steps[:frames], (gain - prev) / frames, out=ramp)
+            np.add(ramp, prev, out=ramp)
+            np.multiply(mix, ramp, out=mix)
+            self._master_prev = gain
+        elif gain != 1.0:
+            np.multiply(mix, gain, out=mix)
+
+        # Last stage before the output, and before the cue tap and the
+        # recorder, so all three carry the same audio the room hears.
+        self._limit(mix, frames)
+        if outdata.shape[1] == CHANNELS:
+            outdata[:] = mix
+        else:
+            # A wider stream: master on 1/2, cue on its own pair. Anything
+            # we do not drive has to be zeroed or the card repeats the last
+            # block into it.
+            outdata.fill(0.0)
+            outdata[:, 0:CHANNELS] = mix
+
+        if heard:
             self._tap_cue(frames, outdata)
-
             if self.recorder is not None:
                 self.recorder.capture(mix, frames)
             tap = self.output_tap
             if tap is not None:
                 tap.write(mix, frames)
 
-            self.frames_played += frames
-            self.master_beat += frames * self._beats_per_frame
-            self._clock = (
-                self.frames_played,
-                self.master_beat,
-                self.deck_a.position,
-                self.deck_b.position,
-            )
-            self.callbacks += 1
-            now = time.monotonic()
-            self.last_callback_at = now
-            # One telemetry row per block, last of all, so it describes the
-            # audio that has just gone out rather than the block being built.
-            self.features.publish(
-                # perf_counter, not `now`: on Windows monotonic ticks every
-                # ~15.6 ms, which cannot resolve a bus that answers in
-                # microseconds -- nor order two snapshots inside one tick.
-                time.perf_counter(),
-                self.frames_played,
-                self.master_beat,
-                self._beats_per_frame,
-                self._trans_active,
-                self.master_peak_in,
-                self.master_peak,
-                self.limiter_gain,
-                self.deck_a,
-                self.deck_b,
-            )
-        except Exception:
-            # An exception escaping the callback tears down the stream. Silence
-            # is survivable; a dead stream is not. The monitor thread notices
-            # via the underrun/callback counters, and the watchdog promotes the
-            # fallback if this keeps happening.
-            outdata.fill(0.0)
-            self.underruns += 1
+        self.frames_played += frames
+        self.master_beat += frames * self._beats_per_frame
+        self._clock = (
+            self.frames_played,
+            self.master_beat,
+            self.deck_a.position,
+            self.deck_b.position,
+        )
+        self.callbacks += 1
+        now = time.monotonic()
+        self.last_callback_at = now
+        # One telemetry row per block, last of all, so it describes the
+        # audio that has just gone out rather than the block being built.
+        self.features.publish(
+            # perf_counter, not `now`: on Windows monotonic ticks every
+            # ~15.6 ms, which cannot resolve a bus that answers in
+            # microseconds -- nor order two snapshots inside one tick.
+            time.perf_counter(),
+            self.frames_played,
+            self.master_beat,
+            self._beats_per_frame,
+            self._trans_active,
+            self.master_peak_in,
+            self.master_peak,
+            self.limiter_gain,
+            self.deck_a,
+            self.deck_b,
+        )
 
     def _tap_cue(self, frames: int, outdata: np.ndarray) -> None:
         """Send the cued deck's pre-fader signal to the cue output. AUDIO THREAD.

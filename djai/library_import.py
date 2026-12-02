@@ -23,6 +23,9 @@ What an import does to the cache:
 * Imported hot cues replace any cue at the same index; other cues are kept.
 * Playlists are written to ``<cache>/library/playlists.json``, a subfolder so
   neither the crate loader nor ``clean`` mistakes it for a track entry.
+* Rekordbox's Genre, Year and Rating seed the track's tags (djai.gig: genre
+  block, era, rating) in ``<cache>/library/tags.json``. A tag set by hand is
+  never overwritten.
 
 Every file gets one summary row saying what happened to it.
 """
@@ -40,6 +43,7 @@ from pathlib import Path
 
 from djai import analysis as an
 from djai import config
+from djai import gig as gig_mod
 
 #: Where imported playlists are kept, relative to the cache folder.
 PLAYLISTS_FILE = Path("library") / "playlists.json"
@@ -67,6 +71,8 @@ class ImportedTrack:
     hot_cues: list[tuple[int, float, str]] = field(default_factory=list)
     memory_cues_skipped: int = 0
     playlists: list[str] = field(default_factory=list)
+    #: Tags the source knows (djai.gig.rekordbox_changes): block, era, rating.
+    tags: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -185,6 +191,8 @@ def parse_rekordbox_xml(xml_path: Path) -> list[ImportedTrack]:
             title=node.get("Name", ""),
             artist=node.get("Artist", ""),
             key=to_camelot(node.get("Tonality")),
+            tags=gig_mod.rekordbox_changes(node.get("Genre"), node.get("Year"),
+                                           node.get("Rating")),
         )
         # rekordbox times an MP3 against a different decoder delay than
         # djai's: its grids measured REKORDBOX_MP3_OFFSET_MS late in djai's
@@ -443,6 +451,8 @@ def apply_import(
     cache_dir = Path(cache_dir)
     summaries: list[FileSummary] = []
     playlists: dict[str, list[str]] = {}
+    #: Loaded on the first track that brings tags (djai.gig); saved once.
+    tags: dict | None = None
     for track in tracks:
         path = relocate(track.path, relocate_rules or [])
         summary = FileSummary(
@@ -495,11 +505,19 @@ def apply_import(
             an.write_sidecar(ta, cache_dir)
             for name in track.playlists:
                 playlists.setdefault(name, []).append(ta.track_id)
+            if track.tags:
+                if tags is None:
+                    tags = gig_mod.load_tags(cache_dir)
+                kept = gig_mod.apply_changes(tags, ta.track_id, track.tags, source="rekordbox")
+                summary.notes.append(f"tags: {kept.describe()}"
+                                     + (" (hand tags kept)" if kept.source == "hand" else ""))
         except Exception as exc:  # one bad file must not stop the import
             summary.status = "failed"
             summary.notes.append(f"{type(exc).__name__}: {exc}")
     if playlists:
         write_playlists(playlists, cache_dir)
+    if tags is not None:
+        gig_mod.save_tags(cache_dir, tags)
     return summaries
 
 

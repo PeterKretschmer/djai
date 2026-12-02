@@ -54,6 +54,7 @@ Related: [commands reference](reference-commands.md), [how-to guides](how-to.md)
 | Variable | Default | What it does |
 |---|---|---|
 | `TRANSITION_BARS` | `24.0` | Length of a transition, in bars. 24 bars is ~45 s at 128 BPM.  Measured, not chosen: across 26 marked transitions in two professional sets, every single one ran longer than the 16 bars this used to be, the shortest being 22.4. The reference that transfers is the Peak Hour Tech House set -- 128.0 BPM against this crate's 127 median, same dance/pop family -- whose blends measure 25.68 bars (IQR 25.6-26.8). 24 is the nearest musical length.  The other set (Four Tet, long-form instrumental electronica) measures 37 bars; that one is real but does not transfer to vocal pop, where a longer blend means more of two vocals over each other. See docs/tuning.md. Override with TRANSITION_BARS. |
+| `TRANSITION_ZONE_BARS` | `100:8,118:16` | The longest generated blend in each tempo zone, as `below_bpm:max_bars` pairs, slowest first. Hip-hop, R&B and reggaeton are mixed short (a quick blend on a hook, or a cut on the one); long blends belong to house and EDM. The set's playing tempo picks the zone; above the last one nothing is capped. Blends are built inside the zone; when no shape short enough passes the supervisor, the uncapped choice plays and the log says so. A style the operator names, or a model design, keeps its own length. Empty turns zones off. |
 | `TRANSITION_DESIGN_WAIT_S` | `12.0` | How long the autopilot will hold off arming a transition while a design is still being written, in seconds.  Measured: llama3.1:8b answers in 1.1-3.7 s on this machine, and the autopilot ticks every 0.5 s -- so without a deliberate wait the design was never ready and every transition silently fell back to a preset. The lead window is around 105 s, so waiting a few seconds costs nothing; the wait is additionally cut short if the outgoing track is running out. |
 | `TRANSITION_FILTER_SWEEP_BASS_HOLD` | `1` | `filter_sweep` holds the incoming deck's bass out until the outgoing deck's high-pass has cleared the bass range, then brings it in on that bar line. 0: the incoming deck enters full-range on the first bar, as before 2026-10-24. |
 | `RENDER_ALIGN_DROPS` | `1` | Offline renders (`djai render`) place `drop_swap` and `double_drop` so both tracks' drops coincide, as the live session does. 0: placed on a phrase like every other style. |
@@ -101,6 +102,7 @@ Related: [commands reference](reference-commands.md), [how-to guides](how-to.md)
 | Variable | Default | What it does |
 |---|---|---|
 | `CLOSED_LOOP_ENABLED` | `1` | The closed loop (SPEC §5): measure the master output and correct energy drops and spikes the playing track does not explain, through the Short band. See djai.room. |
+| `CROWD_FRESH_MINUTES` | `10.0` | How long the operator's word on the floor (`floor full\|thinning\|empty`, or the booth's Floor buttons) steers the picks before it expires, in minutes. A floor changes; an old reading is worse than none. See djai.crowd. |
 | `ROOM_MIC_ENABLED` | `0` | An optional room microphone, off by default. It only ever adds a second, noisier reading of the room beside the master proxies; the closed loop never acts on it. No input device is opened by this program yet. |
 
 ## Recording
@@ -127,6 +129,7 @@ Related: [commands reference](reference-commands.md), [how-to guides](how-to.md)
 |---|---|---|
 | `PREFLIGHT_MIN_DISK_MB` | `3000` | Free disk preflight insists on, in MB. A session log is tiny; a recording is ~635 MB/hour, so this is roughly a four-hour night with room to spare. |
 | `PREFLIGHT_MAX_DECODE_CHECKS` | `0` | How many cached tracks preflight fully decodes. Decoding a whole crate takes minutes; 0 means every track, which is the thorough pre-gig run. |
+| `PREFLIGHT_MIN_BITRATE_KBPS` | `256` | Lossy files below this bitrate, in kbps, are named by preflight's `quality` check. A warning, never a failure: 128 kbps MP3 smears cymbals and hats on a club system, and the stems and the key-lock stretch make codec damage louder. Lossless files (WAV, FLAC, AIFF) are never named. |
 
 ## Transition preview
 

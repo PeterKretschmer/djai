@@ -62,6 +62,7 @@ from djai.commands import (
     SetMasterGain,
     SetMasterLevel,
     SetPitch,
+    SetStems,
     StartTransition,
     Stop,
     SetTrim,
@@ -80,10 +81,15 @@ from djai.preflight import run_preflight
 from djai.intent import Intent, IntentEngine
 from djai.scheduler import Scheduler
 from djai.selector import nearest_tempo as select_nearest_tempo
+from djai import narrative
 from djai.selector import plan_journey, rank_candidates, select_next
 from djai.selector import RIDE_MARGIN_BARS
 from djai import selector as selector_mod
 from djai import planner, room, songs
+from djai import crowd as crowd_mod
+from djai import energy as energy_mod
+from djai import gig as gig_mod
+from djai import sections as sections_mod
 from djai.setstate import SetState
 from djai.selector import tempo_path as selector_tempo_path
 from djai.supervisor import DEFAULT_LOG_DIR, SessionLog, Supervisor
@@ -290,6 +296,15 @@ class Session:
         #: tick: without it one unreadable track stalls the whole set, because
         #: a track that never cues is never marked played.
         self._unplayable: set[str] = set()
+        #: What the audio cannot say about a track (djai.gig): hit, anthem,
+        #: explicit, era, genre block, rating. By track id.
+        self.tags: dict[str, gig_mod.Tags] = gig_mod.load_tags(self.cache_dir)
+        #: Tonight's gig (djai.gig.Gig), or None: the whole crate, no lists.
+        self.gig: gig_mod.Gig | None = None
+        #: The operator's last word on the floor (djai.crowd) and when it was
+        #: given, in engine minutes. "" when nothing has been said.
+        self.crowd: str = ""
+        self.crowd_at_min: float = 0.0
         #: The cue decision whose outcome window is still open. Closed when
         #: the transition it led to finishes, which is the first moment there
         #: is anything to say about how it went.
@@ -364,7 +379,7 @@ class Session:
         self._pending_stem_moves: list[dict] = []
         #: Stems are an improvement to reach for, never a dependency: with no
         #: separated stems, or with this off, transitions run on EQ alone.
-        self.stems_enabled: bool = True
+        self.stems_enabled: bool = config.STEMS_ENABLED
         #: Each deck's own audio before a stem move, so it can be put back --
         #: the original, not a sum of stems, which is ~19 dB off the master.
         self._stem_origin: dict[str, LoadedTrack] = {}
@@ -409,6 +424,30 @@ class Session:
         #: :data:`djai.transition.STYLES`, or "auto" to let the rules decide.
         #: The model may set this; it never computes timing or curves.
         self.transition_style: str = "auto"
+        #: One line each on why the last transition and pick were chosen,
+        #: for the booth (djai-perform P0.2).
+        self.transition_why: str = ""
+        #: The operator's nudge to aggression (energy requests), bounded by
+        #: narrative.aggression (djai-perform 5.2).
+        self.aggression_nudge: float = 0.0
+        from djai import memory as memory_mod
+
+        #: Long-term transition memory, across sets (djai-perform Phase 6).
+        self.memory = memory_mod.Memory(self.cache_dir / "memory" / "transition_memory.json")
+        #: An early cut the narrative asked for, with its reason, and the bar
+        #: of deck A it hands over on (5.4).
+        self._early_cut: str | None = None
+        self._early_cut_bar: float | None = None
+        #: Tension moves already made on the live track (5.4).
+        self._tension_used: tuple[str, set] = ("", set())
+        self._style_refusal: str | None = None
+        #: The track the operator cued (forced or from the cue queue): the
+        #: narrative leaves that hand-over alone (5.4).
+        self._operator_cued_id: str | None = None
+        #: Engine frame of the last pending section-extension jump (P3).
+        self._extending_until: int = 0
+        self.pick_why: str = ""
+        self._transition_candidates: list[dict] = []
         #: Where the set is: one of selector.SET_PHASES, or "auto" for no
         #: intensity target at all.
         self.set_phase: str = "auto"
@@ -425,6 +464,19 @@ class Session:
         #: Energy direction the operator last asked for, in -1..1. Passed to
         #: the transition designer as context.
         self.energy_direction: float = 0.0
+        #: Each track's 1-10 energy (djai.energy.load), read once here from
+        #: the sidecar cache; empty until `analyze-energy` has run.
+        try:
+            self.energies: dict[str, dict] = energy_mod.load(self.cache_dir)
+        except Exception as exc:  # sqlite3.Error, a corrupt row: play without it
+            logging.getLogger(__name__).warning("energy cache unreadable: %s", exc)
+            self.energies = {}
+        #: The operator's energy target over time, ``[(epoch_s, 1-10), ...]``
+        #: (djai.energy plans), or None for no target.
+        self.energy_plan: list[tuple[float, float]] | None = None
+        #: The operator asked to go straight there: the 2-point jump limit is
+        #: off until the set reaches the target.
+        self.energy_jump: bool = False
         #: An in-flight transition design: {"thread", "track_id", "raw",
         #: "reason"}. Filled during the pre-roll window by a worker thread and
         #: read without blocking when the transition is armed.
@@ -556,8 +608,10 @@ class Session:
         """Load the safety net and start watching. Call once, after start().
 
         Defaults to the opening track, which is already decoded and in memory --
-        so the safety net needs no disk access at the moment it is needed, and
-        the room hears something it has already heard rather than silence.
+        so the safety net needs no disk access at the moment it is needed. It
+        is what plays only when no deck is playing at the takeover; otherwise
+        the player switches to the live song at its playhead
+        (FallbackPlayer.cue).
 
         The watchdog watches the scheduler and autopilot threads because those
         are what stop the music being replaced: with either dead, the current
@@ -602,9 +656,9 @@ class Session:
     def _on_fallback_released(self, detail: str) -> None:
         """The watchdog handed the output back to the engine. Watchdog thread.
 
-        Worth a line of its own: while the fallback held the output the engine
-        drained no commands and no deck advanced, so this is the moment the
-        autopilot can cue again.
+        Worth a line of its own: the room hears the mix again. The engine ran
+        on unheard under the fallback, so the decks and any blend are where
+        they would have been.
         """
         self.notify(f"[FALLBACK] released - {detail}")
         try:
@@ -836,6 +890,125 @@ class Session:
             "auto": "Key back to normal: compatible keys preferred, never required.",
         }[mode] + recued
 
+    # --- the floor, tags and the gig (djai.crowd, djai.gig) -------------------
+
+    def set_crowd(self, reading: str, origin: str = "operator") -> str:
+        """The operator's word on the floor: ``full``, ``thinning``, ``empty``,
+        or "" to clear it. Steers the picks while fresh (djai.crowd)."""
+        reading = (reading or "").strip().lower()
+        if reading not in crowd_mod.READINGS + ("",):
+            return ("Say `floor full`, `floor thinning`, `floor empty` or `floor clear`."
+                    + (f" The floor reads {self.crowd_reading()}." if self.crowd_reading() else ""))
+        self.crowd = reading
+        self.crowd_at_min = self.played_minutes()
+        effect = crowd_mod.effect(reading)
+        self.session_log.write("crowd", trigger=origin, action=reading or "cleared",
+                               familiar=effect.familiar, block=effect.block,
+                               energy=effect.energy)
+        for _ in range(effect.bolder):
+            self.nudge_aggression(+1.0)
+        note = ""
+        if effect.recue and self.has_cued_track() and not self._transition_armed:
+            # The cued pick was made for a floor that is not there any more.
+            self.scheduler.cancel_matching(lambda c: isinstance(c, LoadTrack))
+            if self.cue_next(origin="crowd") and self._cued is not None:
+                note = f" Re-cued: {self._cued.title}."
+        if self.set_plan is not None:
+            self.replan("crowd")
+        if not reading:
+            return "Floor reading cleared."
+        fresh = config.CROWD_FRESH_MINUTES
+        return {
+            "full": f"Floor full: staying in the groove (for {fresh:.0f} min).",
+            "thinning": f"Floor thinning: reaching for songs they know, a step up (for {fresh:.0f} min).",
+            "empty": f"Floor empty: switching it up with familiar songs and bolder mixes (for {fresh:.0f} min).",
+        }[reading] + note
+
+    def tag_song(self, query: str, words: list[str]) -> str:
+        """Set tags on one song (djai.gig.parse_changes) and save them."""
+        found = songs.lookup(self.crate, query)
+        if found.status != "match":
+            if found.status == "ambiguous":
+                names = ", ".join(t.title for t in found.tracks)
+                return f"{query!r} could be any of: {names}. Say the one you mean."
+            return f"No track matches {query!r}."
+        try:
+            changes = gig_mod.parse_changes(words)
+        except ValueError as exc:
+            return f"Not tagged: {exc}."
+        track = found.track
+        if not changes:
+            return f"{track.title}: {self.tags.get(track.track_id, gig_mod.Tags()).describe()}."
+        tags = gig_mod.apply_changes(self.tags, track.track_id, changes)
+        gig_mod.save_tags(self.cache_dir, self.tags)
+        self.session_log.write("tagged", trigger="operator", track=track.title,
+                               track_id=track.track_id, action=tags.describe())
+        return f"{track.title}: {tags.describe()}."
+
+    def tags_text(self) -> str:
+        by_id = {t.track_id: t for t in self.crate}
+        rows = [f"  {by_id[tid].title}: {t.describe()}"
+                for tid, t in sorted(self.tags.items(), key=lambda kv: by_id[kv[0]].title
+                                     if kv[0] in by_id else kv[0])
+                if tid in by_id and not t.empty]
+        if not rows:
+            return ("No tracks are tagged. Say `tag <song> hit|anthem|explicit "
+                    "era=<era> block=<genre> rating=<0-5>`.")
+        return f"{len(rows)} tagged track(s):\n" + "\n".join(rows)
+
+    def load_gig(self, path: str | Path | None) -> str:
+        """Load tonight's gig file, or clear it with None."""
+        if path is None:
+            self.gig = None
+            self.session_log.write("gig", trigger="operator", action="cleared")
+            if self.set_plan is not None:
+                self.replan("gig")
+            return "Gig cleared: the whole crate, no lists."
+        try:
+            gig = gig_mod.load_gig(path, self.crate, self.cache_dir)
+        except ValueError as exc:
+            return f"Gig not loaded: {exc}"
+        self.gig = gig
+        self.session_log.write("gig", trigger="operator", action=f"loaded {path}",
+                               name=gig.name, must=len(gig.must), never=len(gig.never),
+                               crate=None if gig.crate_ids is None else len(gig.crate_ids),
+                               clean=gig.clean, unresolved=gig.unresolved)
+        if self.set_plan is not None:
+            self.replan("gig")
+        text = gig.describe(self.played, len(self.crate)) + "."
+        if gig.unresolved:
+            text += "\nNot found in the crate:\n" + "\n".join(f"  - {u}" for u in gig.unresolved)
+        return text
+
+    def gig_edit(self, which: str, query: str) -> str:
+        """``must`` / ``never`` / ``allow`` one song tonight, without a file."""
+        found = songs.lookup(self.crate, query)
+        if found.status != "match":
+            if found.status == "ambiguous":
+                return f"{query!r} could be any of: {', '.join(t.title for t in found.tracks)}."
+            return f"No track matches {query!r}."
+        track = found.track
+        gig = self.gig or gig_mod.Gig(name="tonight")
+        tid = track.track_id
+        must = tuple(m for m in gig.must if m != tid)
+        never = set(gig.never) - {tid}
+        crate_ids = gig.crate_ids
+        if which == "must":
+            must = must + (tid,)
+            if crate_ids is not None:
+                crate_ids = crate_ids | {tid}
+        elif which == "never":
+            never.add(tid)
+        self.gig = dataclasses.replace(gig, must=must, never=frozenset(never),
+                                       crate_ids=crate_ids)
+        self.session_log.write("gig", trigger="operator", action=f"{which} {track.title}",
+                               track_id=tid)
+        if self.set_plan is not None:
+            self.replan("gig")
+        said = {"must": "must play tonight", "never": "will not be chosen tonight",
+                "allow": "back to normal"}[which]
+        return f"{track.title} {said}. {self.gig.describe(self.played, len(self.crate))}."
+
     #: "A bit louder / quieter", in dB.
     MASTER_STEP_DB: float = 3.0
     #: The quietest level `volume` sets, in dB. Quieter is a `stop`, not a level.
@@ -972,7 +1145,7 @@ class Session:
             plan_fit=self.plan_fit,
             energy_direction=self.energy_direction, set_phase=self._phase_arg(),
             history=self.history, cache_dir=self.cache_dir,
-            weights=self.selector_weights, key_shift=self._key_shift_ok(), harmonic=self.harmonic, playing_bpm=live_bpm or None,
+            weights=self.selector_weights, key_shift=self._key_shift_ok(), harmonic=self.harmonic, playing_bpm=live_bpm or None, gig=self._gig_ctx(),
             travel=self.tempo_target is not None,
         )
         ids = tuple(r.track.track_id for r in rows)
@@ -1005,8 +1178,8 @@ class Session:
         plan = planner.plan_set(
             self.crate, current, list(self.history), list(self.cue_queue), persona,
             elapsed_min=elapsed, minutes=self.set_minutes,
-            playing_bpm=self._playing_bpm() or None, excluded=self._unplayable,
-            weights=self.selector_weights, cache_dir=self.cache_dir,
+            playing_bpm=self._playing_bpm() or None, excluded=self._unplayable | self._gig_excluded(),
+            weights=self.selector_weights, cache_dir=self.cache_dir, seed=self.set_seed, gig=self._gig_ctx(),
         )
         plan.reason = reason
         self.set_plan = plan
@@ -1111,6 +1284,11 @@ class Session:
         if getattr(track, "quarantined", False):
             warning = (f"low grid confidence ({track.grid_confidence:.2f}): it will "
                        "come in on an echo out, not a long blend")
+        objection = self.gig.objection(track, self.tags) if self.gig is not None else ""
+        if objection:
+            # The operator is the DJ: a request plays, and they hear why the
+            # gig would not have chosen it.
+            warning = f"{warning}; {objection}" if warning else objection
         entry = self.set_state.add_cue({
             "track_id": track.track_id, "title": track.title, "mode": mode,
             "after": max(0, int(after)) if mode == "after" else 0,
@@ -1215,7 +1393,7 @@ class Session:
             self.crate, current, self._selectable() | queued, self.energy_direction,
             history=self.history, cache_dir=self.cache_dir,
             weights=self.selector_weights, key_shift=self._key_shift_ok(), harmonic=self.harmonic, playing_bpm=self._playing_bpm() or None,
-            travel=True,
+            travel=True, gig=self._gig_ctx(),
         ):
             played_at = c.track.bpm * (c.tempo_path.rate_b or 1.0)
             if self._cap_path(target, from_bpm=played_at).blendable:
@@ -1560,7 +1738,7 @@ class Session:
         incoming = self.cued_deck()
         dropped = self.scheduler.cancel_matching(
             lambda c: getattr(c, "deck", None) == incoming
-            or isinstance(c, (StartTransition, SwapStems))
+            or isinstance(c, (StartTransition, SwapStems, SetStems))
         )
         fade = int(round(
             fade_beats * SAMPLE_RATE * 60.0 / (self.engine.master_bpm or 120.0)
@@ -1931,6 +2109,81 @@ class Session:
         self._take_manual(deck_name, "roll off", "slip exit, phase kept")
         return f"Deck {deck_name.upper()} roll released, in phase."
 
+    #: A section is extended by at most this many phrases (djai-perform P3).
+    EXTEND_MAX_PHRASES: int = 4
+
+    def section_at(self, deck_name: str, bar: float | None = None) -> dict | None:
+        """The labelled section a deck's playhead (or ``bar``) is in, or None."""
+        deck = self.engine.deck(deck_name)
+        if deck.track is None:
+            return None
+        a = deck.track.analysis
+        at = phrase.bar_at_frame(a, deck.position) if bar is None else float(bar)
+        return next((s for s in a.sections
+                     if float(s["start_bar"]) <= at < float(s["end_bar"])), None)
+
+    def extend_section(self, deck_name: str, phrases: int, section: dict | None = None,
+                       origin: str = "autopilot", reason: str = "") -> str:
+        """Play a section's last phrase ``phrases`` more times, on the grid.
+
+        djai-perform Phase 3. When the playhead reaches the section's end
+        bar it jumps back one phrase -- :data:`phrase.ENTRY_PHRASE_BARS` bars,
+        or the whole section if shorter -- ``phrases`` times. Whole bars keep
+        the beat's phase; the deck's own jump crossfade covers each seam. An
+        intro, a breakdown or an outro then lasts 1-4 phrases longer, and the
+        rest of the track follows as written.
+
+        Refused while a transition is armed or playing (it is timed on this
+        deck's timeline) and when the section's end is under a beat away.
+        While the jumps are pending the autopilot arms nothing.
+        """
+        deck = self.engine.deck(deck_name)
+        if deck.track is None or not deck.playing:
+            return f"Refused: deck {deck_name.upper()} is not playing."
+        if not 1 <= int(phrases) <= self.EXTEND_MAX_PHRASES:
+            return f"Refused: a section is extended by 1 to {self.EXTEND_MAX_PHRASES} phrases."
+        if self._transition_armed or self.engine.transition_active:
+            return "Refused: a transition is armed on this deck's timeline."
+        a = deck.track.analysis
+        section = section or self.section_at(deck_name)
+        if section is None:
+            return "Refused: no labelled section here to extend."
+        start, end = float(section["start_bar"]), float(section["end_bar"])
+        span = int(min(phrase.ENTRY_PHRASE_BARS, end - start))
+        if span < 1:
+            return "Refused: the section is under a bar long."
+        # A sung line played again is a CD skipping, however clean the seam:
+        # the room heard Animals' and Turn All the Lights On's breakdowns jump
+        # back 8 bars mid-verse (2026-11-26). DJs loop what has no voice.
+        if a.has_vocals_between(end - span, end):
+            return f"Refused: its last {span} bars are sung; played again they sound like a skip."
+        end_frame = float(phrase.frame_at_bar(a, end))
+        back = end_frame - float(phrase.frame_at_bar(a, end - span))
+        if end_frame - float(deck.position) < a.beat_period * SAMPLE_RATE:
+            return "Refused: the section ends in under a beat."
+        first = self._engine_frame_at(deck, end_frame)
+        # ponytail: repeats are timed at today's rate; a ride step inside the
+        # extension lands the later jumps a few ms off. Time each from the
+        # previous jump's actual frame if that ever matters.
+        per = back / max(1e-6, float(deck.rate))
+        for k in range(int(phrases)):
+            refused = self.supervisor.validate(BeatJump(
+                deck=deck_name, frames=-back, execute_at=int(round(first + k * per)),
+                origin=f"{origin}:extend"))
+            if refused is not None:
+                return f"Refused: {refused.reason}"
+        for k in range(int(phrases)):
+            self.scheduler.submit(BeatJump(
+                deck=deck_name, frames=-back, execute_at=int(round(first + k * per)),
+                origin=f"{origin}:extend"))
+        self._extending_until = int(round(first + (int(phrases) - 1) * per)) + self.engine.blocksize
+        what = (f"{section['label']} (bars {start:.0f}-{end:.0f}) extended by {int(phrases)} "
+                f"phrase(s): its last {span} bars again from bar {end:.0f}")
+        self.session_log.write("section_extended", deck=deck_name, trigger=origin,
+                               action=what, reason=reason or origin, phrases=int(phrases),
+                               span_bars=span, end_bar=end)
+        return what.capitalize() + "."
+
     def beat_jump(self, deck_name: str, bars: int) -> str:
         deck, refused = self._perform(deck_name, "beat jump")
         if refused:
@@ -1947,6 +2200,36 @@ class Session:
         self._take_manual(deck_name, "beat jump", f"{int(bars):+d} bars")
         when = "on the next beat" if execute_at != IMMEDIATE else "now"
         return f"Deck {deck_name.upper()} jumps {int(bars):+d} bars {when}."
+
+    def seek(self, deck_name: str, seconds: float) -> str:
+        """Needle search: the deck to ``seconds`` into its track, in whole bars.
+
+        A beat jump of however many bars lands nearest the point, so the deck
+        keeps its phase and its grid, and is crossfaded like any jump.
+        """
+        deck, refused = self._perform(deck_name, "seek")
+        if refused:
+            return refused
+        if not math.isfinite(seconds):
+            return "Refused: seek to a time in the track."
+        a = deck.track.analysis
+        frame, execute_at = self._next_beat(deck)
+        bar_f = 4 * self._frames_per_beat(deck)
+        bars = round(phrase.bar_at_frame(a, float(seconds) * SAMPLE_RATE)
+                     - phrase.bar_at_frame(a, frame))
+        # Inside the track, with a bar to spare at the end.
+        last = a.duration_s * SAMPLE_RATE - bar_f
+        bars = max(math.ceil(-frame / bar_f), min(bars, math.floor((last - frame) / bar_f)))
+        if bars == 0:
+            return f"Deck {deck_name.upper()} is already there."
+        refused = self._submit_manual(BeatJump(
+            deck=deck_name, frames=bars * bar_f, execute_at=execute_at, origin="manual:seek",
+        ))
+        if refused:
+            return refused
+        self._take_manual(deck_name, "seek", f"{bars:+d} bars")
+        to = (frame + bars * bar_f) / SAMPLE_RATE
+        return f"Deck {deck_name.upper()} to {int(to // 60)}:{int(to % 60):02d} ({bars:+d} bars)."
 
     def set_pitch(self, deck_name: str, percent: float) -> str:
         deck, refused = self._perform(deck_name, "pitch")
@@ -2092,17 +2375,37 @@ class Session:
         if self.key_shift_request is not None:
             semis, self.key_shift_request = self.key_shift_request, None
             return 2.0 ** (semis / 12.0)
+        if not config.KEY_SHIFT_ENABLED:
+            return 1.0
         live_key = self._deck_camelot(self.live_deck)
         if selector_mod.key_relation(live_key, incoming.camelot) != "clash":
             return 1.0
         best = None
-        for semis in (1, -1):
+        tries = (1, -1)
+        if incoming.track_id in self._keyshift_two_ok():
+            # djai-perform 5.5: +-2 where the vocals round-trip check passed
+            # (eval/keyshift_check.py); +-1 still wins a tie.
+            tries = (1, -1, 2, -2)
+        for semis in tries:
             rel = selector_mod.key_relation(live_key, self._shift_camelot(incoming.camelot, semis))
             if rel in self.SHIFT_TARGETS:
                 rank = self.SHIFT_TARGETS.index(rel)
                 if best is None or rank < best[0]:
                     best = (rank, semis)
         return 1.0 if best is None else 2.0 ** (best[1] / 12.0)
+
+    def _keyshift_two_ok(self) -> set:
+        """Tracks whose vocals passed the +-2 semitone check (5.5)."""
+        if not config.KEY_SHIFT_TIER2:
+            return set()
+        if getattr(self, "_two_ok", None) is None:
+            try:
+                data = json.loads((self.cache_dir / "keyshift" / "two_ok.json").read_text(
+                    encoding="utf-8"))
+                self._two_ok = set(data.get("two_ok") or [])
+            except (OSError, ValueError):
+                self._two_ok = set()
+        return self._two_ok
 
     def _playing_bpm(self) -> float:
         """The tempo the mix is actually running at, ridden and stretched."""
@@ -2583,7 +2886,7 @@ class Session:
         set that quietly stops choosing something has an explanation on disk.
         """
         try:
-            return load_track(analysis)
+            loaded = load_track(analysis)
         except Exception as exc:
             self._unplayable.add(analysis.track_id)
             reason = f"{type(exc).__name__}: {exc}"
@@ -2600,6 +2903,8 @@ class Session:
             )
             log.error("could not load %s: %s", analysis.path, exc)
             return None
+        # The deck's live stems, when the track has them (a second, at cue).
+        return stems_mod.with_parts(loaded, self.cache_dir)
 
     def _set_aside(self, track: TrackAnalysis) -> str | None:
         """Refuse a track whose analysis failed; say so once. Never raises."""
@@ -2613,10 +2918,44 @@ class Session:
         return reason
 
     def _selectable(self) -> set[str]:
-        """Track ids autonomous selection must not offer: played, or broken."""
+        """Track ids autonomous selection must not offer: played, broken, or
+        ruled out by tonight's gig."""
         for track in self.crate:
             self._set_aside(track)
-        return self.played | self._unplayable
+        return self.played | self._unplayable | self._gig_excluded()
+
+    def _gig_excluded(self) -> set[str]:
+        """Track ids tonight's gig rules out of the autonomous pick."""
+        return self.gig.excluded(self.crate, self.tags) if self.gig is not None else set()
+
+    def _gig_ctx(self) -> dict | None:
+        """The selector's tags-and-gig context (djai.gig.score), or None when
+        there are neither tags nor a gig and nothing is said about the floor."""
+        reading = self.crowd_reading()
+        if not self.tags and self.gig is None and not reading:
+            return None
+        effect = crowd_mod.effect(reading)
+        must = set(self.gig.must) - self.played if self.gig is not None else set()
+        minutes = float(getattr(self, "set_minutes", 0.0) or 0.0)
+        urgency = self.played_minutes() / minutes if minutes > 0 else 0.0
+        return {"tags": self.tags, "must": must, "urgency": min(1.0, urgency),
+                "familiar": effect.familiar, "block": effect.block}
+
+    def crowd_state(self) -> dict:
+        """The floor reading for the state feed: what it is and how long it
+        still steers. ``reading`` is "" when none is fresh."""
+        reading = self.crowd_reading()
+        left = (config.CROWD_FRESH_MINUTES - (self.played_minutes() - self.crowd_at_min)
+                if reading else 0.0)
+        return {"reading": reading, "minutes_left": round(max(0.0, left), 1)}
+
+    def crowd_reading(self) -> str:
+        """The operator's word on the floor while it is fresh, else ""."""
+        if not self.crowd:
+            return ""
+        if self.played_minutes() - self.crowd_at_min > config.CROWD_FRESH_MINUTES:
+            return ""
+        return self.crowd
 
     def start_first_track(
         self, energy_direction: float = 0.0, track: TrackAnalysis | None = None,
@@ -2641,7 +2980,7 @@ class Session:
         for _ in range(0 if track is not None else (len(self.crate) or 1)):
             first = select_next(
                 self.crate, None, self._selectable(), energy_direction,
-                set_phase=self._phase_arg(), history=self.history,
+                set_phase=self._phase_arg(), history=self.history, seed=self.set_seed, gig=self._gig_ctx(),
             )
             opener = self.set_plan.slots[0].track if self.set_plan and self.set_plan.slots else None
             if opener is not None and opener.track_id not in self._selectable():
@@ -2718,6 +3057,10 @@ class Session:
         thread, which is never the audio thread.
         """
         self._complete_handover()
+        if not energy_direction:
+            # The operator's fresh word on the floor leans the pick the way
+            # an energy request would (djai.crowd); an explicit request wins.
+            energy_direction = crowd_mod.effect(self.crowd_reading()).energy
         current = self._keyed(self.live_deck)
         idle = "b" if self.live_deck == "a" else "a"
 
@@ -2766,6 +3109,7 @@ class Session:
             self.engine.submit(cmd)
             self.engine.deck(idle).gain.jump(0.0)
             self._cued = loaded
+            self._operator_cued_id = forced.track_id
             self.played.add(forced.track_id)
             self.history.append(forced)
             self._cue_decision = self.session_log.decision(
@@ -2807,8 +3151,9 @@ class Session:
         journey = plan_journey(
             self.crate, current, self._selectable(), energy_direction,
             set_phase=phase, history=self.history, cache_dir=self.cache_dir,
+            narrative=self._narrative_ctx(),
             weights=self.selector_weights, key_shift=self._key_shift_ok(), harmonic=self.harmonic, target_bpm=self.tempo_target,
-            playing_bpm=live_bpm or None, travel=travelling,
+            playing_bpm=live_bpm or None, travel=travelling, seed=self.set_seed, gig=self._gig_ctx(),
         )
         self.journey = journey
         candidate = journey.first
@@ -2826,11 +3171,12 @@ class Session:
                 self.crate, current, self._selectable(), energy_direction,
                 set_phase=phase, history=self.history, cache_dir=self.cache_dir,
                 weights=self.selector_weights, key_shift=self._key_shift_ok(), harmonic=self.harmonic,
+                seed=self.set_seed, gig=self._gig_ctx(),
             )
         if candidate is None:
             # Nothing new fits; allow repeats rather than falling silent.
             candidate = select_next(
-                self.crate, current, set(), energy_direction,
+                self.crate, current, self._gig_excluded(), energy_direction,
                 set_phase=phase, history=self.history, cache_dir=self.cache_dir,
                 weights=self.selector_weights, key_shift=self._key_shift_ok(), harmonic=self.harmonic,
             )
@@ -2843,7 +3189,7 @@ class Session:
                 # this program does not allow.
                 candidate = select_nearest_tempo(self.crate, current, self._selectable())
                 if candidate is None:
-                    candidate = select_nearest_tempo(self.crate, current, set())
+                    candidate = select_nearest_tempo(self.crate, current, self._gig_excluded())
                     if candidate is not None:
                         self.played.clear()
                 if candidate is None:
@@ -2898,7 +3244,7 @@ class Session:
                 self.crate, current, self._selectable(), energy_direction,
                 set_phase=phase, history=self.history, cache_dir=self.cache_dir,
                 weights=self.selector_weights, key_shift=self._key_shift_ok(), harmonic=self.harmonic,
-                playing_bpm=live_bpm or None, travel=travelling,
+                playing_bpm=live_bpm or None, travel=travelling, seed=self.set_seed, gig=self._gig_ctx(),
             ):
                 if self._plan_drop_aligned(live, option.track, preset, bars) is None:
                     continue
@@ -2931,7 +3277,7 @@ class Session:
             self.crate, current, self._selectable(), self.energy_direction,
             set_phase=self._phase_arg(), history=self.history, cache_dir=self.cache_dir,
             weights=self.selector_weights, key_shift=self._key_shift_ok(), harmonic=self.harmonic, playing_bpm=self._playing_bpm() or None,
-            travel=True,
+            travel=True, gig=self._gig_ctx(),
         ):
             if c.track.track_id == slot.track.track_id:
                 return c
@@ -3016,6 +3362,8 @@ class Session:
         self.engine.deck(idle).gain.jump(0.0)
         self.engine.deck(idle).metric_ratio = path.ratio if path.blendable else 1.0
         self._cued = loaded
+        if candidate.penalties and str(candidate.penalties[0]).startswith("cued by the operator"):
+            self._operator_cued_id = candidate.track.track_id
         self.played.add(candidate.track.track_id)
         self.history.append(candidate.track)
         if path.technique not in ("direct", "none"):
@@ -3032,6 +3380,11 @@ class Session:
             )
         if path.ride_percent:
             self._schedule_tempo_ride(path)
+        weighed = self._weighed_candidates(candidate)
+        runner_up = next((c for c in weighed if c["title"] != candidate.track.title), None)
+        self.pick_why = (
+            f"{candidate.track.title}: {self._pick_line(candidate)}"
+            + (f" (runner-up {runner_up['title']}, {runner_up['score']:+.3f})" if runner_up else ""))
         self._cue_decision = self.session_log.decision(
             "track_cued",
             self.engine.features.latest(),
@@ -3039,6 +3392,10 @@ class Session:
             deck=idle,
             track=candidate.track.title,
             trigger=f"{origin} ({energy_direction:+.2f} energy)",
+            candidates=weighed,
+            chosen=candidate.track.title,
+            runner_up=runner_up,
+            why_line=self.pick_why,
         )
         # The pre-roll window: the transition is a phrase or more away, so this
         # is where a design is asked for. It runs on its own thread and nothing
@@ -3048,6 +3405,217 @@ class Session:
         self._count_cue(candidate.track.track_id)
         self._after_cue(candidate.track)
         return True
+
+    def _explain_refused_style(self, armed_style, choice, conservative, safety_forced,
+                               design_note) -> str | None:
+        """The operator named a style and something else is armed: say what
+        and why, in the log and on screen. Never a silent fallback (P1.3)."""
+        asked = self.transition_style
+        if asked == "auto" or str(armed_style).split("+", 1)[0] == asked:
+            return None
+        if self._style_refusal:
+            why = self._style_refusal
+        elif conservative is not None:
+            why = f"this cue is played safe ({conservative})"
+        elif safety_forced or armed_style == "cut":
+            why = choice.rule if safety_forced else (
+                str(design_note).rsplit("; ", 1)[-1] or choice.rule)
+        else:
+            why = str(design_note).rsplit("; ", 1)[-1] or choice.rule
+        text = f"{asked} cannot play here: {why}; playing {armed_style}"
+        self.session_log.write("style_refused", trigger=f"operator style {asked}",
+                               action=text, requested=asked, played=armed_style, reason=why)
+        self.notify(f"[style] {text}")
+        return text
+
+    #: Moves whose point is the gesture (djai-perform Phase 4).
+    SHOWY_STYLES = frozenset({"echo_out", "backspin", "brake", "loop_roll_out", "noise_riser",
+                              "riser", "reverb_out", "filter_echo", "beat_repeat_in",
+                              "drop_swap", "acapella", "loop_roll", "beat_repeat"})
+    #: How far a showy window may move to land its ends on phrase lines, bars.
+    SHOWY_ALIGN_BARS: int = 4
+
+    @classmethod
+    def _is_showy(cls, name: str) -> bool:
+        s = str(name).split("+", 1)[0]
+        return (s[4:] if s.startswith("gen_") else s) in cls.SHOWY_STYLES
+
+    @staticmethod
+    def _phrase_lines(track) -> list[float]:
+        """Bars a showy move may land on: the phrase lines the booth draws
+        (phrase.phrase_lines, the 8-bar grid of the section in force), every
+        section start, and the drops."""
+        lines = {float(s["start_bar"]) for s in getattr(track, "sections", None) or []}
+        lines.update(float(n) for n in phrase.phrase_lines(track))
+        lines.update(round(phrase.bar_at_frame(track, f), 2) for f in Session._drop_frames(track))
+        return sorted(lines)
+
+    def _align_showy(self, a, b, plan, bars: float, entry_frame_b):
+        """``(plan, entry_frame_b, note)`` with deck A's exit (the window's
+        end) and deck B's landing (its entry plus the window) each moved by
+        whole bars, at most SHOWY_ALIGN_BARS, onto a phrase line; None when
+        both are already there or no such line is that near. Deck A only
+        moves earlier, never past where the window had to end."""
+        lines_a, lines_b = self._phrase_lines(a), self._phrase_lines(b)
+
+        def near(lines, x, lo, hi):
+            got = [ln for ln in lines if lo <= ln - x <= hi and abs(ln - round(ln)) < 0.3]
+            return min(got, key=lambda ln: abs(ln - x)) if got else None
+
+        def on(lines, x):
+            return any(abs(ln - x) <= 0.25 for ln in lines)
+
+        exit_a = phrase.bar_at_frame(a, plan.start_frame) + float(bars)
+        land_b = phrase.bar_at_frame(b, entry_frame_b) + float(bars)
+        if on(lines_a, exit_a) and on(lines_b, land_b):
+            return None
+        notes = []
+        new_start, new_entry = plan.start_frame, entry_frame_b
+        if not on(lines_a, exit_a):
+            line = near(lines_a, exit_a, -self.SHOWY_ALIGN_BARS, 0.0)
+            if line is not None:
+                new_start = int(round(phrase.frame_at_bar(a, line - float(bars))))
+                notes.append(f"deck A exits on bar {line:g} (was {exit_a:.2f})")
+        if not on(lines_b, land_b):
+            line = near(lines_b, land_b, -self.SHOWY_ALIGN_BARS, self.SHOWY_ALIGN_BARS)
+            if line is not None and line - float(bars) >= 0:
+                cand = int(round(phrase.frame_at_bar(b, line - float(bars))))
+                if transition.entry_has_runway(b, cand / SAMPLE_RATE):
+                    new_entry = cand
+                    notes.append(f"deck B lands on bar {line:g} (was {land_b:.2f})")
+        if not notes:
+            return None
+        new_plan = dataclasses.replace(plan, start_frame=new_start, entry_frame_b=new_entry)
+        return new_plan, new_entry, "showy move on the phrase: " + ", ".join(notes)
+
+    @staticmethod
+    def _landing_confidence(b) -> float:
+        """How sure the detectors are of the strongest place a gesture can
+        land on deck B: its most confident drop, 0..1 (djai-perform 4.2)."""
+        from djai import structure
+
+        return max((d.confidence for d in structure.drops(b, 0.0)), default=0.0)
+
+    def _vocal_confidence(self, a, end_bar_a: float, b, entry_bar_b: float, bars: float) -> float:
+        """How clean the vocal hand-over points of a nominal blend are, 0..1
+        (djai-perform 4.3). Half for deck A: it sings in the blend's second
+        half and its vocals stem has a line end (a silence) near the blend's
+        3/4 point. Half for deck B: a line start after that point. Without
+        both decks' stems, 0: an acapella needs them."""
+        if not (self.stems_ready(a) and self.stems_ready(b)):
+            return 0.0
+        start_a = end_bar_a - bars
+        if not a.has_vocals_between(start_a + bars / 2.0, end_bar_a):
+            return 0.0
+        at = float(phrase.frame_at_bar(a, end_bar_a - 0.25))
+        bar_s = 4 * a.beat_period
+        score = 0.0
+        if stems_mod.voice_gap(a.track_id, self.cache_dir, at, 0.06, back_s=bar_s) is not None:
+            score += 0.5
+        b_at = float(phrase.frame_at_bar(b, entry_bar_b + bars - 1.0))
+        if stems_mod.line_start(b.track_id, self.cache_dir, b_at, 0.06,
+                                ahead_s=2 * bar_s) is not None:
+            score += 0.5
+        return score
+
+    def _acapella_moves(self, a, b, plan, bars: float, entry_frame_b: float) -> str | None:
+        """The stem moves that make gen_acapella what it is: deck A's voice
+        alone over deck B's instrumental from the blend's start, deck A's
+        voice leaving at a line end near the 3/4 point, deck B's own voice
+        coming in at its next line start after that."""
+        if not (self.stems_ready(a) and self.stems_ready(b)) or bars <= 0:
+            return None
+        start_bar = phrase.bar_at_frame(a, plan.start_frame)
+        bar_a = 4 * a.beat_period * SAMPLE_RATE
+        bar_b = 4 * b.beat_period * SAMPLE_RATE
+        # Deck A's voice leaves at a line end near the blend's end; the bare
+        # acapella runs at most ACAPELLA_MAX_BARS before it ("a bare acapella
+        # for 8 bars sounds watery").
+        out_at = float(phrase.frame_at_bar(a, start_bar + bars - 0.25))
+        gap = stems_mod.voice_gap(a.track_id, self.cache_dir, out_at, 0.06,
+                                  back_s=bar_a / SAMPLE_RATE)
+        if gap is None or gap <= float(plan.start_frame):
+            return None
+        k = (gap - float(plan.start_frame)) / bar_a  # bars into the blend
+        # _limit_acapella counts the bare bars to the blend's end.
+        end_frame = float(plan.start_frame) + float(bars) * bar_a
+        bare_from = max(float(plan.start_frame),
+                        end_frame - (self.ACAPELLA_MAX_BARS - 0.25) * bar_a)
+        back = stems_mod.line_start(b.track_id, self.cache_dir, float(entry_frame_b) + k * bar_b,
+                                    0.06, ahead_s=2 * bar_b / SAMPLE_RATE)
+        fade = 0.08 * SAMPLE_RATE
+        moves = [
+            {"deck": self.live_deck, "mix": "acapella", "deck_frame": bare_from,
+             "reason": "acapella: deck A's voice alone over the incoming instrumental"},
+            {"deck": self.cued_deck(), "mix": "instrumental", "deck_frame": float(entry_frame_b),
+             "reason": "acapella: the incoming plays instrumental under it"},
+            {"deck": self.live_deck, "mix": "instrumental", "deck_frame": gap - fade,
+             "fade": [gap - fade, fade], "reason": "acapella: deck A's voice leaves at a line end"},
+        ]
+        if back is not None:
+            moves.append({"deck": self.cued_deck(), "mix": "original", "deck_frame": float(back),
+                          "reason": "acapella: the incoming voice at its next line"})
+        self._pending_stem_moves.extend(moves)
+        return f"acapella over the instrumental; deck A's voice out at bar {k:.1f} of the blend"
+
+    @staticmethod
+    def _structure_confidence(a, start_frame, b, entry_frame_b, bars: float) -> dict:
+        """How sure the structure detectors are about this blend's ground
+        (djai-perform Phase 2): each track's phrase grid, and the most
+        confident drop of each inside the blend window (0 when none)."""
+        from djai import structure
+
+        def drop_in(track, frame):
+            lo = phrase.bar_at_frame(track, frame)
+            got = [d.confidence for d in structure.drops(track, 0.0)
+                   if lo - 1.0 <= d.bar <= lo + float(bars) + 1.0]
+            return round(max(got, default=0.0), 3)
+
+        try:
+            return {"a_phrase": structure.phrase_grid(a)[1], "b_phrase": structure.phrase_grid(b)[1],
+                    "a_drop": drop_in(a, float(start_frame)),
+                    "b_drop": drop_in(b, float(entry_frame_b))}
+        except Exception:  # noqa: BLE001 - the log must never cost a transition
+            return {}
+
+    #: Candidates kept in a pick's decision record.
+    WEIGHED_CANDIDATES: int = 5
+
+    def _weighed_candidates(self, chosen) -> list[dict]:
+        """The selector's top candidates with their per-term scores, for the
+        decision log. Ranked afresh (one cheap pass): the journey or the plan
+        may have chosen something the instant ranking does not put first."""
+        try:
+            ranked = rank_candidates(
+                self.crate, self._keyed(self.live_deck),
+                self._selectable() | {chosen.track.track_id},
+                self.energy_direction, set_phase=self._phase_arg(), history=self.history[:-1],
+                cache_dir=self.cache_dir, weights=self.selector_weights,
+                key_shift=self._key_shift_ok(), harmonic=self.harmonic,
+                playing_bpm=self._playing_bpm() or None, gig=self._gig_ctx(),
+            )[: self.WEIGHED_CANDIDATES]
+        except Exception:  # the log must never cost a cue
+            ranked = []
+
+        def row(c):
+            return {"title": c.track.title, "score": round(float(c.score), 3), "tier": c.tier,
+                    "terms": {k: round(float(v), 3) for k, v in (c.terms or {}).items()}}
+
+        rows = [row(c) for c in ranked]
+        if not any(r["title"] == chosen.track.title for r in rows):
+            rows.insert(0, row(chosen))
+        return rows
+
+    @staticmethod
+    def _pick_line(c) -> str:
+        """One line on why a track was picked."""
+        if c.penalties and str(c.penalties[0]).startswith("cued by the operator"):
+            return "the operator cued it"
+        parts = [f"{c.bpm_delta_pct:+.1f}% BPM", f"key {c.key_relation}",
+                 f"energy {c.energy_delta:+.2f}"]
+        if c.set_phase:
+            parts.append(f"suits {c.set_phase}")
+        return ", ".join(parts) + f", tier {c.tier}"
 
     def _after_cue(self, track: TrackAnalysis) -> None:
         """Revise the plan within one track of whatever was just cued."""
@@ -3183,6 +3751,14 @@ class Session:
             similarity=similarity, note=note, persona=self.persona, context=context,
         )
         learned = self.reload_feedback()
+        # djai-perform 6.1/6.2: the long-term memory, per pair and per type,
+        # moved by at most MEMORY_STEP.
+        a_id = other.track.analysis.track_id if other.track is not None else None
+        b_id = live.track.analysis.track_id if live.track is not None else None
+        style = self.last_transition_choice[0] if self.last_transition_choice else ""
+        changed = self.memory.record(label, a_id, b_id, style)
+        self.session_log.write("memory_updated", trigger=label, action=str(changed),
+                               weights=changed)
         return f"Noted: {label.replace('_', ' ')}. {learned['summary'].get('learning', '')}"
 
     def model_text(self, words: str) -> str:
@@ -3396,6 +3972,7 @@ class Session:
         arrived and survived validation; then the rule-based preset. Every step
         down that list is logged with its reason.
         """
+        self._transition_candidates = []
         if safety_forced:
             return (
                 transition.preset_params("cut"),
@@ -3439,9 +4016,9 @@ class Session:
         """The transition mode for this pair: the operator's, or by context."""
         if self.transition_mode in transition.MODES:
             return self.transition_mode
-        persona = planner.PERSONAS.get(self.persona)
-        if persona is not None and persona.mode in transition.MODES:
-            return persona.mode
+        decided = narrative.mode_for(self.aggression())
+        if decided is not None:
+            return decided
         # "Rising" as the reasons mean it (Phase 7b): at the old 5% a 5-15%
         # rise was a showy phrase, whose one showy family is an echo out --
         # the same shape again and again inside the diversity window.
@@ -3449,6 +4026,115 @@ class Session:
         if self.set_phase == "peak" or self.energy_direction > 0.3 or rising:
             return "showy"
         return "invisible"
+
+    def played_minutes(self) -> float:
+        """Minutes of set played so far (the engine's clock since the start)."""
+        return float(self.engine.frames_played) / SAMPLE_RATE / 60.0
+
+    def segment(self) -> tuple[str, float]:
+        """The set's segment now and how far into it, 0..1 (djai.narrative)."""
+        return narrative.segment_at(self.played_minutes())
+
+    def aggression(self) -> float:
+        """The persona's aggression nudged by the segment and the operator."""
+        persona = planner.PERSONAS.get(self.persona) or planner.PERSONAS["default"]
+        seg = self.segment()[0] if config.NARRATIVE_ENABLED else None
+        return narrative.aggression(persona.aggression, seg, self.aggression_nudge)
+
+    #: One energy request moves aggression this much (djai-perform 5.2).
+    AGGRESSION_STEP: float = 0.1
+
+    def nudge_aggression(self, direction: float) -> float:
+        """An energy request nudges aggression by AGGRESSION_STEP its way,
+        never past AGGRESSION_SPAN in total. Returns the nudge."""
+        if not direction:
+            return self.aggression_nudge
+        span = config.AGGRESSION_SPAN
+        step = self.AGGRESSION_STEP if direction > 0 else -self.AGGRESSION_STEP
+        self.aggression_nudge = round(max(-span, min(span, self.aggression_nudge + step)), 3)
+        self.session_log.write("aggression_nudged", trigger="operator energy request",
+                               action=f"aggression {self.aggression():.2f}",
+                               nudge=self.aggression_nudge)
+        return self.aggression_nudge
+
+    def _tension_tick(self, live) -> None:
+        """Tease, breathe or release (djai-perform 5.4): at most one of each
+        per track, from narrative.tension_move, each logged with its reason.
+        A hold or a breather extends the section (Phase 3); an early cut
+        hands over at the next phrase line, if deck B has a drop to land on."""
+        a = live.track.analysis
+        tid, used = self._tension_used
+        if tid != a.track_id:
+            used = set()
+            self._tension_used = (a.track_id, used)
+        if self._transition_armed or self.engine.transition_active or self._early_cut:
+            return
+        if self.engine.frames_played < self._extending_until:
+            return
+        # The narrative's own moves never rework a hand-over the operator set
+        # up: a named style, or a track they asked for, cued or waiting. A
+        # breather moved Losing It's drop out of line with the drop swap the
+        # operator asked for (eval pair 14).
+        if (self.transition_style != "auto" or self._forced_next is not None
+                or (self._cued is not None
+                    and self._cued.analysis.track_id == self._operator_cued_id)):
+            return
+        seg, _progress = self.segment()
+        aggr = self.aggression()
+        b = self._cued.analysis if self._cued is not None else None
+        move = narrative.tension_move(seg, aggr, a, phrase.bar_at_frame(a, live.position), b, used)
+        if move is None:
+            return
+        used.add(move.kind)
+        if move.kind in ("hold", "breathe"):
+            msg = self.extend_section(self.live_deck, move.phrases, section=move.section,
+                                      origin="narrative", reason=move.reason)
+            if not msg.startswith("Refused"):
+                self.session_log.write("tension", trigger=move.kind, action=move.reason,
+                                       segment=seg, aggression=aggr)
+                self.notify(f"[narrative] {move.reason}")
+        else:
+            self._early_cut = move.reason
+            self._early_cut_bar = float(move.section["end_bar"]) if move.section else None
+            self.session_log.write("tension", trigger=move.kind, action=move.reason,
+                                   segment=seg, aggression=aggr)
+            self.notify(f"[narrative] {move.reason}")
+
+    def _family_weights_now(self) -> dict:
+        """Family weights for generation: feedback's, the persona's taste
+        (5.3), and the long-term memory's per-type bias (6.2), each a factor."""
+        weights = narrative.family_weights(self.persona, self.family_weights)
+        for fam in transition.FAMILIES:
+            bias = self.memory.type_bias(fam)
+            if bias:
+                weights[fam] = float(weights.get(fam, 1.0)) * 2.0 ** (config.MEMORY_TYPE_SCALE * bias)
+        return weights
+
+    def _narrative_ctx(self) -> dict | None:
+        """What selection is scored against now: the segment and the
+        persona's taste (Phase 5, off when disabled or the operator set a
+        phase), and the remembered verdicts on hand-overs out of the live
+        track (Phase 6)."""
+        ctx: dict = {}
+        live = self.engine.deck(self.live_deck)
+        if live.track is not None:
+            prefix = f"pair/{live.track.analysis.track_id}>"
+            ctx["pair_bias"] = {k[len(prefix):]: float(v.get("w", 0.0))
+                                for k, v in self.memory.weights.items() if k.startswith(prefix)}
+        if self.energies:
+            ctx["energies"] = {k: v["energy"] for k, v in self.energies.items()}
+        target = self.energy_target()
+        if target is not None:
+            live_energy = self._live_energy()
+            if live_energy is not None and abs(live_energy - target) <= energy_mod.ON_TARGET:
+                self.energy_jump = False
+            ctx.update({"energy_target": target, "energy_jump": self.energy_jump})
+        if config.NARRATIVE_ENABLED and self.set_phase == "auto":
+            seg, progress = self.segment()
+            taste = narrative.taste(self.persona)
+            ctx.update({"target": narrative.segment_target(seg, progress), "segment": seg,
+                        "intensity_bias": taste.intensity_bias, "vocal_bias": taste.vocal_bias})
+        return ctx or None
 
     #: The blend length the reason is judged over (Phase 7b): long enough to
     #: hear two singers clash, before the shape (and its length) is chosen.
@@ -3500,6 +4186,7 @@ class Session:
                 and transition.drop_cue(incoming) is not None
             ),
             real_drops=self._real_drop_cue(outgoing) and self._real_drop_cue(incoming),
+            vocal_confidence=self._vocal_confidence(outgoing, end_a, incoming, entry_b, bars),
         )
 
     @staticmethod
@@ -3527,31 +4214,67 @@ class Session:
 
         live = self.engine.deck(self.live_deck)
         outgoing = live.track.analysis if live.track is not None else None
-        ctx = self._pair_context(choice, incoming, residual)
+        # Open-format craft: the slower the set, the shorter the blend
+        # (config.TRANSITION_ZONE_BARS). Blends are built inside the zone;
+        # any other shape longer than it is refused below. The cap is a
+        # preference: when nothing short enough passes, the uncapped choice
+        # plays and says so.
+        set_bpm = self._playing_bpm() or (outgoing.bpm if outgoing else 0.0)
+        cap = transition.zone_max_bars(set_bpm)
+        ctx = dataclasses.replace(self._pair_context(choice, incoming, residual), max_bars=cap)
         mode = self._mode_for(ctx.energy_delta)
+        if mode == "showy":
+            # djai-perform 4.2: a bold move needs ground to land on. Below
+            # SHOWY_MIN_CONFIDENCE for deck B's strongest drop (where a showy
+            # gesture lands, _gesture_entry), the transition blends.
+            sure = self._landing_confidence(incoming)
+            if sure < narrative.landing_floor(self.aggression()):
+                mode = "invisible"
+                note = f"{note}; showy gated: landing confidence {sure:.2f}"
+                self.session_log.write("showy_gated", trigger=incoming.title,
+                                       action=f"blend instead: landing confidence {sure:.2f}",
+                                       confidence=round(sure, 3))
         seed = zlib.crc32(
             f"{self.set_seed}|{outgoing.track_id if outgoing else ''}|"
             f"{incoming.track_id}|{len(self.shape_history)}".encode()
         )
 
-        def accept(params):
+        def accept(params, capped: bool = True):
+            if capped and cap is not None and float(params.length_bars) > cap + 1e-6:
+                return False, f"longer than {cap:.0f} bars at {set_bpm:.0f} BPM"
             ok, why = self.supervisor.validate_transition_params(
                 dict(params.to_schema()), incoming, outgoing
             )
             return ok is not None, why
 
         generated = transition.generate_transition(
-            ctx, mode, seed, self.shape_history, accept, family_weights=self.family_weights
+            ctx, mode, seed, self.shape_history, accept,
+            family_weights=self._family_weights_now(),
         )
+        if cap is not None:
+            if generated is None:
+                generated = transition.generate_transition(
+                    dataclasses.replace(ctx, max_bars=None), mode, seed, self.shape_history,
+                    lambda p: accept(p, capped=False),
+                    family_weights=self._family_weights_now(),
+                )
+                note = f"{note}; tempo zone cap {cap:.0f} bars relaxed: no shorter shape passed"
+            else:
+                note = f"{note}; tempo zone {set_bpm:.0f} BPM: at most {cap:.0f} bars"
         if generated is None:
             return preset, "preset", f"{note}; no generated shape passed the supervisor"
         # The supervisor rebuilds params from the schema, dropping the name;
         # the generated object is what runs, having passed the same check.
         self._generated_reason = generated.reason
+        self._transition_candidates = [
+            {"name": n, "score": s, "why": w} for n, s, w in generated.candidates]
         self.session_log.write(
             "transition_generated", trigger=note, action=generated.rule,
             shape=generated.shape, mode=mode, seed=seed, score=generated.score,
             params=generated.params.to_schema(), reason=generated.reason,
+            candidates=self._transition_candidates,
+            runner_up=next((c for c in self._transition_candidates
+                            if c["name"] != generated.params.name), None),
         )
         return generated.params, source, f"{note}; generated {generated.rule} for {generated.reason}"
 
@@ -3571,7 +4294,7 @@ class Session:
         if not self._transition_armed:
             return 0
         dropped = self.scheduler.cancel_matching(
-            lambda c: isinstance(c, (StartTransition, SwapStems))
+            lambda c: isinstance(c, (StartTransition, SwapStems, SetStems))
             or (isinstance(c, LoadTrack) and c.play and not c.is_immediate)
         )
         self._transition_armed = False
@@ -3634,6 +4357,47 @@ class Session:
             if name == "auto"
             else f"Next transition: {name.replace('_', ' ')}."
         )
+
+    def _live_energy(self) -> float | None:
+        """The playing track's 1-10 energy, or None if it has none."""
+        live = self.engine.deck(self.live_deck)
+        if live.track is None:
+            return None
+        e = self.energies.get(live.track.analysis.track_id)
+        return e["energy"] if e else None
+
+    def energy_target(self) -> float | None:
+        """The 1-10 energy the set is aiming for right now, or None."""
+        return energy_mod.target_at(self.energy_plan, time.time())
+
+    def energy_tool(self, action: str, params: dict) -> tuple[bool, str]:
+        """Apply one energy tool call (set_target_energy, nudge_energy,
+        plan_energy_curve). Validated by djai.energy.tool_args; the model
+        only names the numbers. Returns (applied, reply)."""
+        args, why = energy_mod.tool_args(action, params)
+        if args is None:
+            return False, f"Rejected: {why}."
+        now = time.time()
+        base = next((v for v in (self.energy_target(), self._live_energy()) if v is not None),
+                    (energy_mod.LOW + energy_mod.HIGH) / 2)
+        if action == "set_target_energy":
+            self.energy_plan = energy_mod.plan_target(args["level"], now)
+            reply = f"Energy target {args['level']:g}."
+        elif action == "nudge_energy":
+            self.energy_plan = energy_mod.plan_nudge(base, args["delta"], now, args.get("minutes"))
+            reply = f"Energy {base:g} -> {self.energy_target():g}" + (
+                f" for {args['minutes']:g} minutes, then back to {energy_mod.clamp(base):g}."
+                if args.get("minutes") else ".")
+        else:
+            self.energy_plan = energy_mod.plan_curve(args["points"], base, now)
+            reply = "Energy plan: " + ", ".join(
+                f"{time.strftime('%H:%M', time.localtime(t))} {v:g}"
+                for t, v in self.energy_plan) + "."
+        self.energy_jump = args["jump"]
+        self.session_log.write("energy_target", trigger=f"{action} {args}", action=reply)
+        if not self.energies:
+            reply += " No energy data yet: run `python -m djai analyze-energy`."
+        return True, reply
 
     def _phase_arg(self) -> str | None:
         """The set phase as the selector takes it: None when it is auto."""
@@ -3990,20 +4754,46 @@ class Session:
                 continue
             if not transition.entry_has_runway(track_b, entry / SAMPLE_RATE):
                 continue
-            usable.append((Session._drop_rise(track_b, position), entry))
+            usable.append((Session._drop_rise(track_b, position), entry, position))
+        if config.DROP_NEEDS_LEVEL:
+            # D39 (pair 14): the detector's sure drop at I Want You's bar 24 is
+            # its kick coming back, 4 bars under the median; the bassline lands
+            # at 32. A drop the track is quieter after is passed over while
+            # another qualifies.
+            level = Session._beat_levels(track_b)
+            loud = [u for u in usable if level.size == 0 or float(
+                level[Session._beat_at(track_b, u[2]):][:16].mean()) >= Session.DROP_AFTER_DB]
+            usable = loud or usable
         if not usable:
             return None
-        top = max(rise for rise, _entry in usable)
-        return min(entry for rise, entry in usable if rise >= top - Session.DROP_TIE_DB)
+        top = max(u[0] for u in usable)
+        return min(u[1] for u in usable if u[0] >= top - Session.DROP_TIE_DB)
 
     @staticmethod
     def _drop_frames(track) -> list[float]:
         """Every drop in a track, in deck frames, earliest first.
 
-        Labelled drop sections (Phase 3 structure) and hot cues labelled
-        "drop", merged: a section start within a bar of a cue is the same
-        drop, and the cue's position is kept.
+        The markers, snapped (:meth:`_snapped_markers`). djai-perform Phase 2
+        adds the drops they miss: :func:`djai.structure.drops` at
+        ``DROP_ADD_CONFIDENCE`` or more, on a phrase line, more than 4 bars
+        from any marker (``STRUCTURE_DROPS=0``: markers only).
         """
+        found = Session._snapped_markers(track)
+        if not config.STRUCTURE_DROPS:
+            return found
+        from djai import structure
+
+        bar = 4 * 60.0 / track.bpm * SAMPLE_RATE if track.bpm > 0 else SAMPLE_RATE * 2
+        extra = [d.frame for d in structure.drops(track, config.DROP_ADD_CONFIDENCE)
+                 if d.evidence.get("grid", 0.0) >= 1.0
+                 and all(abs(d.frame - f) > 4 * bar for f in found)]
+        return sorted(found + extra)
+
+    @staticmethod
+    def _marked_drop_frames(track) -> list[float]:
+        """Labelled drop sections (Phase 3 structure) and hot cues labelled
+        "drop", merged: a section start within a bar of a cue is the same
+        drop, and the cue's position is kept. Unsnapped."""
         cues = sorted(
             float(c["sample_position"])
             for c in (getattr(track, "hot_cues", None) or [])
@@ -4011,12 +4801,19 @@ class Session:
         )
         bar_frames = 4 * 60.0 / track.bpm * SAMPLE_RATE if track.bpm > 0 else SAMPLE_RATE * 2
         found = list(cues)
-        for section in getattr(track, "sections", None) or []:
-            if section.get("label") != "drop":
-                continue
+        # Where a drop begins (djai.sections.drop_entries): the beat coming
+        # back in, not every section boundary inside a run of full beat.
+        for section in sections_mod.drop_entries(getattr(track, "sections", None) or []):
             frame = float(phrase.frame_at_bar(track, float(section["start_bar"])))
             if frame >= 0 and all(abs(frame - c) > bar_frames for c in found):
                 found.append(frame)
+        return found
+
+    @staticmethod
+    def _snapped_markers(track) -> list[float]:
+        """The markers, snapped to where the level jumps, one per bar and a half."""
+        bar_frames = 4 * 60.0 / track.bpm * SAMPLE_RATE if track.bpm > 0 else SAMPLE_RATE * 2
+        found = Session._marked_drop_frames(track)
         # Markers within a bar and a half are one drop; the one where the
         # level jumps most is kept (Wild Ones: labelled 96, cued 97, loud from
         # 97 -- aligned on 96, its build's last bar was cut; ear check #2, #2).
@@ -4091,6 +4888,11 @@ class Session:
 
     @staticmethod
     def _is_real_drop(track, frame: float) -> bool:
+        if config.STRUCTURE_DROPS:
+            from djai import structure
+
+            if structure.drop_confidence(track, frame) >= config.DROP_ADD_CONFIDENCE:
+                return True  # the detector is sure, whatever the loudness rule says
         level = Session._beat_levels(track)
         if level.size == 0:
             return True  # unmeasured: the marker is all there is
@@ -4225,6 +5027,8 @@ class Session:
         incoming = self._cued
         if live.track is None or incoming is None:
             return None
+        if self.engine.frames_played < self._extending_until:
+            return None  # a section extension's jumps are still to play (P3)
 
         # Style first: it decides how long the blend is, and the length is an
         # input to placement, not something that can be retrofitted after it.
@@ -4253,7 +5057,8 @@ class Session:
         choice = transition.choose_transition(
             live, incoming.analysis,
             {"style": self.transition_style,
-             "bpm_delta": residual if path.blendable else None},
+             "bpm_delta": residual if path.blendable else None,
+             **self._energy_pair(live.track.analysis, incoming.analysis)},
         )
         if path.blendable and residual > config.STRETCH_DEADBAND and choice.style != "cut":
             # The incoming deck is at the stretch limit and the ride did not
@@ -4275,6 +5080,7 @@ class Session:
         )
         conservative = self._conservative.get(incoming.analysis.track_id)
         self._generated_reason = None
+        self._style_refusal = None
         if conservative is not None:
             # An operator's cue the grid or the tempo cannot hold a long blend
             # on: an echo out into its clean mix-in, never a cut (Phase 3.2).
@@ -4361,7 +5167,20 @@ class Session:
             elif params.align_mode == "drop":
                 plan = self._plan_drop_aligned(live, incoming.analysis, params,
                                                requested_bars)
-                if plan is None:
+                if plan is None and params.name in transition.DROP_STYLES:
+                    # A drop swap with no drops to line up is not one: play the
+                    # stated alternative, on a phrase, and say so (P1.3).
+                    alt = transition.DROP_STYLE_ALTERNATIVE
+                    self._style_refusal = (
+                        f"{params.name} needs both tracks' drops lined up and none could be; "
+                        f"{alt} on a phrase instead")
+                    params = transition.preset_params(alt)
+                    design_note = f"{design_note}; {self._style_refusal}"
+                    requested_bars = params.length_bars + self.hold_extra_bars
+                    plan = phrase.plan_transition(
+                        live, incoming.analysis, requested_bars
+                    )
+                elif plan is None:
                     # Say so rather than running a "drop swap" that is not one.
                     align_note = "drop alignment unavailable, placed on a phrase"
                     design_note = f"{design_note}; {align_note}"
@@ -4401,6 +5220,17 @@ class Session:
             total_frames = self.engine.blocksize
         else:
             bars = plan.bars if plan.bars > 0 else transition.TRANSITION_BARS
+            # A blend never outlasts deck B's audio: a 30-second clip under a
+            # 52-second blend ran out mid-blend and left the room near-silent
+            # (eval pair 20, operator: "a clear silence -- that's a hole").
+            room = self._room_on_deck_b(incoming.analysis, plan.entry_frame_b, bpm)
+            if bars > room:
+                fit = max(1.0, float(room))
+                design_note = (f"{design_note}; blend shortened {bars:g} -> {fit:g} bars: "
+                               f"deck B has only that much audio after its entry")
+                self.session_log.write("blend_fitted", trigger=params.name,
+                                       action=f"{bars:g} -> {fit:g} bars, deck B's track is short")
+                bars = fit
             total_frames = transition.transition_frames(
                 bpm, SAMPLE_RATE, transition_bars=bars
             )
@@ -4593,9 +5423,9 @@ class Session:
                         params = dataclasses.replace(params, echo_bars=min(self.COOL_DOWN_ECHO_BARS, int(bars)))
                     quick = (f"{quick}; deck B is {calmer:.2f} calmer: a cool-down, deck A echoed out "
                              f"over deck B's entry")
-                drop = None if cool_down else next((float(s["start_bar"]) for s in sorted(
-                    incoming.analysis.sections or [], key=lambda s: float(s["start_bar"]))
-                    if s.get("label") == "drop" and float(s["start_bar"]) > eb + 1e-6), None)
+                drop = None if cool_down else next((float(s["start_bar"]) for s in
+                    sections_mod.drop_entries(incoming.analysis.sections or [])
+                    if float(s["start_bar"]) > eb + 1e-6), None)
                 if drop is not None and eb < drop - bars <= eb + self.BREAK_INTRO_SKIP_BARS:
                     entry_frame_b = int(round(phrase.frame_at_bar(incoming.analysis, drop - bars)))
                     quick = f"{quick}; deck B enters at its bar {drop - bars:g}, so its drop is the hand-over"
@@ -4621,14 +5451,21 @@ class Session:
             phrase_break = "play now"
         if (config.TRANSITION_PHRASE_MATCH and choice.style != "cut" and bars > 0
                 and phrase_break is None):
-            off = phrase.phrase_offset_bars(live.track.analysis, plan.start_frame,
-                                            incoming.analysis, entry_frame_b)
             bar_b = 4 * incoming.analysis.beat_period * SAMPLE_RATE
-            if off and entry_frame_b + off * bar_b < 0:
-                off += phrase.ENTRY_PHRASE_BARS
+            # Section to section first: deck B's next section on the hand-over,
+            # where deck A's blend already ends. Else just the 8-bar grids.
+            off = phrase.section_offset_bars(incoming.analysis, entry_frame_b, bars)
+            on_section = off is not None
+            if not on_section:
+                off = phrase.phrase_offset_bars(live.track.analysis, plan.start_frame,
+                                                incoming.analysis, entry_frame_b)
+                if off and entry_frame_b + off * bar_b < 0:
+                    off += phrase.ENTRY_PHRASE_BARS
             if off:
                 entry_frame_b = int(round(entry_frame_b + off * bar_b))
-                matched = f"deck B enters {off:+d} bar(s), so the two decks' phrases line up"
+                matched = (f"deck B enters {off:+d} bar(s), so its next section starts on the hand-over"
+                           if on_section else
+                           f"deck B enters {off:+d} bar(s), so the two decks' phrases line up")
                 entry_note = f"{entry_frame_b / SAMPLE_RATE:.1f}s ({matched})"
                 design_note = f"{design_note}; {matched}"
                 self.session_log.write("phrase_matched", trigger=params.name, action=matched)
@@ -4636,12 +5473,48 @@ class Session:
             self.session_log.write("phrase_break", trigger=params.name,
                                    action=f"phrases may be out of step: {phrase_break}")
 
+        # djai-perform 4.1: a showy move's two focal points -- deck A's exit at
+        # the window's end and deck B's landing -- go on phrase lines.
+        if choice.style != "cut" and bars > 0 and self._is_showy(params.name):
+            moved = self._align_showy(live.track.analysis, incoming.analysis, plan, bars,
+                                      entry_frame_b)
+            if moved is not None:
+                plan, entry_frame_b, align_note = moved
+                execute_at = self._engine_frame_at(live, plan.start_frame)
+                design_note = f"{design_note}; {align_note}"
+                self.session_log.write("showy_aligned", trigger=params.name, action=align_note)
+
+        # No drop into an intro: deck B enters up to 4 bars later, past the
+        # rest of its intro. Not when a rule aimed deck B on purpose: its drop
+        # lined up, a gesture landing on it, or a hot cue.
+        if (choice.style != "cut" and bars > 0 and not (drop_aligned or gesture_aligned)
+                and phrase_break != "a hot cue entry"):
+            skip = phrase.intro_skip_bars(live.track.analysis, plan.start_frame,
+                                          incoming.analysis, entry_frame_b, bars)
+            if skip:
+                entry_frame_b = int(round(entry_frame_b + skip * 4 * incoming.analysis.beat_period
+                                          * SAMPLE_RATE))
+                skipped = f"deck B enters {skip:+d} bar(s), so deck A's drop hands over past its intro"
+                entry_note = f"{entry_frame_b / SAMPLE_RATE:.1f}s ({skipped})"
+                design_note = f"{design_note}; {skipped}"
+                self.session_log.write("intro_skipped", trigger=params.name, action=skipped)
+
         # Two vocals over each other is refused by the supervisor, whatever
         # asked for the transition. A vocal-aware design first tries to move
         # out of the way -- deck A starting earlier, or deck B entering later --
         # and only if nothing works does the mix fall back to a cut.
         swap_at = None
-        if choice.style != "cut" and bars > 0:
+        acapella = (params.name == "gen_acapella"
+                    and self._acapella_moves(live.track.analysis, incoming.analysis, plan,
+                                             bars, entry_frame_b))
+        if acapella:
+            design_note = f"{design_note}; {acapella}"
+            self.session_log.write("acapella", trigger=params.name, action=acapella)
+        elif params.name == "gen_acapella":
+            # No clean line end after all: a plain blend, said so.
+            params = dataclasses.replace(params, name="gen_blend")
+            design_note = f"{design_note}; acapella dropped: no clean line end, plain blend"
+        if choice.style != "cut" and bars > 0 and not acapella:
             if drop_aligned or drop_swap:
                 # Held through its build (D23) before the vocal check, so the
                 # check hears deck A as it will play.
@@ -4729,6 +5602,16 @@ class Session:
                         action="hard cut at the planned hand-off", reason=clash,
                     )
 
+        # djai-perform P1.1: a blend preset that would leave bars with no bass
+        # at all takes the repaired path designed shapes take.
+        if params.name in transition.FLOOR_PRESETS and bars > 0 and choice.style != "cut":
+            params, floor_note = self._floor_for_preset(
+                params, live, incoming.analysis, plan.start_frame, entry_frame_b, bars,
+                int(total_frames), bpm)
+            if floor_note:
+                design_note = f"{design_note}; {floor_note}"
+                self.session_log.write("floor_repaired", trigger=params.name, action=floor_note)
+
         # Build the envelope now, on this thread. The audio thread never does.
         # Presets keep their own builders so they stay bit-identical to what
         # they have always produced; only designed shapes go the other way.
@@ -4769,6 +5652,8 @@ class Session:
             params, floor_note = transition.repair_floor(
                 params, int(total_frames), self.engine.blocksize, bpm, SAMPLE_RATE,
                 a_level=a_level, b_level=b_level, a_bass=a_bass, b_bass=b_bass,
+                a_voice_until=self._a_voice_exit(live.track.analysis, plan.start_frame,
+                                                 bars, params.length_bars),
             )
             if floor_note:
                 design_note = f"{design_note}; {floor_note}"
@@ -4934,6 +5819,17 @@ class Session:
         # late -- 28 s in ear check #2's #4, off their render window and
         # 69 c sharp (7a step 11).
         plan = dataclasses.replace(plan, entry_frame_b=int(entry_frame_b))
+        if choice.style != "cut" and bars > 0:
+            try:
+                safe_note = self._voice_safe_switches(
+                    live, incoming.analysis, plan, bars,
+                    self._envelope_for(params, int(total_frames), bpm))
+            except Exception as exc:  # noqa: BLE001 - the transition stands
+                safe_note = None
+                log.warning("voice-safe switch planning failed: %s", exc)
+            if safe_note:
+                design_note = f"{design_note}; {safe_note}"
+                self.session_log.write("voice_safe_switch", trigger=params.name, action=safe_note)
         try:
             self._start_stem_moves(live, incoming, params, plan, bars, rate_b=load.rate,
                                    total_frames=int(total_frames), bpm=bpm, pitch_b=shift)
@@ -4960,6 +5856,13 @@ class Session:
                 self.session_log.write("hand_over_trim", trigger=params.name, action=trimmed)
         if plan.reason:
             self.notify(f"[autopilot] {plan.reason}")
+        self._explain_refused_style(armed_style, choice, conservative, safety_forced, design_note)
+        candidates = list(getattr(self, "_transition_candidates", None) or []) or [
+            {"name": armed_style, "score": None, "why": f"{source}: {choice.rule}"}]
+        runner_up = next((c for c in candidates if c["name"] not in (armed_style, params.name)), None)
+        self.transition_why = (
+            f"{armed_style} into {incoming.analysis.title}: {why or choice.rule}"
+            + (f" (runner-up {runner_up['name']})" if runner_up else ""))
         self.session_log.write(
             "transition_armed",
             track_pair=[live.track.analysis.title, incoming.analysis.title],
@@ -4982,6 +5885,11 @@ class Session:
             override=override,
             transition_entry=choice.entry,
             style_rule=choice.rule,
+            # Which sections the blend lays over each other (phrase.section_pair).
+            section_pair=phrase.section_pair(
+                live.track.analysis, phrase.bar_at_frame(live.track.analysis, plan.start_frame),
+                incoming.analysis, phrase.bar_at_frame(incoming.analysis, entry_frame_b),
+                float(bars)),
             # Everything needed to debug a transition that sounded wrong:
             # what was asked for, what the model returned, whether it survived
             # validation, and what actually ran.
@@ -4990,7 +5898,28 @@ class Session:
             design_note=design_note,
             design_raw=(self._design or {}).get("raw"),
             params_used=params.to_schema(),
+            # The decision record (djai-perform P0.2): what was weighed, what
+            # won, what came second, and one line saying why.
+            candidates=candidates,
+            chosen=armed_style,
+            runner_up=runner_up,
+            why_line=self.transition_why,
+            structure=self._structure_confidence(
+                live.track.analysis, plan.start_frame, incoming.analysis, entry_frame_b, bars),
         )
+        pair = self._energy_pair(live.track.analysis, incoming.analysis)
+        if pair:
+            # The learning record (djai.feedback reads it): both energies,
+            # what the set was aiming for, and the transition that ran.
+            self.session_log.write(
+                "energy_transition",
+                track_ids=[live.track.analysis.track_id, incoming.analysis.track_id],
+                energies=[pair["energy_a"], pair["energy_b"]],
+                target_energy=self.energy_target(),
+                transition_style=armed_style,
+                trigger=origin,
+                action=f"{armed_style}: energy {pair['energy_a']:g} -> {pair['energy_b']:g}",
+            )
         self.notify(
             f"[autopilot] {armed_style} into {incoming.analysis.title} "
             f"- {choice.rule}"
@@ -4998,6 +5927,16 @@ class Session:
         return execute_at
 
     # --- stem moves -----------------------------------------------------------
+
+    def _energy_pair(self, a: TrackAnalysis, b: TrackAnalysis) -> dict:
+        """What choose_transition needs about two tracks' energy: both
+        scores and deck A's phrase energy where it mixes out. Empty when
+        either track has no score."""
+        ea, eb = self.energies.get(a.track_id), self.energies.get(b.track_id)
+        if not ea or not eb:
+            return {}
+        return {"energy_a": ea["energy"], "energy_b": eb["energy"],
+                "energy_a_tail": energy_mod.curve_at(ea["curve"], a.mix_out)}
 
     def stems_ready(self, analysis: TrackAnalysis) -> bool:
         """Are separated stems on disk for this track, and are they wanted?"""
@@ -5044,6 +5983,17 @@ class Session:
 
         return (per(a, phrase.bar_at_frame(a, start_frame)),
                 per(b, phrase.bar_at_frame(b, entry_frame_b)))
+
+    def _a_voice_exit(self, a, start_frame, bars: float, design_bars: float) -> float | None:
+        """Design bar of the blend by which deck A's voice has gone: its
+        instrumental stem move, pending or scheduled. None: no such move."""
+        if bars <= 0:
+            return None
+        start = phrase.bar_at_frame(a, start_frame)
+        exits = [phrase.bar_at_frame(a, m["deck_frame"]) - start
+                 for m in (*self._pending_stem_moves, *self.stem_moves)
+                 if m.get("deck") == self.live_deck and m.get("mix") == "instrumental"]
+        return min(exits) * float(design_bars) / float(bars) if exits else None
 
     @staticmethod
     def _fader_under(env, bars: float, level: float) -> float | None:
@@ -5151,7 +6101,8 @@ class Session:
             # Phase 7b D32: once deck A's fader is under half, not at the end:
             # waiting for the end left 24-29 s of #9 with no voice heard (ear
             # check #4).
-            half = self._fader_under(env, bars, 0.5) if env is not None else None
+            half = (self._fader_under(env, bars, self.VOICE_BACK_UNDER)
+                    if env is not None else None)
             when = bars if half is None else half
             back = self._voice_back(b_an, float(entry_frame_b + when * bar_b), bar_b, float(entry_frame_b))
             self._pending_stem_moves.append({
@@ -5221,29 +6172,39 @@ class Session:
                             else (math.floor(start_bar / 4.0) + 1) * 4)
                 how = "on a 4-bar line, faded over its last bar"
         fade_start, fade = line_fade if line_fade is not None else self._vocal_exit(a, exit_bar, fade)
+        if line_fade is not None:
+            # djai-perform P1.2: the transcript's line end, checked against
+            # the vocals stem like any other exit.
+            fade_start, fade = self._snap_voice_end(a, fade_start, fade)
         k = exit_bar - start_bar  # bars into the blend
-        self._pending_stem_moves.append({
+        a_move = {
             "deck": self.live_deck, "mix": "instrumental",
             "deck_frame": fade_start, "fade": [fade_start, fade],
             "reason": f"vocal handoff: deck A's line ends {how}, bar {k:.0f} of the blend",
-        })
+        }
+        self._pending_stem_moves.append(a_move)
         note = f"vocal handoff at bar {k:.0f} of the blend ({how})"
         if incoming is not None and entry_frame_b is not None:
             b = incoming.analysis if hasattr(incoming, "analysis") else incoming
             entry_bar = phrase.bar_at_frame(b, entry_frame_b)
             if b.has_vocals_between(entry_bar, entry_bar + k):
                 bar_b = 4 * b.beat_period * SAMPLE_RATE
+                later = self._sparse_handoff(a, b, start_bar, a_move, k, bars, env,
+                                             float(entry_frame_b), bar_b)
+                if later is not None:
+                    k, how = later, "where deck A's fader is low, deck B barely singing before"
+                    note += f"; moved to bar {k:.1f}: {how}"
                 # A rest between the two singers after a breath; a whole-bar
                 # fade already is one.
                 gap = (self.VOCAL_GAP_BEATS / 4.0
                        if how in ("at a breath", "at the end of a sung line") else 0.0)
                 back = min(k + gap, bars)
                 if gap == 0.0:
-                    # Phase 7b D32: over a whole-bar fade deck B's voice comes
-                    # in at the fade's middle, deck A's half gone; after it,
-                    # the fade and the wait were 3 s of no voice (#1 0:21-0:23,
-                    # ear check #4).
-                    back = max(0.0, k - 0.5)
+                    # Phase 7b D32 brought deck B's voice in at a whole-bar
+                    # fade's middle: 3 s of no voice before. djai-perform P1.2:
+                    # at its end, no wait -- two singers over half a bar is
+                    # the overlap the brief rules out.
+                    back = k
                 self._pending_stem_moves.append({
                     "deck": self.cued_deck(), "mix": "instrumental",
                     "deck_frame": float(entry_frame_b),
@@ -5252,6 +6213,12 @@ class Session:
                 # Phase 7b: between two of deck B's words within half a bar,
                 # not mid-word ("night", "ain't": ear check #2, #1 and #9).
                 back_frame = self._voice_back(b, float(entry_frame_b + back * bar_b), bar_b, float(entry_frame_b))
+                closed = self._close_handoff_gap(a, b, start_bar, a_move, back_frame,
+                                                 float(entry_frame_b), bar_b)
+                if closed is not None:
+                    back_frame = closed
+                    back = (back_frame - float(entry_frame_b)) / bar_b
+                    note += "; deck A's voice ends where deck B's line starts"
                 self._pending_stem_moves.append({
                     "deck": self.cued_deck(), "mix": "original", "deck_frame": back_frame,
                     "reason": f"vocal handoff: the incoming voice comes in at bar {round(back, 2):g}",
@@ -5397,7 +6364,12 @@ class Session:
                 # deck's bar k of the blend is the master's bar start+k.
                 k = (move["deck_frame"] - plan.entry_frame_b) / bar_frames[idle_name]
                 move["clock_deck"] = self.live_deck
-                move["clock_frame"] = float(phrase.frame_at_bar(a, start_bar + k))
+                # A move at deck B's entry lands a sixteenth of a beat after it,
+                # never on the same frame: the blend's own LoadTrack puts deck
+                # B's original under it there, and a swap drained first was
+                # undone -- deck B sang through a hand-over planned
+                # instrumental (eval pair 1). Deck B's fader is near closed.
+                move["clock_frame"] = float(phrase.frame_at_bar(a, start_bar + max(k, 1.0 / 64.0)))
             later = [m["deck_frame"] for m in moves
                      if m["deck"] == deck_name and m["deck_frame"] > move["deck_frame"]]
             end = min(later) if later else blend_end.get(deck_name, move["deck_frame"])
@@ -5514,11 +6486,32 @@ class Session:
         return out
 
     def _run_stem_moves(self, moves: list[dict], originals: dict) -> None:
-        """Build each mix and queue its swap. WORKER THREAD; decodes FLAC."""
+        """Build each mix and queue its swap. WORKER THREAD; decodes FLAC.
+
+        D41: a deck whose track carries live parts and whose every move here is
+        one the parts play exactly (no fade, no acapella) gets its moves as
+        live stem levels instead -- nothing to decode or render, and the booth's
+        pads show the AI's levels. All or nothing per deck: a later "original"
+        level cannot undo a swapped buffer.
+        """
+        def has_parts(track) -> bool:
+            src = track.source if track is not None and track.source is not None else track
+            return src is not None and src.parts is not None
+
+        live = {
+            name for name, track in originals.items()
+            if has_parts(track) and all(
+                m["mix"] in stems_mod.LIVE_MIXES and m.get("fade") is None
+                for m in moves if m["deck"] == name)
+        }
         for move in moves:
             deck_name = move["deck"]
             original = originals.get(deck_name)
             if original is None:
+                continue
+            if deck_name in live:
+                self._queue_stem_swap(deck_name, original, move,
+                                      stems_mod.LIVE_MIXES[move["mix"]])
                 continue
             try:
                 if move["mix"] == "original":
@@ -5651,10 +6644,17 @@ class Session:
 
     def _submit_stem_swap(self, deck_name, original, move, mix_track) -> None:
         execute_at = self._stem_execute_at(deck_name, move)
-        self.scheduler.submit(SwapStems(
-            deck=deck_name, mix=move["mix"], track=mix_track,
-            execute_at=execute_at, origin="stems",
-        ))
+        if isinstance(mix_track, tuple):  # live levels (D41), see _run_stem_moves
+            self.scheduler.submit(SetStems(
+                deck=deck_name, vocals=mix_track[0], melody=mix_track[1],
+                bass=mix_track[2], drums=mix_track[3],
+                execute_at=execute_at, origin="stems",
+            ))
+        else:
+            self.scheduler.submit(SwapStems(
+                deck=deck_name, mix=move["mix"], track=mix_track,
+                execute_at=execute_at, origin="stems",
+            ))
         self.session_log.write(
             "stem_move", deck=deck_name, track=original.analysis.title,
             trigger=move["mix"], action=move["reason"],
@@ -5908,13 +6908,208 @@ class Session:
     LINE_BREATH_HOP_S: float = 0.025
     LINE_BREATH_LOOK_S: float = 0.1
 
+    def _sung_share(self, track, f0: float, f1: float) -> float | None:
+        """Share of ``[f0, f1)`` (original frames) the vocals stem is sounding."""
+        act = stems_mod.vocal_activity(track.track_id, self.cache_dir)
+        if act is None or f1 <= f0:
+            return None
+        active, hop = act
+        k0, k1 = int(f0 / SAMPLE_RATE / hop), int(f1 / SAMPLE_RATE / hop)
+        part = active[max(0, k0):max(0, k1)]
+        return float(part.mean()) if part.size else None
+
+    def _sparse_handoff(self, a, b, start_bar: float, a_move: dict, k: float, bars: float,
+                        env, entry_frame_b: float, bar_b: float) -> float | None:
+        """D40: the hand-over's new blend bar, deck A's exit moved there (in
+        place), when deck B sings under HANDOFF_SPARSE_FRACTION of the time
+        between bar ``k`` and deck A's fader falling under VOICE_BACK_UNDER
+        and deck A sings more. None: unchanged."""
+        if config.HANDOFF_SPARSE_FRACTION <= 0 or env is None or "fade" not in a_move:
+            return None
+        low = self._fader_under(env, bars, self.VOICE_BACK_UNDER)
+        if low is None or low <= k + 1.0:
+            return None
+        sb = self._sung_share(b, entry_frame_b + k * bar_b, entry_frame_b + low * bar_b)
+        sa = self._sung_share(a, float(phrase.frame_at_bar(a, start_bar + k)),
+                              float(phrase.frame_at_bar(a, start_bar + low)))
+        if sb is None or sa is None or sb >= config.HANDOFF_SPARSE_FRACTION or sa <= sb:
+            return None
+        bar_a = 4 * a.beat_period * SAMPLE_RATE
+        g = stems_mod.voice_gap(a.track_id, self.cache_dir, float(phrase.frame_at_bar(a, start_bar + low)),
+                                self.VOICE_QUIET_S, back_s=bar_a / SAMPLE_RATE, ahead_s=bar_a / SAMPLE_RATE)
+        if g is None:
+            return None
+        fade = float(a_move["fade"][1])
+        a_move["deck_frame"] = g - fade
+        a_move["fade"] = [g - fade, fade]
+        k_new = phrase.bar_at_frame(a, g) - start_bar
+        a_move["reason"] = (f"vocal handoff: deck A's line ends where its fader is low, bar {k_new:.0f} "
+                            "of the blend (deck B barely sings before)")
+        return k_new
+
+    def _close_handoff_gap(self, a, b, start_bar: float, a_move: dict, back_frame: float,
+                           entry_frame_b: float, bar_b: float) -> float | None:
+        """D40: deck B's voice frame where the two voices meet, moving deck
+        A's exit (``a_move``, in place) to its last pause before it. None:
+        the gap is already short, or no line start of deck B's closes it.
+
+        :meth:`_voice_back` searches only after a fixed bar and waits up to 4
+        bars for deck B's next line: Body Talk came in at its bar 34.75 with
+        a line start at 31.5, where Without You's voice ended -- 6.5 s of no
+        one singing. Candidates are deck B's line starts from
+        HANDOFF_BACK_BARS before deck A's exit up to where deck B now comes
+        in; the one nearest deck A's exit that brings the gap under
+        HANDOFF_MAX_GAP_S wins, else the smallest gap.
+        """
+        if not config.HANDOFF_CLOSE_GAP or "fade" not in a_move:
+            return None
+        act = stems_mod.vocal_activity(b.track_id, self.cache_dir)
+        if act is None:
+            return None
+        active, hop = act
+        bar_s = 4.0 * a.beat_period  # one blend bar, at deck A's tempo
+        fade = float(a_move["fade"][1])
+        x_a = phrase.bar_at_frame(a, float(a_move["fade"][0]) + fade) - start_bar
+        x_b = (float(back_frame) - entry_frame_b) / bar_b
+        if (x_b - x_a) * bar_s <= config.HANDOFF_MAX_GAP_S:
+            return None
+        need = max(1, int(round(self.VOICE_QUIET_S / hop)))
+        lo = entry_frame_b + max(1.0, x_a - config.HANDOFF_BACK_BARS) * bar_b
+        floor_a = float(phrase.frame_at_bar(a, start_bar + 1.0)) + fade
+        best = None
+        for k in range(max(need, int(lo / SAMPLE_RATE / hop)),
+                       min(len(active), int(float(back_frame) / SAMPLE_RATE / hop))):
+            if not active[k] or active[k - need:k].any():
+                continue
+            c = (k - need / 2.0) * hop * SAMPLE_RATE  # in the silence before the line
+            x_c = (c - entry_frame_b) / bar_b
+            g = stems_mod.voice_gap(a.track_id, self.cache_dir,
+                                    float(phrase.frame_at_bar(a, start_bar + x_c)),
+                                    self.VOICE_QUIET_S, back_s=bar_s, ahead_s=0.0)
+            if g is None or g < floor_a:
+                continue
+            gap = (x_c - (phrase.bar_at_frame(a, g) - start_bar)) * bar_s
+            key = (gap > config.HANDOFF_MAX_GAP_S, abs(x_c - x_a) if gap <= config.HANDOFF_MAX_GAP_S else gap)
+            if best is None or key < best[0]:
+                best = (key, gap, c, g)
+        if best is None or best[1] >= (x_b - x_a) * bar_s:
+            return None
+        _, _, c, g = best
+        a_move["deck_frame"] = g - fade
+        a_move["fade"] = [g - fade, fade]
+        return max(entry_frame_b, c)
+
     def _voice_back(self, b, frame: float, bar_b: float, entry_frame_b: float) -> float:
         """Where deck B's voice comes back, near ``frame``: at the start of the
-        sung line ``frame`` falls in, else between two words (:meth:`_word_gap_near`)."""
+        sung line ``frame`` falls in, else between two words (:meth:`_word_gap_near`).
+
+        djai-perform P1.2: with stems, never earlier than ``frame`` (deck A's
+        voice is still there before it) and at a line start the vocals stem
+        shows -- the singer silent for VOICE_QUIET_S before it -- within
+        VOICE_BACK_BARS; the transcript's guesses only without stems.
+        """
+        start = stems_mod.line_start(b.track_id, self.cache_dir, frame, Session.VOICE_QUIET_S,
+                                     ahead_s=Session.VOICE_BACK_BARS * bar_b / SAMPLE_RATE)
+        if start is not None:
+            return max(float(entry_frame_b), start)
+        if stems_mod.vocal_activity(b.track_id, self.cache_dir) is not None:
+            # Stems, but no line starts that near: the voice waits for the
+            # far end of the window rather than coming in mid-line.
+            later = stems_mod.line_start(b.track_id, self.cache_dir, frame, Session.VOICE_QUIET_S,
+                                         ahead_s=4 * bar_b / SAMPLE_RATE)
+            if later is not None:
+                return later
         start = self._line_start_before(b, frame, bar_b)
         if start is not None and start >= entry_frame_b:
             return start
         return self._word_gap_near(b, frame, bar_b / 2.0)
+
+    def _voice_safe_switches(self, live, b, plan, bars: float, env) -> str | None:
+        """Keep a hard switch from cutting a singer. Returns a note, or None.
+
+        djai-perform P1.2. Where deck A's fader falls 12 dB inside
+        :data:`SWITCH_S` (a drop hand-over, a spin, a roll, the blend's last
+        row) while its singer is mid-word, deck A's voice leaves first, at the
+        last silence before it. Where deck B's fader jumps up while its singer
+        is mid-line, deck B plays instrumental until its next line starts.
+        Stem moves already planned that take the same voice away are left to
+        do it. Stems only; without them nothing changes.
+        """
+        a = live.track.analysis if live.track is not None else None
+        if a is None or env is None or bars <= 0 or len(env) < 2:
+            return None
+        n = int(env.shape[0])
+        rows_per_s = n / (float(bars) * 4 * a.beat_period)
+        look = max(1, int(round(self.SWITCH_S * rows_per_s)))
+        bar_a = 4 * a.beat_period * SAMPLE_RATE
+        bar_b = 4 * b.beat_period * SAMPLE_RATE
+        quiet = self.VOICE_QUIET_S * SAMPLE_RATE
+        notes = []
+
+        def snap(col, falling):
+            g = env[:, col]
+            for i in range(1, n):
+                w = g[max(0, i - look):i]
+                if falling and g[i] < 0.125 <= g[i - 1] and w.max() >= 0.5:
+                    return i
+                if not falling and g[i] >= 0.5 > g[i - 1] and w.min() <= 0.125:
+                    return i
+            return None
+
+        pending = self._pending_stem_moves
+        i = snap(transition.FROM_GAIN, True)
+        if i is not None and float(env[max(0, i - look):i, transition.LOOP_BEATS].max()) > 0:
+            i = None  # deck A is rolling a sung word into the switch: the effect itself
+        if i is not None and self.stems_ready(a):
+            at = float(plan.start_frame) + i / n * float(bars) * bar_a
+            voiceless = any(m["deck"] == self.live_deck and m["mix"] in ("instrumental", "drums_only")
+                            and float(m["deck_frame"]) <= at for m in pending)
+            if not voiceless and (stems_mod.voice_at(a.track_id, self.cache_dir, at)
+                                  or stems_mod.voice_at(a.track_id, self.cache_dir, at + quiet)):
+                gap = stems_mod.voice_gap(a.track_id, self.cache_dir, at, self.VOICE_QUIET_S,
+                                          back_s=4 * bar_a / SAMPLE_RATE)
+                if gap is not None and gap >= float(plan.start_frame):
+                    fade = min(self.SWITCH_FADE_S * SAMPLE_RATE, max(1.0, gap - plan.start_frame))
+                    pending.append({
+                        "deck": self.live_deck, "mix": "instrumental",
+                        "deck_frame": gap - fade, "fade": [gap - fade, fade],
+                        "reason": "voice-safe switch: deck A's singer stops before its fader drops",
+                    })
+                    notes.append(f"deck A's voice leaves {(at - gap) / SAMPLE_RATE:.2f} s before "
+                                 "its fader drops, where the singer stops")
+        j = snap(transition.TO_GAIN, False)
+        if j is not None and self.stems_ready(b):
+            at = float(plan.entry_frame_b) + j / n * float(bars) * bar_b
+            handled = any(m["deck"] == self.cued_deck() for m in pending)
+            if not handled and (stems_mod.voice_at(b.track_id, self.cache_dir, at)
+                                and stems_mod.voice_at(b.track_id, self.cache_dir, at - quiet)):
+                back = stems_mod.line_start(b.track_id, self.cache_dir, at, self.VOICE_QUIET_S,
+                                            ahead_s=4 * bar_b / SAMPLE_RATE)
+                if back is not None:
+                    pending.append({"deck": self.cued_deck(), "mix": "instrumental",
+                                    "deck_frame": float(plan.entry_frame_b),
+                                    "reason": "voice-safe switch: deck B lands mid-line"})
+                    pending.append({"deck": self.cued_deck(), "mix": "original",
+                                    "deck_frame": float(back),
+                                    "reason": "voice-safe switch: deck B's voice at its next line"})
+                    notes.append(f"deck B's voice waits {(back - at) / SAMPLE_RATE:.2f} s "
+                                 "for its next line")
+        return "; ".join(notes) or None
+
+    #: A fader falling (or rising) 12 dB inside this is a switch, not a fade, s.
+    SWITCH_S: float = 0.25
+    #: The voice's own fade before a switch, in seconds: the end of a word's tail.
+    SWITCH_FADE_S: float = 0.08
+
+    #: A voice may end, or start, only next to this much silence in the
+    #: vocals stem, in seconds (djai-perform P1.2; the eval's mid-word test).
+    VOICE_QUIET_S: float = 0.06
+    #: How far after its planned return deck B's voice may wait for a line
+    #: start, in bars.
+    VOICE_BACK_BARS: float = 1.5
+    #: Deck B's voice returns over a short exit once deck A's fader is under
+    #: this (was 0.5: deck A at half still sings over it).
+    VOICE_BACK_UNDER: float = 0.25
 
     def _line_start_before(self, b, frame: float, bar_b: float) -> float | None:
         """Start of deck B's sung line that ``frame`` falls in, or None.
@@ -6026,7 +7221,22 @@ class Session:
         if t < earliest:
             held = self._word_across(words, end)
             t = held["e"] * SAMPLE_RATE if held is not None else end
-        return [t - fade, fade]
+        # djai-perform P1.2: the transcript's word times are not to be trusted
+        # (listening lessons); the vocals stem is. The fade ends where the
+        # singer has stopped for VOICE_QUIET_S -- a beat back at most, else a
+        # beat on -- not inside a sung word.
+        return self._snap_voice_end(a, t - fade, fade)
+
+    def _snap_voice_end(self, a, fade_start: float, fade: float) -> list[float]:
+        """``[fade_start, fade]`` moved so the fade ends where deck A's singer
+        has stopped for VOICE_QUIET_S in the vocals stem: up to a bar back,
+        else a beat on. Unchanged without stems or such a silence."""
+        end = float(fade_start) + float(fade)
+        gap = stems_mod.voice_gap(a.track_id, self.cache_dir, end, self.VOICE_QUIET_S,
+                                  back_s=a.beat_period * 4, ahead_s=a.beat_period)
+        if gap is None:
+            return [float(fade_start), float(fade)]
+        return [gap - float(fade), float(fade)]
 
     def _vocal_rests(self, a, lines) -> tuple[list[int], list[float]]:
         """``(breath lines, last-beat level per line)`` in ``a``'s vocals stem.
@@ -6114,6 +7324,49 @@ class Session:
     #: Phase 7b D30: the most bars deck B's entry moves later for its bass.
     BASS_ENTRY_MAX_BARS: int = 8
 
+    #: Bars of deck B's audio kept after a blend ends, so its own playing
+    #: and the next cue have somewhere to stand.
+    BLEND_RUNWAY_BARS: int = 4
+
+    def _room_on_deck_b(self, b, entry_frame_b: float, bpm: float) -> float:
+        """Whole bars a blend may last given deck B's audio after its entry,
+        less BLEND_RUNWAY_BARS (at the mix's tempo)."""
+        if bpm <= 0:
+            return float("inf")
+        left_s = float(b.duration_s) - float(entry_frame_b) / SAMPLE_RATE
+        return float(math.floor(left_s / (4 * 60.0 / bpm)) - self.BLEND_RUNWAY_BARS)
+
+    def _floor_for_preset(self, params, live, b, start_frame, entry_frame_b, bars: float,
+                          total_frames: int, bpm: float):
+        """``(params, note)``: a blend preset whose envelope leaves bars where
+        neither deck's music has bass under an open fader becomes the same
+        preset as params, renamed ``<style>+floor``, with the floor repair
+        applied -- when that leaves fewer such bars. Unchanged otherwise.
+        """
+        a = live.track.analysis
+        design = float(params.length_bars)
+        a_bass, b_bass = self._bass_bars(a, start_frame, b, entry_frame_b, bars, design)
+        if not a_bass or not b_bass:
+            return params, None
+        env = transition.build_envelope(params.name, total_frames, self.engine.blocksize,
+                                        bpm, SAMPLE_RATE)
+        before = transition.floor_bars(env, design, a_bass=a_bass, b_bass=b_bass)
+        if not before:
+            return params, None
+        a_level, b_level = self._floor_levels(a, start_frame, b, entry_frame_b, bars)
+        as_params = dataclasses.replace(transition.preset_params(params.name),
+                                        name=f"{params.name}+floor")
+        fixed, _note = transition.repair_floor(
+            as_params, total_frames, self.engine.blocksize, bpm, SAMPLE_RATE,
+            a_level=a_level, b_level=b_level, a_bass=a_bass, b_bass=b_bass)
+        env2 = transition.build_envelope_from_params(fixed, total_frames, self.engine.blocksize,
+                                                     bpm, SAMPLE_RATE)
+        after = transition.floor_bars(env2, design, a_bass=a_bass, b_bass=b_bass)
+        if len(after) >= len(before):
+            return params, None
+        return fixed, (f"{params.name} would leave {len(before)} bar(s) with no bass; "
+                       f"repaired to {len(after)}")
+
     def _bass_entry_shift(self, params, a, start_frame, b, entry_frame_b, bars: float,
                           total_frames: int | None = None, bpm: float = 0.0) -> int:
         """Whole bars to enter deck B later so its bass arrives on the swap
@@ -6137,8 +7390,14 @@ class Session:
             # and played at 12 (ear check #2, #3).
             voiced, _n = self._swap_before_the_voice(params, b, entry_frame_b, bars,
                                                       int(total_frames), float(bpm))
+            # The same inputs the armed repair gets (djai-perform P1.1), so
+            # the swap predicted here is the one that plays.
+            a_level, b_level = self._floor_levels(a, start_frame, b, entry_frame_b, bars)
+            a_bass, b_bass_now = self._bass_bars(a, start_frame, b, entry_frame_b, bars,
+                                                 float(params.length_bars))
             kept, _note = transition.repair_floor(voiced, int(total_frames), self.engine.blocksize,
-                                                  float(bpm), SAMPLE_RATE)
+                                                  float(bpm), SAMPLE_RATE, a_level=a_level,
+                                                  b_level=b_level, a_bass=a_bass, b_bass=b_bass_now)
             for p in (voiced, kept):
                 if p.low_swap_bar is not None:
                     swap = min(swap, int(p.low_swap_bar))
@@ -6329,7 +7588,7 @@ class Session:
             return None
         eb = phrase.bar_at_frame(b, entry_frame_b)
         end = eb + float(bars) + self.HOOK_LOOK_AFTER_BARS
-        drops = [float(s["start_bar"]) for s in (b.sections or []) if s.get("label") == "drop"]
+        drops = [float(s["start_bar"]) for s in sections_mod.drop_entries(b.sections or [])]
         if b.has_vocals_between(eb, end) or any(eb <= d < end for d in drops):
             return None
         for h in hooks:
@@ -6670,6 +7929,8 @@ class Session:
         new, floor_note = transition.repair_floor(
             new, int(total_frames), self.engine.blocksize, armed["bpm"], SAMPLE_RATE,
             a_level=a_level, b_level=b_level, a_bass=a_bass, b_bass=b_bass,
+            a_voice_until=self._a_voice_exit(live.track.analysis, armed["start_frame"],
+                                             bars, new.length_bars),
         )
         if armed["drop_aligned"]:
             new, _held = self._hold_to_the_drop(new, bars)
@@ -7113,14 +8374,13 @@ class Session:
                         self.notify(f"[fallback] armed: {deck.track.title}")
                     break
 
-        # The fallback player owns the output: the engine no longer drains
-        # commands or advances a deck, so nothing below can cue anything.
+        # The fallback player owns the output. The engine runs on under it,
+        # unheard, so a cue still lands; the room hears it once released.
         watchdog = self.watchdog
         if watchdog is not None and watchdog.tripped:
             self._report_no_cue(
                 f"the fallback player has the output ({watchdog.reason}); the "
-                "engine is not advancing, so nothing can be cued until it is "
-                "released"
+                "mix runs on unheard until it is released"
             )
 
         self._release_first_track()
@@ -7238,6 +8498,28 @@ class Session:
         if transport is not TransportState.PLAYING:
             return
 
+        # djai-perform 5.4: tease, breathe or release.
+        if config.NARRATIVE_ENABLED and not self.frozen and not self.manual_held:
+            self._tension_tick(live)
+            if self._early_cut:
+                if not self.has_cued_track():
+                    self.cue_next()
+                    return
+                b = self._cued.analysis if self._cued is not None else None
+                if b is None or self._landing_confidence(b) < narrative.landing_floor(self.aggression()):
+                    self.session_log.write("tension", trigger="early_cut",
+                                           action="early cut dropped: deck B has no sure drop")
+                    self._early_cut = None
+                else:
+                    bar_now = phrase.bar_at_frame(live.track.analysis, live.position)
+                    at = self._early_cut_bar
+                    if at is not None and bar_now < at - 8.0:
+                        return  # the release is the drop's end: nothing arms before it
+                    reason, self._early_cut = self._early_cut, None
+                    if self.arm_transition(origin="narrative", at_bars=8) is not None:
+                        self.session_log.write("early_cut", trigger="narrative", action=reason)
+                    return
+
         # Count down to mix-out, not to the end of the file. Placement is
         # anchored to mix-out, so waking on the file's end would arm late on any
         # track with a long outro and force plan_transition to shorten or cut a
@@ -7334,6 +8616,9 @@ class Session:
             },
             "harmonic": self.harmonic,
             "key_shift_request": self.key_shift_request,
+            "crowd": self.crowd_state(),
+            "gig": (self.gig.describe(self.played, len(self.crate))
+                    if self.gig is not None else None),
             "set_phase": self.set_phase,
             "phase_minutes_left": (
                 round(max(0.0, self._phase_until[0] - time.monotonic()) / 60.0, 1)
@@ -7424,6 +8709,11 @@ class Session:
             f"  underruns {blob['underruns']} | "
             f"supervisor interventions {blob['supervisor_interventions']}"
         )
+        crowd = blob["crowd"]
+        if crowd["reading"] or blob["gig"]:
+            floor = (f"floor {crowd['reading']} ({crowd['minutes_left']:.0f} min left)"
+                     if crowd["reading"] else "floor not read")
+            lines.append(f"  {floor} | {blob['gig'] or 'no gig'}")
         return "\n".join(lines)
 
 
@@ -7556,8 +8846,25 @@ def _apply_intent(session: Session, intent: Intent) -> None:
         print(session.set_persona(str(intent.params.get("persona", "")).lower()))
         return
 
+    if action == "feedback":
+        verdict = str(intent.params.get("verdict", ""))
+        try:
+            print(session.record_feedback(verdict))
+        except ValueError as exc:
+            print(f"Not noted: {exc}")
+        return
+
     if action == "cue_track":
         print(cue_intent(session, intent))
+        return
+
+    if action in energy_mod.ENERGY_TOOLS:
+        applied, reply = session.energy_tool(action, intent.params)
+        print(reply)
+        if applied and session.has_cued_track():
+            # Re-cue: the queued choice was made under the old target.
+            session.scheduler.cancel_matching(lambda c: isinstance(c, LoadTrack))
+            session.cue_next(origin="user")
         return
 
     if action in ("next_track", "set_energy"):
@@ -7565,6 +8872,7 @@ def _apply_intent(session: Session, intent: Intent) -> None:
         # Remembered so the transition designer knows which way the operator
         # wants the set to go, not just which track to play next.
         session.energy_direction = direction
+        session.nudge_aggression(direction)
         # The room hears it now, not a track from now.
         now = session.energy_correction(direction)
         if now:
@@ -7778,6 +9086,21 @@ def _handle_override(session: Session, text: str) -> str | None:
             return session.set_cue(target)
         query, mode, after = _parse_cue_request(rest)
         return session.cue_song(query, mode, after)
+    if word == "floor":
+        reading = crowd_mod.parse(rest)
+        if reading is None:
+            return session.set_crowd("?")
+        return session.set_crowd(reading)
+    if word == "tag":
+        query, words = _split_tag_request(rest)
+        if not query:
+            return ("Say `tag <song> hit|anthem|explicit|clean era=<era> block=<genre> "
+                    "rating=<0-5>` (`-hit` clears one, `clear` clears all).")
+        return session.tag_song(query, words)
+    if word == "tags":
+        return session.tag_song(rest, []) if rest else session.tags_text()
+    if word == "gig":
+        return _handle_gig(session, rest)
     if word == "suggest":
         n = int(rest) if rest.isdigit() else 5
         rows = session.suggest(n)
@@ -7863,6 +9186,42 @@ def _handle_override(session: Session, text: str) -> str | None:
 _CUE_MODE_RE = re.compile(
     r"\s+(?:(?P<now>now|play now)|(?P<next>next|play next)|"
     r"after\s+(?P<n>\d+)(?:\s+tracks?)?)\s*$", re.IGNORECASE)
+
+
+def _split_tag_request(text: str) -> tuple[str, list[str]]:
+    """``<song> <tags...>`` -> (song, tag words). A colon separates them when
+    a title ends in a tag word ("tag hit the road: anthem"); otherwise the
+    trailing words that read as tags are the tags."""
+    if ":" in text:
+        query, _, tags = text.partition(":")
+        return query.strip(), tags.split()
+    words = text.split()
+    split = len(words)
+    while split > 1:
+        try:
+            gig_mod.parse_changes([words[split - 1]])
+        except ValueError:
+            break
+        split -= 1
+    return " ".join(words[:split]).strip(), words[split:]
+
+
+def _handle_gig(session: Session, rest: str) -> str:
+    """``gig`` / ``gig load <file>`` / ``gig off`` / ``gig must|never|allow <song>``."""
+    verb, _, arg = rest.strip().partition(" ")
+    verb, arg = verb.lower(), arg.strip()
+    if not verb:
+        if session.gig is None:
+            return ("No gig loaded: the whole crate, no lists. Say `gig load <file>`, "
+                    "or `gig must <song>` / `gig never <song>`.")
+        return session.gig.describe(session.played, len(session.crate)) + "."
+    if verb == "load" and arg:
+        return session.load_gig(arg.strip('"'))
+    if verb in ("off", "clear", "none"):
+        return session.load_gig(None)
+    if verb in ("must", "never", "allow") and arg:
+        return session.gig_edit(verb, arg)
+    return "Say `gig`, `gig load <file>`, `gig off`, or `gig must|never|allow <song>`."
 
 
 def _parse_cue_request(text: str) -> tuple[str, str, int]:
@@ -8224,6 +9583,57 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         f"{analyzed} analyzed, {skipped} already cached "
         f"({time.time() - started:.1f}s)"
     )
+    _measure_energy(args.cache, force=args.force)
+    return 0
+
+
+def _measure_energy(cache: str, force: bool = False) -> None:
+    """The 1-10 energy for every track in the crate not measured yet, as the
+    last step of bringing songs in (`analyze`, `import`). Same as running
+    `analyze-energy`: measured tracks are skipped."""
+    print("\nEnergy:")
+    energy_mod.cmd_analyze(argparse.Namespace(
+        folder=None, cache=cache, workers=energy_mod.default_workers(), force=force))
+
+
+def cmd_annotations(args: argparse.Namespace) -> int:
+    from djai import annotation as annotations
+
+    if args.action == "provisional":
+        written = annotations.write_provisional(args.tracks, Path(args.folder), Path(args.cache))
+        for path in written:
+            print(f"wrote {path} (provisional)")
+        return 0
+    report = annotations.compare(Path(args.folder), Path(args.cache))
+    for row in report["tracks"]:
+        if "error" in row:
+            print(f"{row['file']}: {row['error']}")
+            continue
+        parts = [f"{k} {row[k]['hits']}/{row[k]['n']}" for k in annotations.KINDS if k in row]
+        print(f"{row['track'][:34]:34} {'(provisional) ' if row['provisional'] else ''}"
+              + ", ".join(parts))
+    print(f"\nwithin {report['tolerance_beats']} beat(s):")
+    for k, s in report["summary"].items():
+        rate = "n/a" if s["hit_rate"] is None else f"{s['hit_rate'] * 100:.0f}%"
+        print(f"  {k:<12} {s['hits']}/{s['n']}  {rate}")
+    if report["provisional"]:
+        print("\n[!] Some annotations are provisional (program-made): these numbers "
+              "are a stand-in until a person's marks replace them.")
+    if args.report:
+        Path(args.report).write_text(json.dumps(report, indent=1), encoding="utf-8")
+        print(f"Wrote {args.report}")
+    return 0
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    from djai import evalset
+
+    tag = args.tag or time.strftime("%Y%m%d_%H%M%S")
+    out = Path(args.out) if args.out else Path("renders") / "eval" / tag
+    summary = evalset.run(Path(args.pairs), out, Path(args.cache), only=args.only,
+                          realtime=not args.fast, tag=tag, remeasure=args.remeasure)
+    print(json.dumps(summary, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
+    print(f"Wrote {out / 'report.json'} and {out / 'scorecard.md'}")
     return 0
 
 
@@ -8555,6 +9965,8 @@ def cmd_import(args: argparse.Namespace) -> int:
         f"\n{len(summaries)} file(s): "
         + ", ".join(f"{n} {status}" for status, n in sorted(counts.items()))
     )
+    if not args.no_analyze:
+        _measure_energy(args.cache)
     return 1 if counts.get("failed") else 0
 
 
@@ -8655,6 +10067,65 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_tag(args: argparse.Namespace) -> int:
+    """Tag one song, show its tags, or list every tagged song. Offline."""
+    cache = Path(args.cache)
+    crate = load_crate(cache)
+    tags = gig_mod.load_tags(cache)
+    by_id = {t.track_id: t for t in crate}
+    if not args.song:
+        rows = sorted((by_id[tid].title, t.describe()) for tid, t in tags.items()
+                      if tid in by_id and not t.empty)
+        if not rows:
+            print("No tracks are tagged.")
+        for title, text in rows:
+            print(f"{title}: {text}")
+        return 0
+    found = songs.lookup(crate, args.song)
+    if found.status != "match":
+        if found.status == "ambiguous":
+            print(f"{args.song!r} could be any of:")
+            for t in found.tracks:
+                print(f"  - {t.title}")
+        else:
+            print(f"No track matches {args.song!r}.")
+        return 1
+    track = found.track
+    try:
+        changes = gig_mod.parse_changes(args.tags)
+    except ValueError as exc:
+        print(f"Not tagged: {exc}.")
+        return 1
+    if changes:
+        gig_mod.apply_changes(tags, track.track_id, changes)
+        gig_mod.save_tags(cache, tags)
+    print(f"{track.title}: {tags.get(track.track_id, gig_mod.Tags()).describe()}")
+    return 0
+
+
+def cmd_gig(args: argparse.Namespace) -> int:
+    """Read a gig file against the crate and say what it resolves to."""
+    cache = Path(args.cache)
+    crate = load_crate(cache)
+    try:
+        gig = gig_mod.load_gig(args.path, crate, cache)
+    except ValueError as exc:
+        print(f"Gig not loaded: {exc}")
+        return 2
+    tags = gig_mod.load_tags(cache)
+    print(gig.describe(set(), len(crate)))
+    by_id = {t.track_id: t for t in crate}
+    for tid in gig.must:
+        print(f"  must-play: {by_id[tid].title}")
+    for tid in sorted(gig.never, key=lambda i: by_id[i].title):
+        print(f"  do-not-play: {by_id[tid].title}")
+    pool = len(crate) - len(gig.excluded(crate, tags))
+    print(f"  the autopilot chooses from {pool} track(s)")
+    for line in gig.unresolved:
+        print(f"  [!] {line}")
+    return 1 if gig.unresolved else 0
+
+
 def cmd_play(args: argparse.Namespace) -> int:
     crate = load_crate(Path(args.cache))
     if not crate:
@@ -8737,6 +10208,12 @@ def cmd_play(args: argparse.Namespace) -> int:
     session.intent_engine = intent_engine
     # Crash-safe set state (Phase 3.2/3.3): a killed set resumes here.
     print(session.attach_set_state(Path(args.logs) / "set_state.json"))
+    if args.gig:
+        # Before the plan: tonight's crate and lists shape it.
+        reply = session.load_gig(args.gig)
+        print(reply)
+        if reply.startswith("Gig not loaded"):
+            return 2
     # SPEC §6: the set is planned and critic-scored, and both are logged,
     # before anything plays.
     plan = session.replan("planned")
@@ -8824,7 +10301,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="djai", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_analyze = sub.add_parser("analyze", help="analyse a folder of tracks (offline)")
+    p_analyze = sub.add_parser(
+        "analyze", help="analyse a folder of tracks, energy included (offline)")
     p_analyze.add_argument("folder", help="folder of audio files, searched recursively")
     p_analyze.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
     p_analyze.add_argument(
@@ -8836,6 +10314,36 @@ def build_parser() -> argparse.ArgumentParser:
              "(beat_this), or the original librosa detector",
     )
     p_analyze.set_defaults(func=cmd_analyze)
+
+    p_energy = sub.add_parser(
+        "analyze-energy", help="measure each track's 1-10 energy (offline, cached)")
+    p_energy.add_argument("folder", nargs="?",
+                          help="audio folder; default: every track in the cache")
+    p_energy.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_energy.add_argument("--workers", type=int, default=energy_mod.default_workers())
+    p_energy.add_argument("--force", action="store_true", help="re-measure cached tracks")
+    p_energy.set_defaults(func=energy_mod.cmd_analyze)
+
+    p_ereport = sub.add_parser("energy-report", help="energy histogram and tracks by energy")
+    p_ereport.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_ereport.set_defaults(func=energy_mod.cmd_report)
+
+    p_eset = sub.add_parser("energy-set", help="pin a track's energy by hand (wins over the score)")
+    p_eset.add_argument("track", help="audio file or track id")
+    p_eset.add_argument("energy", help="1-10, or `clear`")
+    p_eset.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_eset.set_defaults(func=energy_mod.cmd_set)
+
+    p_ecal = sub.add_parser(
+        "calibrate-energy", help="fit the energy weights to reference tracklists")
+    p_ecal.add_argument("tracklists", nargs="+",
+                        help="text/.m3u files, one audio path per line, in play order")
+    p_ecal.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_ecal.add_argument("--workers", type=int, default=energy_mod.default_workers())
+    p_ecal.add_argument("--weights", default=str(energy_mod.WEIGHTS_PATH))
+    p_ecal.add_argument("--report-dir", default="calibration")
+    p_ecal.add_argument("--dry-run", action="store_true", help="report only, keep the weights")
+    p_ecal.set_defaults(func=energy_mod.cmd_calibrate)
 
     p_annotate = sub.add_parser(
         "annotate",
@@ -8849,6 +10357,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_annotate.add_argument("--report", help="also write the full report as JSON here")
     p_annotate.set_defaults(func=cmd_annotate)
+
+    p_eval = sub.add_parser(
+        "eval", help="render the eval pairs through a live session and measure them"
+    )
+    p_eval.add_argument("--pairs", default="eval/pairs.json")
+    p_eval.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_eval.add_argument("--out", default=None, help="output folder (default renders/eval/<tag>)")
+    p_eval.add_argument("--tag", default=None)
+    p_eval.add_argument("--only", type=int, nargs="*", help="pair ids to run")
+    p_eval.add_argument(
+        "--fast", action="store_true",
+        help="do not pace in real time (workers may lag what a live set does)",
+    )
+    p_eval.add_argument(
+        "--remeasure", action="store_true",
+        help="measure the renders already in the output folder again; render nothing",
+    )
+    p_eval.set_defaults(func=cmd_eval)
+
+    p_ann = sub.add_parser(
+        "annotations",
+        help="score drop/breakdown/phrase/vocal-line detection against annotations",
+    )
+    p_ann.add_argument("action", choices=["compare", "provisional"])
+    p_ann.add_argument("tracks", nargs="*", help="provisional: titles to write stand-ins for")
+    p_ann.add_argument("--folder", default="eval/annotations")
+    p_ann.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_ann.add_argument("--report", default=None, help="compare: also write the report here")
+    p_ann.set_defaults(func=cmd_annotations)
 
     p_play = sub.add_parser("play", help="start the engine and the REPL")
     p_play.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
@@ -8892,6 +10429,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_play.add_argument(
         "--autostart", action="store_true",
         help="pick a track and start playing at launch (default: start idle)",
+    )
+    p_play.add_argument(
+        "--gig", default=None, metavar="FILE",
+        help="tonight's gig file: crate, must-play, do-not-play, clean (JSON; see docs/how-to.md)",
     )
     p_play.set_defaults(func=cmd_play)
 
@@ -8993,6 +10534,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--relocate", action="append", default=[], metavar="OLD=NEW",
                          help="rewrite a path prefix, for a library that has moved (repeatable)")
     p_score.set_defaults(func=cmd_score)
+
+    p_tag = sub.add_parser(
+        "tag", help="tag a song (hit, anthem, explicit, era, genre block, rating), or list tags",
+    )
+    p_tag.add_argument("song", nargs="?", default="",
+                       help="the song, as at the prompt (fuzzy title/artist); omit to list")
+    p_tag.add_argument("tags", nargs="*",
+                       help="hit anthem explicit clean era=2000s block=reggaeton rating=4; "
+                            "-hit clears one, clear clears all")
+    p_tag.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_tag.set_defaults(func=cmd_tag)
+
+    p_gig = sub.add_parser("gig", help="check a gig file against the crate (read-only)")
+    p_gig.add_argument("path", help="the gig file (JSON)")
+    p_gig.add_argument("--cache", default=str(DEFAULT_CACHE_DIR))
+    p_gig.set_defaults(func=cmd_gig)
 
     p_stems = sub.add_parser(
         "stems", help="precompute drum/bass/vocal/other stems (offline, GPU)"

@@ -65,12 +65,17 @@
       return best >= 0 ? best : finest;
     },
 
-    /** Bar 1-8 of the phrase a time falls in, counting downbeats from the
-     * first downbeat (where the server starts its 8-bar phrases). 0 before it. */
-    phraseBar(downbeats, firstDownbeat, t, barsPerPhrase = 8) {
-      const [first] = WaveMath.inView(downbeats, [firstDownbeat - 0.05, firstDownbeat - 0.05]);
+    /** Bar 1-8 of the phrase at ``t``, counted from the last phrase line at
+     *  or before it: the AI's own lines (phrase.phrase_lines), so a section
+     *  that starts on bar 4 restarts the count there. 0 before the first. A
+     *  stretch with no line for longer than a phrase keeps counting 1-8. */
+    phraseBarIn(phrases, downbeats, t, barsPerPhrase = 8) {
+      const [, upToP] = WaveMath.inView(phrases, [t, t]);
+      if (upToP === 0) return 0;
+      const start = phrases[upToP - 1];
+      const [from] = WaveMath.inView(downbeats, [start - 0.05, start - 0.05]);
       const [, upTo] = WaveMath.inView(downbeats, [t, t]);
-      const n = upTo - 1 - first;
+      const n = upTo - 1 - from;
       return n < 0 ? 0 : (n % barsPerPhrase) + 1;
     },
 

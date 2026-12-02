@@ -745,8 +745,14 @@ def test_a_pair_on_time_lands_together(session, tmp_path):
     ]
     session._run_stem_moves(moves, {session.live_deck: live.track,
                                     session.cued_deck(): cued.track})
-    swaps = {c.mix for c in session.scheduler.pending() if isinstance(c, SwapStems)}
-    assert swaps == {"acapella", "instrumental"}
+    from djai.commands import SetStems
+
+    pending = session.scheduler.pending()
+    swaps = {c.mix for c in pending if isinstance(c, SwapStems)}
+    # D41: the incoming deck carries its live parts, so its instrumental is a
+    # level; the acapella has no exact live form and stays a swap.
+    levels = [c.levels for c in pending if isinstance(c, SetStems)]
+    assert swaps == {"acapella"} and levels == [(0.0, 1.0, 1.0, 1.0)]
 
 
 def test_incoming_moves_are_timed_on_the_masters_clock(session, tmp_path):
@@ -951,8 +957,13 @@ def test_a_fade_never_ends_inside_a_word(session, tmp_path):
     beat = a.beat_period * SAMPLE_RATE
     start, length = session._vocal_exit(a, start_bar + 8, beat)
     assert length == pytest.approx(beat)
-    assert (start + length) / SAMPLE_RATE == pytest.approx(line_s - 0.3, abs=1e-3)
-    assert session._word_across(stems_mod.words(a.track_id, tmp_path), start + length) is None
+    # djai-perform P1.2: the 0.1 s gap between the two words is not quiet in
+    # the vocals stem (the singer runs on), so the fade ends in the silence
+    # before the phrase, not in the transcript's gap.
+    end = start + length
+    assert end / SAMPLE_RATE <= line_s - 0.3 + 1e-3
+    assert not stems_mod.voice_at(a.track_id, tmp_path, end)
+    assert session._word_across(stems_mod.words(a.track_id, tmp_path), end) is None
 
 
 def test_a_note_held_over_the_line_is_let_finish(session, tmp_path):
@@ -961,7 +972,8 @@ def test_a_note_held_over_the_line_is_let_finish(session, tmp_path):
     line_s = phrase.frame_at_bar(a, start_bar + 8) / SAMPLE_RATE
     _sung(a, tmp_path, (line_s - 1.5 * 4 * a.beat_period, line_s + 0.6))
     start, length = session._vocal_exit(a, start_bar + 8, 4 * a.beat_period * SAMPLE_RATE)
-    assert (start + length) / SAMPLE_RATE == pytest.approx(line_s + 0.6, abs=1e-3)
+    # Ends at the word's end, or just inside the silence after it (P1.2).
+    assert line_s + 0.6 - 1e-3 <= (start + length) / SAMPLE_RATE <= line_s + 0.65
 
 
 def _a_sung_verse(a, cache_dir, start_bar, pauses_at):
@@ -1051,8 +1063,13 @@ def test_a_short_exit_keeps_deck_a_whole_and_deck_bs_voice_returns_as_it_leaves(
     assert not [m for m in session._pending_stem_moves if m["deck"] == session.live_deck]
     b_moves = [m for m in session._pending_stem_moves if m["deck"] == session.cued_deck()]
     assert [m["mix"] for m in b_moves] == ["instrumental", "original"]
-    back = (end - 0.6) if line_start else (end + 0.5)
-    assert b_moves[1]["deck_frame"] / SAMPLE_RATE == pytest.approx(back - session.VOICE_LEAD_S, abs=1e-3)
+    # djai-perform P1.2: never before deck A has gone (the blend's end here),
+    # and just before a sung line the vocals stem starts after a silence --
+    # with stems, the stem decides, whatever the line-start switch says.
+    back = b_moves[1]["deck_frame"]
+    assert back / SAMPLE_RATE >= end - 0.06
+    assert not stems_mod.voice_at(b.track_id, tmp_path, back)
+    assert stems_mod.voice_at(b.track_id, tmp_path, back + 0.06 * SAMPLE_RATE)
 
 
 def test_the_incoming_voice_comes_back_between_two_words(session, tmp_path):
@@ -1105,9 +1122,11 @@ def test_deck_as_voice_waits_for_its_drop_in_the_blend(session, tmp_path):
     assert phrase.bar_at_frame(a, move["fade"][0] + move["fade"][1]) == pytest.approx(start_bar + 12, abs=0.3)
 
 
-def test_over_a_whole_bar_fade_deck_bs_voice_comes_in_at_its_middle(session, tmp_path):
-    """7b D32 (ear check #4, #1 0:21-0:23): coming in after the fade left the
-    fade and the wait with no voice heard."""
+def test_over_a_whole_bar_fade_deck_bs_voice_comes_in_as_it_ends(session, tmp_path):
+    """7b D32 (ear check #4, #1 0:21-0:23) brought deck B's voice in at the
+    fade's middle, because a fade and a wait after it left no voice heard.
+    djai-perform P1.2: at the fade's end, with no wait -- two singers over
+    half a bar is the overlap the brief rules out."""
     live, a, plan, start_bar = _live_clash(session, tmp_path)
     object.__setattr__(session._cued.analysis, "vocal_bars", [[0, 40]])
     note, (fade_start, fade_len) = _exit_fade(session, live, plan)
@@ -1117,12 +1136,14 @@ def test_over_a_whole_bar_fade_deck_bs_voice_comes_in_at_its_middle(session, tmp
                 if m["deck"] == session.cued_deck() and m["mix"] == "original")
     k = phrase.bar_at_frame(a, fade_start + fade_len) - start_bar
     b_bar = (back["deck_frame"] - plan.entry_frame_b) / (4 * b.beat_period * SAMPLE_RATE)
-    assert b_bar == pytest.approx(k - 0.5, abs=0.01)
+    assert b_bar >= k - 0.01
 
 
-def test_under_a_short_exit_deck_bs_voice_comes_in_once_deck_as_fader_is_under_half(session, tmp_path):
+def test_under_a_short_exit_deck_bs_voice_comes_in_once_deck_as_fader_is_low(session, tmp_path):
     """7b D32 (ear check #4, #9 0:24-0:29): waiting for the blend's end left
-    deck A's last, quiet bars with no voice heard."""
+    deck A's last, quiet bars with no voice heard -- so deck B's voice comes
+    in as deck A's fader falls, not at the end. djai-perform P1.2: under
+    VOICE_BACK_UNDER (0.25), not half: at half deck A still sings over it."""
     live, a, plan, start_bar = _live_clash(session, tmp_path)
     object.__setattr__(session._cued.analysis, "vocal_bars", [[0, 40]])
     spin = tr.TransitionParams(name="gen_backspin", length_bars=4.0, curve="fast_in",
@@ -1133,10 +1154,10 @@ def test_under_a_short_exit_deck_bs_voice_comes_in_once_deck_as_fader_is_under_h
     b = session._cued.analysis
     back = next(m for m in session._pending_stem_moves
                 if m["deck"] == session.cued_deck() and m["mix"] == "original")
-    half = session._fader_under(env, 8.0, 0.5)
-    assert half is not None and half < 7.0
+    low = session._fader_under(env, 8.0, session.VOICE_BACK_UNDER)
+    assert low is not None and low < 8.0
     b_bar = (back["deck_frame"] - plan.entry_frame_b) / (4 * b.beat_period * SAMPLE_RATE)
-    assert b_bar == pytest.approx(half, abs=0.01)
+    assert low - 0.01 <= b_bar <= 8.0
 
 
 def test_a_bass_aligned_entry_does_not_start_mid_line(session, tmp_path):
@@ -1433,3 +1454,28 @@ def test_nothing_moves_early_under_a_deck_a_held_to_the_drop(session):
     params = tr.TransitionParams(length_bars=16.0, deck_a_hold_bars=16)
     b = session._cued.analysis if session._cued is not None else session.crate[1]
     assert session._swap_before_the_voice(params, b, 0, 16.0, 512 * 100, 128.0) == (params, None)
+
+
+def test_a_deck_with_live_parts_gets_levels_not_a_swap(session, renders):
+    """D41: a plain move on a deck that carries its parts is a live level --
+    nothing rendered, nothing swapped -- and an acapella on it keeps the swap."""
+    import dataclasses
+
+    from djai.commands import SetStems
+
+    live = session.engine.deck(session.live_deck)
+    parted = dataclasses.replace(
+        live.track, parts=np.zeros((live.track.audio.shape[0], 8), dtype=np.float16))
+    session._run_stem_moves([_move(session, 10.0)], {session.live_deck: parted})
+    assert renders["requests"] == []
+    pending = session.scheduler.pending()
+    assert not [c for c in pending if isinstance(c, SwapStems)]
+    assert [c.levels for c in pending if isinstance(c, SetStems)] == [(1.0, 1.0, 0.0, 1.0)]
+
+    session.scheduler.cancel_matching(lambda c: True)
+    acapella = dict(_move(session, 10.0, rate=1.0), mix="acapella")
+    back = dict(_move(session, 20.0, rate=1.0), mix="original")
+    session._run_stem_moves([acapella, back], {session.live_deck: parted})
+    pending = session.scheduler.pending()
+    assert not [c for c in pending if isinstance(c, SetStems)]
+    assert [c.mix for c in pending if isinstance(c, SwapStems)] == ["acapella", "original"]

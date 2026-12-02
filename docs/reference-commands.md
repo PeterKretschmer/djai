@@ -62,6 +62,7 @@ the web UI drag a track from the library onto a deck and press its PLAY.
 | `--record-dir RECORD_DIR` | where recordings go |
 | `--no-fallback` | do not arm the fallback player (not recommended in a club) |
 | `--autostart` | pick a track and start playing at launch |
+| `--gig FILE` | tonight's gig file: the crate the autopilot chooses from, must-play, do-not-play, clean (see [Prepare a gig](how-to.md#prepare-a-gig)). A file that will not load stops `play` with exit code 2 |
 | `--cache`, `--logs` | cache and log folders |
 
 When the set ends, `play` unloads the model from the GPU (unless `--no-llm`).
@@ -144,6 +145,20 @@ in `cache/_stretch` that an interrupted run left behind, once an hour old) and
 delete it only on confirmation. Options: `--cache`,
 `--logs`, `--record-dir`, `--renders`.
 
+### `tag [<song> [<tags>...]]`
+
+Tag a song with what the audio cannot say (see [Tag your tracks](how-to.md#tag-your-tracks)):
+`hit`, `anthem`, `explicit` (`clean` clears it), `era=<era>`, `block=<genre>`,
+`rating=<0-5>`. `-hit` clears one tag, `clear` clears them all. A song alone
+shows its tags; no song lists every tagged one. Option: `--cache`.
+
+### `gig <file>`
+
+Read a gig file against the crate, read-only: what each line resolved to, how
+many tracks the autopilot will choose from, and anything that matched no track
+or more than one (exit code 1 if so, 2 if the file will not load). See
+[Prepare a gig](how-to.md#prepare-a-gig). Option: `--cache`.
+
 ### `devices`
 
 List usable audio output devices with their indices, for `--device` and
@@ -201,6 +216,10 @@ Every loop, roll, jump, pitch and sync below holds the automation; `resume` hand
 | `tempo curve [<from>] <to> <minutes>` | move the target from `<from>` (default: where the set is) to `<to>` over 1-600 minutes, then hold it there as a home target |
 | `harmonic strict\|boost\|free\|auto` | key rules for the picks. `strict` keeps it in key (same, relative, adjacent, or a one-semitone key-shift; falls back rather than strand the set). `boost` takes one Camelot energy-boost move (+2 or +7, same letter) for the next track, then the previous mode. `free` ignores key. `auto` is the usual tiers |
 | `key <+-1\|+-2>` / `key 0` / `key reset` | key shift for the next incoming track (key-locked deck, keylock extra); `0` suppresses the automatic clash shift once; `reset` hands it back to the rule |
+| `floor full\|thinning\|empty\|clear` | your word on the dance floor (also `packed`, `dying`, `dead`), the same as the booth's Floor buttons. Steers the picks for `CROWD_FRESH_MINUTES`: `full` holds the genre block, `thinning` reaches for familiar songs a step up, `empty` switches it up and re-picks a cued track. See [the how-to](how-to.md#tell-djai-how-the-floor-is) |
+| `tag <song> <tags>` / `tags [song]` | set a song's tags (`hit`, `anthem`, `explicit`, `clean`, `era=`, `block=`, `rating=`, `-hit`, `clear`; a colon separates a title ending in a tag word), show one song's, or list all |
+| `gig` / `gig load <file>` / `gig off` | show, load or clear tonight's gig |
+| `gig must\|never\|allow <song>` | edit tonight's must-play and do-not-play lists without a file |
 
 ### Transitions
 

@@ -2,9 +2,11 @@
 
 Dead air is the only failure that matters in front of a room, so this module is
 deliberately the least clever code in the program. It holds one decoded track in
-memory and loops it. It does not beat-match, does not read the crate, does not
-touch the scheduler, and never asks the engine a question -- every one of those
-is a thing that could be broken at the moment it is needed.
+memory and loops it; at a takeover it switches to the song a playing deck holds,
+at its playhead, read from two plain attributes. It does not beat-match, does
+not read the crate, does not touch the scheduler, and never asks the engine a
+question -- every one of those is a thing that could be broken at the moment it
+is needed.
 
 THREADING CONTEXT
 -----------------
@@ -46,12 +48,11 @@ log = logging.getLogger(__name__)
 #: How long the engine has to look healthy again -- called on time, no burst of
 #: underruns, every thread alive -- before the output is handed back to it.
 #:
-#: Automatic recovery exists because a takeover is not only a loudness event: it
-#: freezes the mix. The engine callback returns the fallback's audio and never
-#: drains the command queue or advances a deck, so nothing is ever cued again
-#: and the set becomes one looping track. Measured on this machine, a single
-#: 453-547 ms stall under memory pressure is enough to trip it, which is far
-#: too small a fault to end a night's mixing.
+#: Automatic recovery exists because a takeover hides the mix: the room hears
+#: one song while the set runs on unheard underneath, and without a hand-back
+#: it never hears the set again. Measured on this machine, a single 453-547 ms
+#: stall under memory pressure is enough to trip it, which is far too small a
+#: fault to end a night's mixing.
 RECOVER_AFTER_S: float = 5.0
 
 #: How many times one session may hand the output back. Past this the fallback
@@ -61,6 +62,12 @@ MAX_RECOVERIES: int = 3
 
 #: How often to retry reopening a dead stream while nothing is playing.
 REOPEN_EVERY_S: float = 2.0
+
+#: A stream that still says it is running but has not called back for this
+#: long is wedged, not slow, and is reopened. Set 1 of 2026-11-25: after a
+#: 453 ms stall the device never called back again, the stream kept saying it
+#: ran, and the room heard nothing for 48 s until the operator pressed Stop.
+WEDGED_AFTER_S: float = 2.0
 
 
 def _devices(device: int | str | None) -> list[int | str | None]:
@@ -96,6 +103,24 @@ class FallbackPlayer:
     @classmethod
     def from_track(cls, track: LoadedTrack, gain: float = 0.9) -> FallbackPlayer:
         return cls(track.audio, title=track.analysis.title, gain=gain)
+
+    def cue(self, track: LoadedTrack, position: float) -> None:
+        """Play ``track`` from ``position`` (original frames) from now on.
+
+        The song the room was hearing, where it was, rather than the opening
+        track: a 400 ms stall otherwise put that track in for at least 5 s,
+        mid-set, every time (both sets of 2026-11-25/26). The unstretched
+        audio when there is one, so a tempo ride costs a few percent of tempo,
+        not the song. Watchdog thread, before the takeover publishes this
+        player; a track it cannot use leaves the one it has.
+        """
+        src = track.source if track.source is not None else track
+        audio = np.ascontiguousarray(src.audio[:, :CHANNELS], dtype=DTYPE)
+        if audio.ndim != 2 or audio.shape[1] != CHANNELS or audio.shape[0] < MAX_BLOCK:
+            return
+        start = int(src.buffer_pos(float(position))[0])
+        self.audio, self.title = audio, src.analysis.title
+        self.position = min(max(0, start), audio.shape[0] - MAX_BLOCK)
 
     def fill(self, outdata: np.ndarray, frames: int) -> None:
         """Write ``frames`` of looped audio. AUDIO THREAD, allocation-free."""
@@ -257,17 +282,35 @@ class Watchdog:
                 or now < self._next_reopen):
             return
         self._next_reopen = now + REOPEN_EVERY_S
+        self._reopen("audio stream died while stopped")
+
+    def _reopen_wedged_stream(self) -> None:
+        """Tripped, and the engine's stream still says it runs but has not
+        called back for :data:`WEDGED_AFTER_S`: routing the callback to the
+        player reaches nothing, so reopen the stream. Its callback then plays
+        the player, and the engine can recover. A stream that will not reopen
+        is left closed, and :meth:`_retry_own_stream` opens the player's own."""
+        engine = self.engine
+        now = time.monotonic()
+        if (engine._stream is None or not engine.running or now < self._next_reopen
+                or now - engine.last_callback_at < WEDGED_AFTER_S):
+            return
+        self._next_reopen = now + REOPEN_EVERY_S
+        self._reopen(f"audio stream stopped calling back for {now - engine.last_callback_at:.1f}s")
+
+    def _reopen(self, what: str) -> None:
+        """The engine's stream reopened on its device, else the default; said."""
         errors = []
-        for device in _devices(engine.device):
+        for device in _devices(self.engine.device):
             try:
-                engine.reopen_stream(device)
+                self.engine.reopen_stream(device)
             except Exception as exc:
                 errors.append(f"{_name(device)}: {exc}")
                 continue
-            self._tell(f"audio stream died while stopped; reopened on {_name(device)}"
+            self._tell(f"{what}; reopened on {_name(device)}"
                        + (f" ({'; '.join(errors)})" if errors else ""))
             return
-        self._tell("audio stream died while stopped and could not be reopened: "
+        self._tell(f"{what} and could not be reopened: "
                    + "; ".join(errors) + f"; retrying every {REOPEN_EVERY_S:.0f}s")
 
     def _tell(self, detail: str) -> None:
@@ -339,6 +382,7 @@ class Watchdog:
                     else:
                         self._reopen_idle_stream()
                 else:
+                    self._reopen_wedged_stream()
                     self._retry_own_stream()
                     self._consider_recovery()
                 self._last_underruns = self.engine.underruns
@@ -355,6 +399,7 @@ class Watchdog:
         self.reason = reason
         self.tripped_at = time.monotonic()
         self._healthy_since = None
+        self._follow_the_music()
         # The assignment IS the takeover: the engine callback reads this
         # reference at the top of every block.
         self.engine.fallback = self.player
@@ -371,6 +416,21 @@ class Watchdog:
             except Exception:
                 pass
 
+    def _follow_the_music(self) -> None:
+        """Cue the player on the playing deck -- the master, else the other --
+        at its playhead. Plain attribute reads, as the counters are; anything
+        odd leaves the player as it is, which still sounds."""
+        try:
+            engine = self.engine
+            names = sorted(("a", "b"), key=lambda n: n != getattr(engine, "master_deck", "a"))
+            for name in names:
+                deck = getattr(engine, f"deck_{name}", None)
+                if deck is not None and deck.playing and deck.track is not None:
+                    self.player.cue(deck.track, deck.position)
+                    return
+        except Exception as exc:
+            log.error("fallback could not follow the live deck: %s", exc)
+
     def release(self) -> None:
         """Give the output back to the engine.
 
@@ -379,10 +439,9 @@ class Watchdog:
         :data:`MAX_RECOVERIES` so it cannot flap between two sources all night
         on the strength of a counter.
 
-        The hand-back is a splice: the decks are where they were when the
-        takeover froze them, so the room hears the mix resume mid-phrase. That
-        is the price of the alternative, which is a single looping track and an
-        autopilot that can never cue again.
+        The engine renders on, unheard, under the fallback
+        (``Engine.callback``), so the hand-back finds the decks where they
+        would have been: the room hears the mix carry on, not jump back.
         """
         self.engine.fallback = None
         self._close_own_stream()

@@ -25,6 +25,10 @@ from typing import Any
 
 import numpy as np
 
+# Energy roles and phrase names (djai.sections imports nothing of djai at
+# module level, so this does not cycle).
+from djai.sections import PHRASE_LABELS, role
+
 BEATS_PER_BAR: int = 4
 #: Mirrors djai.phrase.BARS_PER_PHRASE; not imported (phrase imports analysis).
 BARS_PER_PHRASE: int = 32
@@ -164,7 +168,7 @@ def section_confidences(ta) -> list[float]:
     for k, s in enumerate(sections):
         a, b = int(s["start_bar"]), int(s["end_bar"])
         rel = levels[k] - top
-        label = s.get("label")
+        label = role(s)
         if label == "drop":
             margin = (rel - _DROP_LEVEL_DB) / abs(_DROP_LEVEL_DB)
         elif label == "breakdown":
@@ -303,7 +307,7 @@ def embedding(ta) -> list[float]:
         for q, chunk in enumerate(np.array_split(per_bar, 4)):
             v[11 + q] = _clip01(0.5 + (float(chunk.mean()) - mean) / 20.0) if chunk.size else 0.5
     n = max(1, per_bar.size)
-    drop = sum(int(s["end_bar"]) - int(s["start_bar"]) for s in ta.sections or [] if s.get("label") == "drop")
+    drop = sum(int(s["end_bar"]) - int(s["start_bar"]) for s in ta.sections or [] if role(s) == "drop")
     v[15] = _clip01(drop / n)
     return [round(float(x), 4) for x in v]
 
@@ -376,8 +380,8 @@ def validate_structure(
 ) -> str | None:
     """Why a hand-entered structure is unusable, or None if it is fine."""
     for s in sections or []:
-        if not isinstance(s, dict) or s.get("label") not in SECTION_LABELS:
-            return f"section {s!r}: label must be one of {', '.join(SECTION_LABELS)}"
+        if not isinstance(s, dict) or s.get("label") not in PHRASE_LABELS:
+            return f"section {s!r}: label must be one of {', '.join(PHRASE_LABELS)}"
         try:
             a, b = int(s["start_bar"]), int(s["end_bar"])
         except (KeyError, TypeError, ValueError):
@@ -422,7 +426,7 @@ def _labels_per_bar(sections: list[dict], n: int) -> list[str | None]:
     out: list[str | None] = [None] * n
     for s in sections or []:
         for i in range(max(0, int(s["start_bar"])), min(n, int(s["end_bar"]))):
-            out[i] = s["label"]
+            out[i] = role(s)
     return out
 
 
