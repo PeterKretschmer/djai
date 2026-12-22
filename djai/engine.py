@@ -838,6 +838,11 @@ class Engine:
         #: How much of deck A is going to the send this block. Zero for every
         #: style but `echo_out`, and the callback skips the delay entirely then.
         self._echo_send: float = 0.0
+        #: What the echo and the reverb were fed last block, and from which
+        #: deck: a send ramps from there (:meth:`_feed_send`).
+        self._echo_fed: float = 0.0
+        self._rv_fed: float = 0.0
+        self._fx_src: Deck | None = None
         #: Frames the echo keeps running once its send has closed, so repeats
         #: already in the delay line ring out -- past the hand-over, too -- and
         #: are not cut off. Counted down per block; zero means silent.
@@ -2082,9 +2087,9 @@ class Engine:
 
     def _silence_effects(self) -> None:
         """Panic: no reverb tail and no riser keep sounding. AUDIO THREAD."""
-        self._rv_send = 0.0
+        self._rv_send = self._rv_fed = 0.0
         self._rv_tail = 0
-        self._echo_send = 0.0
+        self._echo_send = self._echo_fed = 0.0
         self._echo_ring_left = 0
         self._riser_gain = 0.0
         self._riser_prev = 0.0
@@ -2258,6 +2263,32 @@ class Engine:
 
     # --- the echo send (AUDIO THREAD) ----------------------------------------
 
+    def _feed_send(self, src: Deck | None, send: float, fed: float,
+                   out: np.ndarray, frames: int) -> float:
+        """An effect's input: the deck at the send level, ramped across the
+        block from the level it was fed last. AUDIO THREAD.
+
+        A cancelled blend drops the send from wherever it was to nothing and
+        has no outgoing deck any more. Cut there, the input's step went into
+        the delay line and clicked again on every repeat (D44), so the deck it
+        was fed from closes it. Returns the level reached.
+        """
+        if src is not None:
+            self._fx_src = src
+        else:
+            src, send = self._fx_src, 0.0
+        if src is None or not src.playing or (send <= 0.0 and fed <= 0.0):
+            out.fill(0.0)
+            return 0.0
+        if send == fed:
+            np.multiply(src._pre_gain[:frames], send, out=out)
+            return send
+        ramp = self._mg_ramp[:frames]  # the master's own use of it comes later
+        np.multiply(self._rs_steps[:frames], (send - fed) / frames, out=ramp)
+        np.add(ramp, fed, out=ramp)
+        np.multiply(src._pre_gain[:frames], ramp, out=out)
+        return send
+
     def _apply_echo(self, src: Deck | None, frames: int, mix: np.ndarray) -> None:
         """Add deck A's beat-synced echo tail to the mix. AUDIO THREAD.
 
@@ -2272,7 +2303,6 @@ class Engine:
         """
         n = self._echo_len
         d = self._echo_delay
-        send = self._echo_send
 
         delayed = self._echo_read_buf[:frames]
         r = (self._echo_write - d) % n
@@ -2297,10 +2327,7 @@ class Engine:
         # take the raw block, so `filter_echo` echoed back the full-range track
         # its filter was removing: measured 1.091 into the limiter, with deck A
         # at gain 0.05 and deck B at full.
-        if send > 0.0 and src is not None:
-            np.multiply(src._pre_gain[:frames], send, out=work)
-        else:
-            work.fill(0.0)
+        self._echo_fed = self._feed_send(src, self._echo_send, self._echo_fed, work, frames)
         np.multiply(delayed, self._echo_feedback, out=delayed)
         np.add(work, delayed, out=work)
 
@@ -2360,12 +2387,9 @@ class Engine:
         # Input: deck A pre-fader at the send level, plus the echo's tail.
         x = self._rv_in[:frames]
         src = self._trans_from
-        if self._rv_send > 0.0 and src is not None:
-            np.multiply(src._pre_gain[:frames], self._rv_send, out=x)
-            if self._echo_tail_live:
-                np.add(x, self._echo_tail[:frames], out=x)
-        else:
-            x.fill(0.0)
+        self._rv_fed = self._feed_send(src, self._rv_send, self._rv_fed, x, frames)
+        if self._rv_send > 0.0 and src is not None and self._echo_tail_live:
+            np.add(x, self._echo_tail[:frames], out=x)
         self._echo_tail_live = False
 
         # Householder feedback: each line gets itself minus the mean of all,
@@ -2391,6 +2415,11 @@ class Engine:
         pos = self._riser_pos
         m = min(frames, buf.shape[0] - pos)
         gain, prev = self._riser_gain, self._riser_prev
+        if buf.shape[0] - pos < 2 * frames:
+            # The last whole block of it. A blend released late starts that far
+            # into the buffer and outlasts it: fade here, or it stops on
+            # whatever sample it had reached (play now, D44).
+            gain = 0.0
         self._riser_prev = gain
         if m <= 0:
             return

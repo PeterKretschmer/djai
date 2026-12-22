@@ -84,6 +84,7 @@ __all__ = [
     "FALLBACK_WATCHDOG_HZ",
     "PREFLIGHT_MIN_GRID_CONFIDENCE",
     "PREFLIGHT_MIN_DISK_MB",
+    "PREFLIGHT_MIN_FREE_MEMORY_MB",
     "PREFLIGHT_MAX_DECODE_CHECKS",
     "PREFLIGHT_MIN_BITRATE_KBPS",
     "CROWD_FRESH_MINUTES",
@@ -180,8 +181,11 @@ OLLAMA_MODEL: str = _env_str("OLLAMA_MODEL", "llama3.1:8b")
 OLLAMA_TIMEOUT_S: float = _env_float("OLLAMA_TIMEOUT_S", 8.0)
 
 #: The startup warmup gets far longer: a cold load of an 8B model off disk into
-#: VRAM is a multi-second stall, and it happens once.
-OLLAMA_WARMUP_TIMEOUT_S: float = _env_float("OLLAMA_WARMUP_TIMEOUT_S", 60.0)
+#: VRAM is a multi-second stall, and it happens once. It runs in the background,
+#: and giving up cancels the load, so the next call starts it over: at 60 s that
+#: was every set with a cold model (49-148 s to load, then up to 15 s for its first
+#: schema).
+OLLAMA_WARMUP_TIMEOUT_S: float = _env_float("OLLAMA_WARMUP_TIMEOUT_S", 300.0)
 
 
 def _keep_alive(raw: str) -> int | str:
@@ -450,6 +454,12 @@ PREFLIGHT_MIN_GRID_CONFIDENCE: float = _env_float(
 #: Free disk preflight insists on, in MB. A session log is tiny; a recording is
 #: ~635 MB/hour, so this is roughly a four-hour night with room to spare.
 PREFLIGHT_MIN_DISK_MB: int = _env_int("PREFLIGHT_MIN_DISK_MB", 3000)
+
+#: Free memory, in MB, below which preflight and `djai play` warn. Never a
+#: failure. The set of 2026-12-20 froze repeatedly after starting with about
+#: 7,200 MB free on a 16 GB machine; that memory was the cause is suspected, not
+#: proven. A calibration knob: the `process_frozen` log lines will place it.
+PREFLIGHT_MIN_FREE_MEMORY_MB: int = _env_int("PREFLIGHT_MIN_FREE_MEMORY_MB", 8000)
 
 #: How many cached tracks preflight fully decodes. Decoding a whole crate takes
 #: minutes; 0 means every track, which is the thorough pre-gig run.

@@ -439,6 +439,19 @@ def test_force_transition_arms_a_blend(session):
     assert len(session.scheduler) > 0
 
 
+def test_force_transition_is_the_operators_call_however_early(session):
+    """2026-12-02: Mix now was refused at 30% of the track, by the guard that
+    exists to catch the autopilot mixing out too soon."""
+    session.cue_next(0.0)
+    drive(session.engine, 2, BLOCK)
+    live = session.engine.deck(session.live_deck)
+    assert live.position < 0.2 * live.track.source_frames, "early in the track"
+
+    assert "Blending into" in session.force_transition()
+    swaps = [c for c in session.scheduler.pending() if isinstance(c, StartTransition)]
+    assert [c.origin for c in swaps] == ["user"]
+
+
 def test_force_transition_says_so_when_one_is_already_running(session):
     session.cue_next(0.0)
     drive(session.engine, 2, BLOCK)

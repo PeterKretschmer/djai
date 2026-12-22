@@ -475,3 +475,23 @@ def test_the_command_honours_no_llm(tmp_path, healthy, monkeypatch, capsys):
     assert cli.cmd_preflight(cli.build_parser().parse_args(argv)) == 1
     assert cli.cmd_preflight(cli.build_parser().parse_args(argv + ["--no-llm"])) == 0
 
+
+# --- memory -------------------------------------------------------------------
+
+
+def test_low_memory_warns_and_never_fails(monkeypatch):
+    monkeypatch.setattr(preflight, "free_memory_mb", lambda: 7200)
+    check = preflight.check_memory(min_mb=8000)
+    assert check.ok and "7,200 MB" in check.warnings[0]
+    assert preflight.check_memory(min_mb=7000).warnings == []
+    monkeypatch.setattr(preflight, "free_memory_mb", lambda: None)
+    assert preflight.check_memory(min_mb=8000).ok
+
+
+def test_free_memory_is_a_plausible_number():
+    import sys
+
+    from djai.housekeeping import free_memory_mb
+
+    if sys.platform == "win32":
+        assert 0 < free_memory_mb() < 4_000_000

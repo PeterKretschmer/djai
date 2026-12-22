@@ -319,5 +319,9 @@ club system shows 128 kbps damage that laptop speakers hide, and the stems and
 the key-lock stretch make it worse. Replace those files with 320 kbps or
 lossless copies, ideally extended or DJ-intro edits.
 
+The `memory` check warns when less than `PREFLIGHT_MIN_FREE_MEMORY_MB` (8000 by
+default) is free. `play` gives the same warning as it starts. Close other large
+programs first: a set that began with about 7,200 MB free froze several times.
+
 Then `python -m djai devices` to confirm the output device, and pass it to
 `play --device N` so the set does not land on a different one.

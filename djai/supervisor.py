@@ -55,6 +55,7 @@ from djai.commands import (
 )
 from djai.deck import SAMPLE_RATE, Deck
 from djai.engine import Engine
+from djai.housekeeping import free_memory_mb
 from djai.scheduler import Scheduler
 
 log = logging.getLogger(__name__)
@@ -746,6 +747,7 @@ class Supervisor:
                 trigger=f"no audio callback for {silent_for:.1f}s",
                 action="none (reported) - the output device stopped calling back",
                 frames_played=frames,
+                free_mb=free_memory_mb(),
             )
             self._emit(
                 f"[supervisor] AUDIO STALLED: no callback for {silent_for:.1f}s. "

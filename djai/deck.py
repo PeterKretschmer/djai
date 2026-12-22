@@ -1395,9 +1395,6 @@ class Deck:
 
         last = parts.shape[0] - 2
         bufs = self._pxf
-        if carried:
-            self._declick_seam(praw, 0, carried_from, step, 0.0, parts, last, n,
-                               w0=_LOOP_XFADE - carried, bufs=bufs)
         if seam >= 0:
             self._declick_seam(praw, seam, seam_pos0, step, span, parts, last, n, bufs=bufs)
         if exiting:
@@ -1409,6 +1406,9 @@ class Deck:
                     praw, 0, exit_base, -exit_step if self._exit_flip else exit_step, 0.0,
                     src.parts, src.parts.shape[0] - 2, n, bufs=bufs,
                 )
+        if carried:  # after the exit, as in `read`
+            self._declick_seam(praw, 0, carried_from, step, 0.0, parts, last, n,
+                               w0=_LOOP_XFADE - carried, bufs=bufs)
         if swapped is not None and swapped.parts is not None:
             old_base, old_stretch = swapped.buffer_pos(start_position)
             self._declick_seam(
@@ -1618,12 +1618,7 @@ class Deck:
         carried_from = self._seam_cont
         exiting = self._exit_pending
         swapped = self._swap_from
-        if carried:
-            # Finish the previous block's seam before anything else.
-            self._seam_rest = 0
-            self._declick_seam(
-                raw, 0, self._seam_cont, step, 0.0, data, last, n, w0=_LOOP_XFADE - carried,
-            )
+        self._seam_rest = 0
         if seam >= 0:
             self._declick_seam(raw, seam, seam_pos0, step, span, data, last, n)
         if self._exit_pending:
@@ -1644,6 +1639,14 @@ class Deck:
                     raw, 0, exit_base, -step if self._exit_flip else step, 0.0,
                     data, last, n,
                 )
+        if carried:
+            # Finish the previous block's seam: over an exit, never under it.
+            # The exit starts at the looped audio whole, and the last block
+            # ended part-way into that seam, so an exit laid over it threw the
+            # rest away and stepped (D44).
+            self._declick_seam(
+                raw, 0, carried_from, step, 0.0, data, last, n, w0=_LOOP_XFADE - carried,
+            )
         if swapped is not None:
             # Key lock changed which buffer is under the playhead. Blend in
             # from the one it left, read at the same musical position.

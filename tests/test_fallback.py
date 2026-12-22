@@ -697,6 +697,87 @@ def test_a_stream_that_stops_calling_back_is_reopened(engine_with_audio, monkeyp
     assert "stopped calling back" in told[0] and "reopened on device 3" in told[0]
 
 
+class _LiveStream:
+    active = True
+    channels = CHANNELS
+
+    def close(self):
+        self.active = False
+
+
+def test_a_freeze_of_the_whole_process_does_not_tear_down_the_stream(
+    engine_with_audio, monkeypatch
+):
+    """2026-12-20: everything stood still for 14 s, watchdog included. It woke,
+    saw a 13.7 s old callback, and closed the stream as it came back."""
+    engine = engine_with_audio
+    engine._stream = _LiveStream()
+    opened = _streams(monkeypatch)
+    seen = []
+    dog = Watchdog(engine, player(), poll_hz=100.0, on_freeze=seen.append)
+    dog.take_over("audio callback stalled for 718 ms")
+
+    # The wait returns 0.4 s late: a freeze, seen from inside.
+    monkeypatch.setattr(dog._stop, "wait", lambda _t: time.sleep(0.41))
+    dog._wait()
+    engine.last_callback_at = time.monotonic() - 13.7
+    dog._reopen_wedged_stream()
+    assert opened == [], "the stream gets a chance to call back first"
+    facts = dog.stall_facts()
+    assert 0.3 < facts["frozen_s"] < 2.0
+    assert facts["cpu_s"] < facts["frozen_s"], "asleep, not computing"
+    assert "free_mb" in facts and "free_mb_before" in facts
+
+    # Still silent with the watchdog awake: wedged after all.
+    dog._listening_since = time.monotonic() - 2.5
+    dog._reopen_wedged_stream()
+    assert len(opened) == 1
+
+    # And a slow reopen is not followed at once by a second one.
+    engine.last_callback_at = time.monotonic() - 18.0
+    dog._next_reopen = 0.0
+    dog._reopen_wedged_stream()
+    assert len(opened) == 1
+
+    monkeypatch.setattr(dog._stop, "wait", lambda _t: None)
+    dog._wait()
+    assert [f["frozen_s"] for f in seen] == [facts["frozen_s"]], "told once"
+    assert dog.stall_facts()["frozen_s"] == 0.0
+
+
+def _stall_and_heal(dog, engine):
+    dog.take_over("stall")
+    dog._last_callbacks = engine.callbacks
+    drive(engine, 2, BLOCK)
+    dog._consider_recovery()
+    dog._consider_recovery()
+
+
+def test_stalls_minutes_apart_never_use_up_the_hand_backs(engine_with_audio):
+    """2026-12-20: the fourth stall of the night kept the fallback for good."""
+    engine = engine_with_audio
+    dog = Watchdog(engine, player(), stall_ms=500.0, recover_after_s=0.0,
+                   max_recoveries=3)
+    for _ in range(6):
+        _stall_and_heal(dog, engine)
+        assert engine.fallback is None, "the mix came back"
+        dog._released_at -= 61.0
+
+
+def test_past_the_limit_a_healthy_minute_still_brings_the_mix_back(engine_with_audio):
+    engine = engine_with_audio
+    dog = Watchdog(engine, player(), stall_ms=500.0, recover_after_s=0.0,
+                   max_recoveries=1)
+    _stall_and_heal(dog, engine)
+    _stall_and_heal(dog, engine)
+    assert engine.fallback is not None, "flapping: held"
+    dog._healthy_since = time.monotonic() - 61.0
+    drive(engine, 2, BLOCK)
+    dog._consider_recovery()
+    assert engine.fallback is None
+    assert dog.recoveries == 1, "the count started again"
+
+
 def test_the_mix_runs_on_under_the_fallback_so_a_hand_back_carries_on(engine_with_audio):
     """It froze the decks: the room heard the 5 s the fallback played again.
     Now the hand-back sounds as if the engine had never been taken over."""

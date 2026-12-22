@@ -801,10 +801,28 @@ class IntentEngine:
         #: False once a warmup has failed: the REPL then goes straight to the
         #: keyword chain instead of paying a timeout on every command.
         self.available: bool = True
+        #: True while :meth:`warmup` waits for the model to load. Every other
+        #: call answers "still loading" at once instead of queueing behind it.
+        self.loading: bool = False
         self._client = httpx.Client(timeout=self.timeout_s)
+
+    @property
+    def ready(self) -> bool:
+        """May a request be sent now? Ollama cancels a load when the request
+        that started it gives up, so a short call must never be that one."""
+        return self.available and not self.loading
+
+    @property
+    def not_ready_reason(self) -> str:
+        return "model still loading" if self.available else "model unavailable"
 
     def close(self) -> None:
         self._client.close()
+
+    @property
+    def _fallback_reason(self) -> str:
+        return ("ollama still loading the model" if self.available
+                else "ollama unavailable (warmup failed)")
 
     # --- transport -----------------------------------------------------------
 
@@ -854,6 +872,13 @@ class IntentEngine:
         degraded mode, not a fatal error.
         """
         limit = config.OLLAMA_WARMUP_TIMEOUT_S if timeout_s is None else timeout_s
+        self.loading = True
+        try:
+            return self._warmup(limit)
+        finally:
+            self.loading = False
+
+    def _warmup(self, limit: float) -> tuple[bool, str]:
         started = time.time()
         try:
             response = self._client.post(
@@ -869,10 +894,9 @@ class IntentEngine:
                 detail += f" (is {self.model!r} pulled? try: ollama pull {self.model})"
             return False, detail
         except httpx.TimeoutException:
-            # Reachable but still loading. A cold read of an 8B model off disk
-            # measured ~49 s on this machine and can exceed the warmup budget,
-            # so this is NOT treated as unavailable: the server is there and
-            # will be ready shortly. Only the first command pays for it.
+            # Reachable but still loading, so NOT treated as unavailable. This
+            # also cancels the load, which is why the limit is far beyond the
+            # 49-148 s a cold 8B model takes here (148 with memory short).
             return False, (
                 f"still loading after {limit:.0f}s - the first command may be "
                 f"slow, then it stays resident"
@@ -899,8 +923,8 @@ class IntentEngine:
         ``format``, which is not the same as being sane; `supervisor.py` is
         what decides whether it may run.
         """
-        if not self.available:
-            return None, "model unavailable"
+        if not self.ready:
+            return None, self.not_ready_reason
 
         limit = self.timeout_s if timeout_s is None else float(timeout_s)
         body = {
@@ -965,8 +989,8 @@ class IntentEngine:
         rules-based critic in djai.planner is the score of record; this only
         adds a sentence to the log, so any failure simply means no sentence.
         """
-        if not self.available:
-            return None, "model unavailable"
+        if not self.ready:
+            return None, self.not_ready_reason
         body = {
             "model": self.model,
             "messages": [
@@ -1010,8 +1034,8 @@ class IntentEngine:
         :mod:`djai.revise` have already run and are authoritative; whatever
         comes back here is either an improvement on their answer or discarded.
         """
-        if not self.available:
-            return None, "model unavailable"
+        if not self.ready:
+            return None, self.not_ready_reason
 
         limit = self.timeout_s if timeout_s is None else float(timeout_s)
         body = {
@@ -1082,20 +1106,18 @@ class IntentEngine:
         # tools: the model sets the numbers, the words only route it.
         worded = _energy_from_words((user_text or "").lower())
         if worded is not None:
-            if self.available:
+            if self.ready:
                 tool, reason = self.energy_call(user_text)
                 if tool is not None:
                     tool.latency_s = time.time() - started
                     return tool
             else:
-                reason = "ollama unavailable (warmup failed)"
+                reason = self._fallback_reason
             worded.fallback = worded.error = reason
             return worded
 
-        if not self.available:
-            return self._fallback(
-                user_text, "ollama unavailable (warmup failed)", started
-            )
+        if not self.ready:
+            return self._fallback(user_text, self._fallback_reason, started)
 
         content = (
             f"State: {json.dumps(state, separators=(',', ':'), default=str)}\n"

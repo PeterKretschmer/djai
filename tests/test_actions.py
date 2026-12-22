@@ -424,6 +424,82 @@ def _d2(x: np.ndarray) -> float:
 TONE_D2 = _d2(_tone(105.0, 2.0)[:, 0].astype(np.float64))
 
 
+@pytest.mark.parametrize("style", ["echo_out", "reverb_out"])
+def test_cancelling_a_blend_with_an_open_send_does_not_click(style):
+    """The send was cut dead, and the delay line repeated the step every beat."""
+    from djai.commands import CancelTransition
+
+    def mix(cancel_at):
+        e = _tone_engine()
+        other = make_track(n_frames=SAMPLE_RATE * 60, bpm=BPM)
+        e.submit(LoadTrack(deck="b", play=False, track=LoadedTrack(
+            analysis=other.analysis, audio=_tone(147.0, 60.0))))
+        _render(e, 4)
+        total = 300 * 1024
+        e.arm_transition_plan(style, total, BPM)
+        e.submit(LoadTrack(deck="b", track=e.deck_b.track, play=True))
+        e.submit(StartTransition(from_deck="a", to_deck="b", total_frames=total))
+        sends, out = [], []
+        for k in range(cancel_at):
+            out.append(_render(e, 1))
+            # What the effect is fed: these styles also filter the deck, so
+            # the widest-open send can be carrying nothing.
+            sends.append(max(e._echo_send, e._rv_send)
+                         * float(np.abs(e.deck_a._pre_gain[:1024]).max()))
+        if cancel_at == 300:
+            return int(np.argmax(sends)) + 1
+        assert sends[-1] > 0.01, "cancelled with the send open"
+        out.append(_render(e, 200, at={0: CancelTransition(fade_frames=20000)}))
+        return np.concatenate(out)
+
+    # At several blocks: how big the step is depends on where the wave was.
+    peak = mix(300)
+    assert max(_d2(mix(k)) for k in range(peak - 6, peak + 1)) < CLICK_D2
+
+
+def test_a_riser_the_blend_outlasts_fades_out():
+    """Play now can release a blend half a second late; the riser ran out."""
+    e = _tone_engine()
+    _render(e, 2)
+    e._riser = _smooth_riser(20 * 1024 + 300)
+    e._riser_pos, e._riser_gain = 0, 0.5
+    out = np.zeros((1024, CHANNELS), dtype=np.float32)
+    got = []
+    for _ in range(30):
+        out.fill(0.0)
+        e._apply_riser(1024, out)
+        got.append(out[:, 0].astype(np.float64).copy())
+    x = np.concatenate(got)
+    assert np.abs(x[:18 * 1024]).max() > 0.4 and np.abs(x[-1024:]).max() == 0.0
+    assert _d2(x) < CLICK_D2
+
+
+@pytest.mark.parametrize("stems", [False, True])
+def test_leaving_a_loop_as_it_wraps_does_not_click(stems):
+    """The wrap's crossfade ran over the block's end and the exit's overwrote it."""
+    from djai.deck import Deck
+    worst = 0.0
+    for before_end in range(1, 64, 6):
+        d = Deck("a")
+        t = make_track(n_frames=SAMPLE_RATE * 10, bpm=BPM)
+        audio = _tone(105.0, 10.0)
+        d.attach(LoadedTrack(analysis=t.analysis, audio=audio,
+                             parts=np.hstack([audio / 4] * 4) if stems else None))
+        d.playing = True
+        d.set_gain(1.0)
+        if stems:
+            d.stem_gain[0].set(0.999)
+        got = [d.read(1024)[:, 0].astype(np.float64).copy() for _ in range(20)]
+        # Wraps `before_end` frames before the next block ends, mid-cycle.
+        d.set_loop(d.position - 5000, 5000 + 1024 - before_end)
+        got.append(d.read(1024)[:, 0].astype(np.float64).copy())
+        assert d._seam_rest > 0, "the wrap's crossfade is unfinished"
+        d.clear_loop()
+        got += [d.read(1024)[:, 0].astype(np.float64).copy() for _ in range(3)]
+        worst = max(worst, _d2(np.concatenate(got)[4096:]))
+    assert worst < CLICK_D2, f"{worst:.2e}"
+
+
 def test_a_beat_jump_is_crossfaded():
     """Was a raw playhead step: up to 0.33 full scale in one sample."""
     x = _render(_tone_engine(), 30, at={10: BeatJump(deck="a", frames=0.37 * BEAT)})

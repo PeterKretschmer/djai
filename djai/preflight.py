@@ -18,10 +18,12 @@ from typing import Callable
 
 from djai import config
 from djai.analysis import TrackAnalysis, load_crate
+from djai.housekeeping import free_memory_mb
 
 #: Every check's name, in the order they run. Kept explicit so the CLI can
 #: report "not reached" for checks after an aborted one.
-CHECK_NAMES = ("devices", "crate", "grid", "quality", "decode", "ollama", "disk")
+CHECK_NAMES = ("devices", "crate", "grid", "quality", "decode", "ollama", "disk",
+               "memory")
 
 
 @dataclass
@@ -404,6 +406,26 @@ def check_disk(
     )
 
 
+def check_memory(min_mb: int | None = None) -> Check:
+    """Enough free memory for a set. A warning, never a failure.
+
+    Also run by `djai play` as it starts, so it must stay instant.
+    """
+    if min_mb is None:
+        min_mb = config.PREFLIGHT_MIN_FREE_MEMORY_MB
+    free = free_memory_mb()
+    if free is None:
+        return Check("memory", True, "free memory could not be read")
+    warnings = []
+    if free < min_mb:
+        warnings.append(
+            f"only {free:,} MB of memory is free, below {min_mb:,} MB: the sound "
+            f"may freeze mid-set. Close other large programs (browsers, games, "
+            f"Roblox Studio) before you play."
+        )
+    return Check("memory", True, f"{free:,} MB of memory free", warnings)
+
+
 # --- the whole run ------------------------------------------------------------
 
 
@@ -433,4 +455,5 @@ def run_preflight(
 
     checks.append(check_ollama(required=require_ollama))
     checks.append(check_disk(log_dir, record_dir=record_dir))
+    checks.append(check_memory())
     return Report(checks)

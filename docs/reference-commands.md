@@ -71,7 +71,8 @@ When the set ends, `play` unloads the model from the GPU (unless `--no-llm`).
 
 Check everything a set needs before the doors open: audio device, cache,
 grids (quarantining weak ones; a weak grid corrected by hand is a warning, not
-a failure), decodable files, disk space, the model.
+a failure), decodable files, disk space, free memory (a warning only), the
+model.
 
 | Option | Effect |
 |---|---|

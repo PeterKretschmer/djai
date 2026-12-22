@@ -42,6 +42,7 @@ import sounddevice as sd
 
 from djai import config
 from djai.deck import CHANNELS, DTYPE, MAX_BLOCK, SAMPLE_RATE, LoadedTrack
+from djai.housekeeping import free_memory_mb
 
 log = logging.getLogger(__name__)
 
@@ -55,10 +56,20 @@ log = logging.getLogger(__name__)
 #: fault to end a night's mixing.
 RECOVER_AFTER_S: float = 5.0
 
-#: How many times one session may hand the output back. Past this the fallback
-#: keeps it: an engine that has failed this often is not one to keep returning
-#: to, and flapping between two sources in front of a room is its own fault.
+#: How many times in a row the output is handed back after RECOVER_AFTER_S.
+#: Flapping between two sources in front of a room is its own fault, so past
+#: this the engine has to look healthy for RECOVERY_RESET_S instead.
 MAX_RECOVERIES: int = 3
+
+#: A healthy stretch this long clears the count of recoveries, whether the mix
+#: or the fallback was being heard. The limit was once per session: the set of
+#: 2026-12-20 had its fourth stall 14 minutes in, and the room heard one looped
+#: song for the last three while the mix ran on unheard (D42).
+RECOVERY_RESET_S: float = 60.0
+
+#: The watchdog waking this much later than it asked to means the whole
+#: process was held up, not just the audio device.
+FROZEN_S: float = 0.3
 
 #: How often to retry reopening a dead stream while nothing is playing.
 REOPEN_EVERY_S: float = 2.0
@@ -169,12 +180,24 @@ class Watchdog:
         recover_after_s: float | None = None,
         max_recoveries: int | None = None,
         on_stream: Callable[[str], None] | None = None,
+        on_freeze: Callable[[dict], None] | None = None,
     ) -> None:
         self.engine = engine
         self.player = player
         #: Told, in a sentence, whenever an output stream is (re)opened or
         #: cannot be: which device, or every error.
         self.on_stream = on_stream
+        #: Told, with :attr:`freeze`, after the whole process was held up.
+        self.on_freeze = on_freeze
+        #: The last freeze: how long, the CPU this process used during it, and
+        #: free memory either side. CPU near the length means our own code held
+        #: the interpreter; near zero means Windows was not running us (paging,
+        #: another program).
+        self.freeze: dict[str, Any] | None = None
+        #: Monotonic time from which silence counts toward a wedged stream:
+        #: the last wake from a freeze, or the last reopen.
+        self._listening_since: float = 0.0
+        self._released_at: float | None = None
         #: What the last own-stream attempt got; None when none was needed.
         self.output_note: str | None = None
         self._next_reopen: float = 0.0
@@ -204,7 +227,7 @@ class Watchdog:
         self.reason: str | None = None
         self.tripped_at: float | None = None
         self.checks: int = 0
-        #: How many times the output has been handed back to a healthy engine.
+        #: Hand-backs since the last healthy stretch of RECOVERY_RESET_S.
         self.recoveries: int = 0
         #: Monotonic time the engine started looking healthy again, or None.
         self._healthy_since: float | None = None
@@ -289,17 +312,32 @@ class Watchdog:
         called back for :data:`WEDGED_AFTER_S`: routing the callback to the
         player reaches nothing, so reopen the stream. Its callback then plays
         the player, and the engine can recover. A stream that will not reopen
-        is left closed, and :meth:`_retry_own_stream` opens the player's own."""
+        is left closed, and :meth:`_retry_own_stream` opens the player's own.
+
+        Only silence the watchdog was awake for counts. After a freeze of the
+        whole process the stream is usually fine and calls back within a block;
+        judged on the clock alone it was torn down just as it came back, twice,
+        for four more seconds of silence (2026-12-20, D42)."""
         engine = self.engine
         now = time.monotonic()
         if (engine._stream is None or not engine.running or now < self._next_reopen
-                or now - engine.last_callback_at < WEDGED_AFTER_S):
+                or now - max(engine.last_callback_at, self._listening_since)
+                < WEDGED_AFTER_S):
             return
         self._next_reopen = now + REOPEN_EVERY_S
         self._reopen(f"audio stream stopped calling back for {now - engine.last_callback_at:.1f}s")
 
     def _reopen(self, what: str) -> None:
         """The engine's stream reopened on its device, else the default; said."""
+        try:
+            self._reopen_on_any(what)
+        finally:
+            # Opening can itself take seconds: the new stream gets its own
+            # full wait before it is called wedged in turn.
+            self._listening_since = time.monotonic()
+            self._next_reopen = self._listening_since + REOPEN_EVERY_S
+
+    def _reopen_on_any(self, what: str) -> None:
         errors = []
         for device in _devices(self.engine.device):
             try:
@@ -345,7 +383,7 @@ class Watchdog:
 
     def _consider_recovery(self) -> None:
         """Hand the output back once the engine has been healthy long enough."""
-        if self.recoveries >= self.max_recoveries or self._own_stream is not None:
+        if self._own_stream is not None:
             return
         if not self.healthy():
             self._healthy_since = None
@@ -354,14 +392,19 @@ class Watchdog:
         if self._healthy_since is None:
             self._healthy_since = now
             return
-        if now - self._healthy_since < self.recover_after_s:
+        wait_s = self.recover_after_s
+        if self.recoveries >= self.max_recoveries:
+            wait_s = max(wait_s, RECOVERY_RESET_S)
+        if now - self._healthy_since < wait_s:
             return
+        if now - self._healthy_since >= RECOVERY_RESET_S:
+            self.recoveries = 0
         held_s = now - (self.tripped_at or now)
         was = self.reason
         self.release()
         self.recoveries += 1
         detail = (
-            f"engine healthy for {self.recover_after_s:.0f}s after {held_s:.0f}s on "
+            f"engine healthy for {wait_s:.0f}s after {held_s:.0f}s on "
             f"the fallback ({was})"
         )
         log.error("FALLBACK RELEASED: %s", detail)
@@ -389,7 +432,33 @@ class Watchdog:
                 self._last_callbacks = self.engine.callbacks
             except Exception as exc:
                 log.error("watchdog check failed: %s", exc)
-            self._stop.wait(self.poll_s)
+            self._wait()
+
+    def _wait(self) -> None:
+        """Sleep one poll, and notice if it took far longer than asked."""
+        frozen, self.freeze = self.freeze, None
+        if frozen is not None and self.on_freeze is not None:
+            # After the pass that acted on it: audio first, the log second.
+            try:
+                self.on_freeze(frozen)
+            except Exception:
+                pass
+        free, cpu, began = free_memory_mb(), time.process_time(), time.monotonic()
+        self._stop.wait(self.poll_s)
+        now = time.monotonic()
+        late = now - began - self.poll_s
+        if late > FROZEN_S:
+            self._listening_since = now
+            self.freeze = {
+                "frozen_s": round(late, 2),
+                "cpu_s": round(time.process_time() - cpu, 2),
+                "free_mb_before": free,
+                "free_mb": free_memory_mb(),
+            }
+
+    def stall_facts(self) -> dict[str, Any]:
+        """What to log beside a stall: the freeze just seen, or free memory now."""
+        return self.freeze or {"frozen_s": 0.0, "free_mb": free_memory_mb()}
 
     def take_over(self, reason: str) -> None:
         """Hand the master output to the fallback player. Idempotent."""
@@ -398,6 +467,9 @@ class Watchdog:
         self.tripped = True
         self.reason = reason
         self.tripped_at = time.monotonic()
+        if (self._released_at is not None
+                and self.tripped_at - self._released_at >= RECOVERY_RESET_S):
+            self.recoveries = 0
         self._healthy_since = None
         self._follow_the_music()
         # The assignment IS the takeover: the engine callback reads this
@@ -435,9 +507,9 @@ class Watchdog:
         """Give the output back to the engine.
 
         Called by hand, and by :meth:`_consider_recovery` once the engine has
-        been healthy for :data:`RECOVER_AFTER_S` -- bounded by
-        :data:`MAX_RECOVERIES` so it cannot flap between two sources all night
-        on the strength of a counter.
+        been healthy for :data:`RECOVER_AFTER_S`, or for
+        :data:`RECOVERY_RESET_S` once it has failed :data:`MAX_RECOVERIES`
+        times in a row, so it cannot flap between two sources.
 
         The engine renders on, unheard, under the fallback
         (``Engine.callback``), so the hand-back finds the decks where they
@@ -447,6 +519,7 @@ class Watchdog:
         self._close_own_stream()
         self.tripped = False
         self.reason = None
+        self._released_at = time.monotonic()
         self._healthy_since = None
         self._last_underruns = self.engine.underruns
         self._last_callbacks = self.engine.callbacks

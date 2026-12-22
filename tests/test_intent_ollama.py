@@ -248,6 +248,39 @@ def test_warmup_timeout_keeps_the_model_available():
     assert engine.available is True
 
 
+def test_calls_during_the_load_answer_at_once_and_send_nothing():
+    """A short call that gives up makes Ollama cancel the load it is waiting
+    on: on 2026-12-01/02 that kept the model out for whole sets."""
+    during = {}
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:           # the warmup itself, mid-load
+            during["design"] = engine.design_transition({})
+            during["revise"] = engine.revise_transition({})
+            during["plan"] = engine.critique_plan("x")
+            during["line"] = engine.interpret("skip this one", STATE)
+            during["energy"] = engine.interpret("more energy", STATE)
+        return reply_with("none")(request)
+
+    engine = engine_with(handler)
+    ok, _ = engine.warmup()
+    assert ok and len(sent) == 1, "nothing else may reach the server"
+    for name in ("design", "revise", "plan"):
+        assert during[name] == (None, "model still loading")
+    assert "loading" in during["line"].fallback and "loading" in during["energy"].fallback
+    assert engine.ready
+    engine.interpret("tell me something odd", STATE)
+    assert len(sent) > 1, "and once loaded, the model is asked again"
+
+
+def test_a_failed_warmup_does_not_leave_the_model_loading_for_ever():
+    engine = engine_with(raises(httpx.ReadTimeout("still loading")))
+    engine.warmup(timeout_s=1)
+    assert not engine.loading and engine.ready
+
+
 def test_warmup_404_names_the_pull_command():
     engine = engine_with(lambda r: httpx.Response(404, text="not found"))
     ok, detail = engine.warmup(timeout_s=5)

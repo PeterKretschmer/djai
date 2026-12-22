@@ -77,7 +77,7 @@ from djai.engine import (
     list_output_devices,
 )
 from djai.fallback import FallbackPlayer, Watchdog
-from djai.preflight import run_preflight
+from djai.preflight import check_memory, run_preflight
 from djai.intent import Intent, IntentEngine
 from djai.scheduler import Scheduler
 from djai.selector import nearest_tempo as select_nearest_tempo
@@ -640,16 +640,30 @@ class Session:
             on_takeover=self._on_fallback,
             on_release=self._on_fallback_released,
             on_stream=self._on_stream,
+            on_freeze=self._on_freeze,
         )
         self.watchdog.start()
         return True
+
+    def _on_freeze(self, facts: dict) -> None:
+        """The whole process was held up, audio included. Watchdog thread.
+        The log says for how long, and whether it was short of memory."""
+        self.session_log.write(
+            "process_frozen",
+            trigger=f"every thread held up for {facts['frozen_s']:.1f}s",
+            action="none (reported)",
+            **facts,
+        )
+
+    def _stall_facts(self) -> dict:
+        return self.watchdog.stall_facts() if self.watchdog else {}
 
     def _on_stream(self, detail: str) -> None:
         """The watchdog reopened an output stream, or could not. Watchdog thread."""
         self.notify(f"[audio] {detail}")
         try:
             self.session_log.write("audio_stream", trigger="stream not running",
-                                   action=detail)
+                                   action=detail, **self._stall_facts())
         except Exception:
             pass
 
@@ -689,6 +703,7 @@ class Session:
                        + (f": {note}" if note else ""),
                 track=self.watchdog.player.title if self.watchdog else None,
                 output=note,
+                **self._stall_facts(),
             )
         except Exception:
             pass
@@ -1530,7 +1545,9 @@ class Session:
             # Wait for it rather than asking for `go` twice.
             if not self._wait_for_cued_load(GO_LOAD_WAIT_S):
                 return f"Cued {self._cued.title}; it is still loading. Press go again in a moment."
-        execute_at = self.arm_transition(at_next_phrase=True)
+        # origin "user", as play now: the supervisor's 40% placement floor is
+        # for automatic placement, and refused this button at 30% of a track.
+        execute_at = self.arm_transition(origin="user", at_next_phrase=True)
         if execute_at is None:
             return "Could not arm a transition; the supervisor rejected it."
         bars = self.bars_until(execute_at)
@@ -10136,6 +10153,10 @@ def cmd_play(args: argparse.Namespace) -> int:
         )
         return 1
     print(f"Crate: {len(crate)} track(s) from {args.cache}")
+    # Before the model starts loading, which takes several GB on its own.
+    memory = check_memory()
+    for warning in memory.warnings:
+        print(f"[!] {warning}")
 
     try:
         cue_channels = _parse_cue_channels(args.cue_channels)
@@ -10204,6 +10225,8 @@ def cmd_play(args: argparse.Namespace) -> int:
         fallback_enabled=not args.no_fallback,
         cache_dir=Path(args.cache),
     )
+    session.session_log.write("memory_check", trigger="set starting",
+                              action="; ".join(memory.warnings) or memory.detail)
     # Used only to design transitions during the pre-roll, on its own thread.
     session.intent_engine = intent_engine
     # Crash-safe set state (Phase 3.2/3.3): a killed set resumes here.

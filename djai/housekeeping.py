@@ -1,4 +1,5 @@
 """Disk housekeeping: recording retention and what `clean` may delete.
+Also the one reading of free memory (:func:`free_memory_mb`).
 
 THREADING CONTEXT: main thread, or the control thread starting a recording.
 Never the audio thread -- everything here lists or deletes files.
@@ -15,6 +16,7 @@ right now), and the current session's log.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import re
 import shutil
@@ -41,6 +43,31 @@ class Reclaimable:
     path: Path
     size: int
     reason: str
+
+
+class _MemoryStatus(ctypes.Structure):
+    """Win32 MEMORYSTATUSEX."""
+
+    _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+        (name, ctypes.c_uint64) for name in (
+            "total_phys", "avail_phys", "total_commit", "avail_commit",
+            "total_virtual", "avail_virtual", "avail_extended")
+    ]
+
+
+def free_memory_mb() -> int | None:
+    """Physical memory free now, in MB; None where it cannot be read.
+
+    Any thread but the audio thread. One system call, a few microseconds, no
+    dependency. Windows only: that is where djai plays.
+    """
+    try:
+        status = _MemoryStatus(length=ctypes.sizeof(_MemoryStatus))
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return int(status.avail_phys // 2**20)
+    except Exception:
+        return None
 
 
 def enforce_recording_retention(

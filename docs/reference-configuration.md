@@ -26,7 +26,7 @@ Related: [commands reference](reference-commands.md), [how-to guides](how-to.md)
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Where the local Ollama server is listening. Override with OLLAMA_BASE_URL. |
 | `OLLAMA_MODEL` | `llama3.1:8b` | The local model used for intent parsing. Override with OLLAMA_MODEL. |
 | `OLLAMA_TIMEOUT_S` | `8.0` | Hard ceiling on one inference request. Past this the fallback chain takes over -- a slow answer is worth less than a responsive prompt. |
-| `OLLAMA_WARMUP_TIMEOUT_S` | `60.0` | The startup warmup gets far longer: a cold load of an 8B model off disk into VRAM is a multi-second stall, and it happens once. |
+| `OLLAMA_WARMUP_TIMEOUT_S` | `300.0` | How long the startup warmup waits for the model to load. It runs in the background. Giving up cancels the load, so it sits far above the 49-148 s a cold 8B model takes. Until it finishes, commands are matched by keyword and transitions use the presets. |
 | `OLLAMA_KEEP_ALIVE` | `-1` | How long Ollama keeps the model in VRAM after a request (Phase 7a step 10). -1 is for good: a cold load of the 8B model costs about 49 s, and with a 30-minute timeout a quiet half hour mid-set paid it on the next command. Every request sends this; the model is unloaded explicitly instead -- when `play` ends and before the GPU batch jobs (`stems`, `analyze`). Override with OLLAMA_KEEP_ALIVE (e.g. "30m"). |
 
 ## Audio engine and output
@@ -128,6 +128,7 @@ Related: [commands reference](reference-commands.md), [how-to guides](how-to.md)
 | Variable | Default | What it does |
 |---|---|---|
 | `PREFLIGHT_MIN_DISK_MB` | `3000` | Free disk preflight insists on, in MB. A session log is tiny; a recording is ~635 MB/hour, so this is roughly a four-hour night with room to spare. |
+| `PREFLIGHT_MIN_FREE_MEMORY_MB` | `8000` | Free memory, in MB, below which preflight and `djai play` warn. Never a failure. The 2026-12-20 set froze repeatedly after starting with about 7,200 MB free; memory is the suspected cause, not a proven one. |
 | `PREFLIGHT_MAX_DECODE_CHECKS` | `0` | How many cached tracks preflight fully decodes. Decoding a whole crate takes minutes; 0 means every track, which is the thorough pre-gig run. |
 | `PREFLIGHT_MIN_BITRATE_KBPS` | `256` | Lossy files below this bitrate, in kbps, are named by preflight's `quality` check. A warning, never a failure: 128 kbps MP3 smears cymbals and hats on a club system, and the stems and the key-lock stretch make codec damage louder. Lossless files (WAV, FLAC, AIFF) are never named. |
 
