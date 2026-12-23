@@ -31,9 +31,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -784,6 +785,10 @@ def parse_response(text: str) -> Intent:
 # --- the engine --------------------------------------------------------------
 
 
+#: How often a model that went away is looked for again.
+RELOAD_EVERY_S: float = 30.0
+
+
 class IntentEngine:
     """Wraps the local Ollama server. Blocking; REPL thread only."""
 
@@ -804,6 +809,11 @@ class IntentEngine:
         #: True while :meth:`warmup` waits for the model to load. Every other
         #: call answers "still loading" at once instead of queueing behind it.
         self.loading: bool = False
+        #: Told, in a sentence, when the model goes away mid-set and when it is
+        #: back. Reload thread.
+        self.on_model: Callable[[str], None] | None = None
+        self._reload_lock = threading.Lock()
+        self._stop = threading.Event()
         self._client = httpx.Client(timeout=self.timeout_s)
 
     @property
@@ -817,14 +827,75 @@ class IntentEngine:
         return "model still loading" if self.available else "model unavailable"
 
     def close(self) -> None:
+        self._stop.set()
         self._client.close()
 
     @property
     def _fallback_reason(self) -> str:
         return ("ollama still loading the model" if self.available
-                else "ollama unavailable (warmup failed)")
+                else "ollama unavailable")
 
     # --- transport -----------------------------------------------------------
+
+    def _post(self, body: dict[str, Any], timeout_s: float | None = None) -> httpx.Response:
+        """Every request but the warmup. One that times out or cannot connect
+        raises as before, and has the model looked after behind it: left to
+        calls this short, a dropped model never comes back (D46)."""
+        try:
+            return self._client.post(
+                f"{self.base_url}/api/chat", json=body,
+                timeout=self.timeout_s if timeout_s is None else timeout_s,
+            )
+        except httpx.RequestError as exc:
+            self.reload(down=not isinstance(exc, httpx.TimeoutException))
+            raise
+
+    def reload(self, down: bool = False) -> None:
+        """Bring the model back on a thread of its own, unless one is at it.
+        Until then every call answers at once and sends nothing."""
+        with self._reload_lock:
+            if self.loading or self._stop.is_set():
+                return
+            self.loading = True
+            if down:
+                self.available = False
+        threading.Thread(
+            target=self._reload_until_ready, name="djai-model-reload", daemon=True
+        ).start()
+
+    def _reload_until_ready(self) -> None:
+        try:
+            if self._resident():
+                self.available = True  # slow, not gone
+                return
+            self._tell("the model stopped answering; loading it again, "
+                       "keywords and presets until then")
+            while not self._stop.is_set():
+                ok, detail = self._warmup(config.OLLAMA_WARMUP_TIMEOUT_S)
+                if ok:
+                    self._tell(detail)
+                    return
+                self._stop.wait(RELOAD_EVERY_S)
+        except RuntimeError:
+            pass  # the client was closed: the set is over
+        finally:
+            self.loading = False
+
+    def _resident(self) -> bool:
+        """Does Ollama hold the model in memory now?"""
+        try:
+            data = self._client.get(f"{self.base_url}/api/ps", timeout=3.0).json()
+            return any(m.get("name") == self.model for m in data["models"])
+        except (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError):
+            return False
+
+    def _tell(self, detail: str) -> None:
+        log.info("%s", detail)
+        if self.on_model is not None:
+            try:
+                self.on_model(detail)
+            except Exception:  # noqa: BLE001 - a listener must not stop the reload
+                pass
 
     def _body(self, user_content: str, num_predict: int = 200) -> dict[str, Any]:
         return {
@@ -854,6 +925,7 @@ class IntentEngine:
         kept loaded for good during a set (config.OLLAMA_KEEP_ALIVE), this is
         what gives the VRAM back. An unreachable server has nothing to unload.
         """
+        self._stop.set()  # nothing loads it again behind this
         try:
             response = self._client.post(
                 f"{self.base_url}/api/generate",
@@ -950,9 +1022,7 @@ class IntentEngine:
             },
         }
         try:
-            response = self._client.post(
-                f"{self.base_url}/api/chat", json=body, timeout=limit
-            )
+            response = self._post(body, limit)
             response.raise_for_status()
             content = response.json()["message"]["content"]
         except httpx.TimeoutException:
@@ -960,7 +1030,6 @@ class IntentEngine:
         except httpx.HTTPStatusError as exc:
             return None, f"HTTP {exc.response.status_code}"
         except httpx.RequestError as exc:
-            self.available = False
             return None, f"cannot reach Ollama ({exc})"
         except (KeyError, ValueError) as exc:
             return None, f"unreadable response ({exc})"
@@ -1003,10 +1072,7 @@ class IntentEngine:
             "options": {"num_thread": 6, "temperature": 0.3, "num_predict": 80},
         }
         try:
-            response = self._client.post(
-                f"{self.base_url}/api/chat", json=body,
-                timeout=self.timeout_s if timeout_s is None else float(timeout_s),
-            )
+            response = self._post(body, timeout_s)
             response.raise_for_status()
             data = json.loads(response.json()["message"]["content"])
         except (httpx.HTTPError, KeyError, ValueError) as exc:
@@ -1057,9 +1123,7 @@ class IntentEngine:
             },
         }
         try:
-            response = self._client.post(
-                f"{self.base_url}/api/chat", json=body, timeout=limit
-            )
+            response = self._post(body, limit)
             response.raise_for_status()
             content = response.json()["message"]["content"]
         except httpx.TimeoutException:
@@ -1067,7 +1131,6 @@ class IntentEngine:
         except httpx.HTTPStatusError as exc:
             return None, f"HTTP {exc.response.status_code}"
         except httpx.RequestError as exc:
-            self.available = False
             return None, f"cannot reach Ollama ({exc})"
         except (KeyError, ValueError) as exc:
             return None, f"unreadable response ({exc})"
@@ -1124,9 +1187,7 @@ class IntentEngine:
             f"User: {user_text}"
         )
         try:
-            response = self._client.post(
-                f"{self.base_url}/api/chat", json=self._body(content)
-            )
+            response = self._post(self._body(content))
             response.raise_for_status()
             payload = response.json()
         except httpx.TimeoutException:
@@ -1173,7 +1234,7 @@ class IntentEngine:
         body["messages"][0]["content"] = ENERGY_PROMPT
         body["format"] = ENERGY_SCHEMA
         try:
-            response = self._client.post(f"{self.base_url}/api/chat", json=body)
+            response = self._post(body)
             response.raise_for_status()
             data = json.loads(response.json()["message"]["content"])
         except httpx.RequestError as exc:  # includes timeouts

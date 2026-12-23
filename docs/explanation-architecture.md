@@ -157,6 +157,8 @@ guard against it:
 - **Fallback player** (`fallback.py`). It holds one decoded track and loops
   it, and does nothing clever. A watchdog takes over the output if the
   callback stops completing blocks for 400 ms or underruns in a burst.
+  A dead stream is reopened, and the mix gets the output back once it has
+  been healthy for 5 s.
   `--no-fallback` disables it.
 - **A deck that runs out** of audio fades instead of stopping dead, and a
   track whose file is shorter than its analysis is caught early and mixed out.

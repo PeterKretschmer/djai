@@ -9,7 +9,7 @@ pure tones (no device) and checks the audio stays continuous and click-free.
 | analysis failure      | track set aside, selector/queue carries on, music unbroken   | test_analysis_failure_* |
 | corrupt file          | refused at decode, set aside, next candidate cued            | test_corrupt_file_* |
 | sudden silence        | live deck runs dry: cued track hard-started at mix-in        | test_sudden_silence_* |
-| device fault          | watchdog's own stream plays the fallback; handed back healthy| tests/test_device_fault.py, tests/test_fallback.py |
+| device fault          | stream reopened, fallback plays through it, handed back      | tests/test_device_fault.py, tests/test_fallback.py |
 | MC interruption       | `mc on`: master dips -12 dB over a beat, arming and the      | test_mc_* |
 |                       | closed loop hold; `mc off` ramps back over a bar             | |
 | crowd shift           | energy correction on the live deck within 2 bars             | test_crowd_shift_* |

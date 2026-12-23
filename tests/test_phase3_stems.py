@@ -758,8 +758,11 @@ def test_a_pair_on_time_lands_together(session, tmp_path):
 def test_incoming_moves_are_timed_on_the_masters_clock(session, tmp_path):
     """Transition #5: the incoming instrumental was skipped as "not ready in
     time" because it was timed on the incoming deck, which sits paused at its
-    cue until the blend starts. Timed on the master's clock, it lands."""
+    cue until the blend starts. Timed on the master's clock, it lands. Since
+    D41 the move is a level on the deck's live parts, or a swap without them."""
     import time as _time
+
+    from djai.commands import SetStems
 
     _acapella_setup(session, tmp_path)
     for analysis in session.crate:  # both sing: the vocal handoff moves deck B
@@ -773,7 +776,7 @@ def test_incoming_moves_are_timed_on_the_masters_clock(session, tmp_path):
     incoming = []
     while _time.monotonic() < deadline and not incoming:
         incoming = [c for c in session.scheduler.pending()
-                    if isinstance(c, SwapStems) and c.deck == session.cued_deck()]
+                    if isinstance(c, (SetStems, SwapStems)) and c.deck == session.cued_deck()]
         _time.sleep(0.1)
     assert incoming, [e for e in log_events(session) if e["event"] == "stem_move_skipped"]
     assert all(c.execute_at >= swap.execute_at for c in incoming)

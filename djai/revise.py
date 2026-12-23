@@ -289,8 +289,8 @@ def critic_revisions(
     real = critic_mod.measures_from_render(render)
     if not real:
         return params, [], {"reason": "not enough steady audio to compare"}
-    # The preview's own dip and overlap are part of the score even though the
-    # search does not steer by them: they decide whether the result is kept.
+    # The preview's own dip and overlap are part of the score: they help decide
+    # whether the result is kept. The search steers by the dip only.
     for key in ("loudness_dip_db", "low_end_overlap_bars"):
         value = (measurements or {}).get(key)
         if isinstance(value, (int, float)):
@@ -650,8 +650,7 @@ def run_preview(
         })
         if regression:
             outcome.events.append(f"revision made it worse ({regression}); reverted")
-            # The search does not steer by the loudness dip -- it cannot
-            # predict it well enough to search on -- so when its answer fails
+            # The search only estimates the loudness dip, so when its answer fails
             # its own verification and the dip is still over the limit, the old
             # one-step rule gets the attempt the search just wasted.
             dip = current_measurements.get("loudness_dip_db")

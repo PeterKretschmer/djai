@@ -249,6 +249,17 @@ def test_plan_fit_is_a_ranking_factor_in_suggestions(planned):
     s.set_plan = saved
 
 
+def test_the_plan_made_as_the_set_opens_follows_the_opener(planned):
+    """It was made before the opener reached its deck, so with no tempo: next
+    was a 135.9 BPM track after a 103.5 one, which the suggestions left out."""
+    s = planned
+    s.set_seed = 7
+    s.replan("planned")
+    assert s.start_first_track()
+    opener, nxt = s.history[-1], s.set_plan.slots[0].track
+    assert selector.tempo_path(opener.bpm, nxt.bpm).blendable, (opener.bpm, nxt.bpm)
+
+
 def test_the_narrative_critic_runs_without_a_model_and_takes_an_optional_note(planned):
     import threading
 

@@ -282,7 +282,7 @@ for nearby parameters with a smaller distance.
 1. **Rules**, deterministic and the only ones trusted for safety. Each maps
    one measurement over its limit onto one correction. A blend is unsafe only
    for a peak above `PREVIEW_MAX_PEAK_DBFS`, a vocal overlap or limiting.
-2. **The model, optionally, once.** It gets the numbers and the rules' answer
+2. **The model, optionally, once.** Off by default (D49). It gets the numbers and the rules' answer
    as text and may propose something better. Anything it returns goes through
    the supervisor, and anything that fails is dropped.
 

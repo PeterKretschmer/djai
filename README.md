@@ -163,7 +163,7 @@ djai/
   planner.py         set plans, personas, the narrative critic
   preview.py         render and measure a transition before it plays
   critic.py          distance from the reference sets
-  revise.py          rules first, then the model once
+  revise.py          rules and the critic (model pass off)
   room.py            output proxies and the closed energy loop
   feedback.py        verdicts, preferences, versioned models
   intent.py          the only LLM call, to local Ollama

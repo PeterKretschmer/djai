@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import time
 
 import httpx
 import pytest
@@ -288,12 +289,98 @@ def test_warmup_404_names_the_pull_command():
     assert "ollama pull" in detail
 
 
+# --- the model goes away mid-set (D46) -----------------------------------------
+
+
+class _Ollama:
+    """A server that, like the real one, drops a load whose caller gives up."""
+
+    def __init__(self, load_s=60.0):
+        self.up, self.loaded, self.load_s, self.asked = True, True, load_s, []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if not self.up:
+            raise httpx.ConnectError("refused")
+        if request.url.path == "/api/ps":
+            names = [{"name": config.OLLAMA_MODEL}] if self.loaded else []
+            return httpx.Response(200, json={"models": names})
+        patience = request.extensions["timeout"]["read"]
+        self.asked.append(patience)
+        if not self.loaded:
+            if patience < self.load_s:
+                raise httpx.ReadTimeout("gave up, load cancelled")
+            self.loaded = True
+        return reply_with("none")(request)
+
+
+def _until(cond, limit=5.0):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline and not cond():
+        time.sleep(0.01)
+    return cond()
+
+
+def test_a_model_dropped_mid_set_is_loaded_again_by_one_patient_request():
+    server = _Ollama()
+    engine = engine_with(server)
+    told = []
+    engine.on_model = told.append
+    server.loaded = False
+    params, why = engine.design_transition({})
+    assert params is None and "timed out" in why, "this one runs as the preset"
+    assert _until(lambda: engine.ready and server.loaded)
+    assert server.asked == [engine.timeout_s, config.OLLAMA_WARMUP_TIMEOUT_S]
+    assert engine.design_transition({})[0] is not None
+    assert len(told) == 2 and "ready" in told[1]
+
+
+def test_an_ollama_restart_does_not_turn_the_model_off_for_the_night(monkeypatch):
+    """One refused connection set ``available`` False, and nothing set it back."""
+    monkeypatch.setattr("djai.intent.RELOAD_EVERY_S", 0.05, raising=False)
+    server = _Ollama()
+    engine = engine_with(server)
+    server.up = server.loaded = False
+    assert engine.design_transition({})[0] is None
+    assert engine.interpret("skip this one", STATE).fallback
+    assert not engine.available
+    server.up = True
+    assert _until(lambda: engine.ready), "back without a restart of djai"
+    assert engine.design_transition({})[0] is not None
+
+
+def test_a_slow_answer_from_a_loaded_model_reloads_nothing():
+    """A blend revision gives up after 2 s as a matter of course."""
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": config.OLLAMA_MODEL}]})
+        raise httpx.ReadTimeout("busy")
+
+    engine = engine_with(handler)
+    engine.on_model = lambda _t: pytest.fail("nothing to say")
+    engine.revise_transition({}, timeout_s=2.0)
+    assert _until(lambda: "/api/ps" in asked and engine.ready)
+    assert asked == ["/api/chat", "/api/ps"]
+
+
+def test_the_model_is_not_loaded_again_once_the_set_is_over():
+    server = _Ollama()
+    engine = engine_with(server)
+    engine.unload()
+    server.loaded, server.asked = False, []
+    engine.design_transition({})
+    time.sleep(0.1)
+    assert len(server.asked) == 1 and not server.loaded
+
+
 # --- config ------------------------------------------------------------------
 
 
 def test_config_defaults():
     assert config.OLLAMA_MODEL == "llama3.1:8b"
-    assert config.OLLAMA_BASE_URL == "http://localhost:11434"
+    assert config.OLLAMA_BASE_URL == "http://127.0.0.1:11434"
     assert config.OLLAMA_TIMEOUT_S == 8.0
     assert config.AUDIO_BLOCKSIZE == 2048
 

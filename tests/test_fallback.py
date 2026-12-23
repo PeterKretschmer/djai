@@ -359,7 +359,7 @@ def test_killing_the_engines_thread_is_audible_within_500ms(engine_with_audio):
     assert silent_blocks[0] == 0, f"{silent_blocks[0]} blocks of dead air"
 
 
-def test_a_dead_callback_is_covered_by_the_watchdogs_own_stream(monkeypatch):
+def test_a_dead_callback_is_covered_by_a_reopened_stream(monkeypatch):
     """The other half: PortAudio itself stops calling. Nothing to route to."""
     engine = Engine(blocksize=BLOCK)
     engine.submit(
@@ -385,7 +385,7 @@ def test_a_dead_callback_is_covered_by_the_watchdogs_own_stream(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr("djai.fallback.sd.OutputStream", FakeStream)
+    monkeypatch.setattr("sounddevice.OutputStream", FakeStream)
     engine._stream = object()   # it HAD a device
     monkeypatch.setattr(type(engine), "running", property(lambda self: False))
 
@@ -393,7 +393,7 @@ def test_a_dead_callback_is_covered_by_the_watchdogs_own_stream(monkeypatch):
     dog = Watchdog(engine, p, stall_ms=100.0, poll_hz=20.0)
     # Drive a block so the load lands, then stop. Driven after the watchdog
     # started, it raced the stall: about one run in three the dog tripped
-    # first and its own stream's first block was the load's, silent.
+    # first and the reopened stream's first block was the load's, silent.
     out = np.zeros((BLOCK, CHANNELS), dtype=np.float32)
     engine.callback(out, BLOCK, None, None)
     dog.start()
@@ -405,7 +405,7 @@ def test_a_dead_callback_is_covered_by_the_watchdogs_own_stream(monkeypatch):
         dog.stop()
 
     assert dog.tripped, "a callback that stopped being called must trip"
-    assert made_audio and made_audio[0] > 0.1, "the own-stream produced no audio"
+    assert made_audio and made_audio[0] > 0.1, "the reopened stream produced no audio"
 
 
 def test_the_engine_keeps_serving_the_fallback_even_if_mixing_would_throw(
@@ -439,7 +439,7 @@ def test_takeover_notifies_and_a_broken_listener_cannot_stop_it(engine_with_audi
     assert dog2.tripped and engine_with_audio.fallback is not None
 
 
-def test_the_watchdog_opens_its_own_stream_when_the_engines_is_gone(monkeypatch):
+def test_the_watchdog_reopens_the_stream_when_the_engines_is_gone(monkeypatch):
     """The other failure: nothing is calling the callback at all."""
     engine = Engine(blocksize=BLOCK)
     engine.submit(
@@ -464,7 +464,7 @@ def test_the_watchdog_opens_its_own_stream_when_the_engines_is_gone(monkeypatch)
         def close(self):
             pass
 
-    monkeypatch.setattr("djai.fallback.sd.OutputStream", FakeStream)
+    monkeypatch.setattr("sounddevice.OutputStream", FakeStream)
     # The engine HAD a stream and it is no longer active: routing the callback
     # is useless because nothing is calling it.
     engine._stream = object()
@@ -474,7 +474,7 @@ def test_the_watchdog_opens_its_own_stream_when_the_engines_is_gone(monkeypatch)
     dog = Watchdog(engine, p)
     dog.take_over("stream died")
 
-    assert opened.get("started") is True, "should have opened its own stream"
+    assert opened.get("started") is True, "should have reopened the stream"
     assert opened["samplerate"] == SAMPLE_RATE
     assert opened["channels"] == CHANNELS
 
@@ -483,18 +483,15 @@ def test_the_watchdog_opens_its_own_stream_when_the_engines_is_gone(monkeypatch)
     opened["callback"](out, BLOCK, None, None)
     assert level(out) > 0.1
 
-    dog._close_own_stream()
-    assert opened.get("stopped") is True
 
-
-def test_no_own_stream_is_opened_when_the_engine_is_still_running(
+def test_no_stream_is_opened_when_the_engine_is_still_running(
     engine_with_audio, monkeypatch
 ):
     """Routing the existing callback is enough, and cheaper than a new stream."""
     def boom(**kwargs):
         raise AssertionError("should not have opened a stream")
 
-    monkeypatch.setattr("djai.fallback.sd.OutputStream", boom)
+    monkeypatch.setattr("sounddevice.OutputStream", boom)
     engine_with_audio._stream = object()
     monkeypatch.setattr(
         type(engine_with_audio), "running", property(lambda self: True)
@@ -513,7 +510,7 @@ def test_an_engine_that_never_had_a_device_is_never_given_one(monkeypatch):
     def boom(**kwargs):
         raise AssertionError("should not have touched the sound card")
 
-    monkeypatch.setattr("djai.fallback.sd.OutputStream", boom)
+    monkeypatch.setattr("sounddevice.OutputStream", boom)
     engine = Engine(blocksize=BLOCK)
     assert engine._stream is None
     dog = Watchdog(engine, player())
@@ -557,7 +554,7 @@ def _streams(monkeypatch, refuse=()):
         def close(self):
             pass
 
-    monkeypatch.setattr("djai.fallback.sd.OutputStream", FakeStream)
+    monkeypatch.setattr("sounddevice.OutputStream", FakeStream)
     return opened
 
 
@@ -573,7 +570,7 @@ def test_a_stream_dying_after_a_stop_is_reopened_not_covered(engine_with_audio, 
     dog = Watchdog(engine, player(), on_stream=told.append)
 
     assert dog.check() is None, "nothing is playing: nothing to cover"
-    dog._reopen_idle_stream()
+    dog._reopen_dead_stream()
     assert opened == [3] and engine.running
     assert told and "reopened on device 3" in told[0]
     assert not dog.tripped and engine.fallback is None
@@ -590,7 +587,7 @@ def test_a_dead_stream_reopens_on_the_default_device_when_its_own_is_gone(
     told = []
     dog = Watchdog(engine, player(), on_stream=told.append)
 
-    dog._reopen_idle_stream()
+    dog._reopen_dead_stream()
     assert opened == [None] and engine.running and engine.device is None
     assert "the system default" in told[0] and "device 3 unavailable" in told[0]
 
@@ -623,11 +620,17 @@ def test_a_takeover_with_no_device_says_so_and_keeps_trying(engine_with_audio, m
 
     dog.take_over("audio stream is no longer running")
     assert dog.output_note.startswith("NO OUTPUT")
+    dog._next_reopen = 0.0
+    dog._reopen_dead_stream()
+    assert len(told) == 1, "said once, not every retry"
 
     opened = _streams(monkeypatch)          # the monitor woke up
-    dog._retry_own_stream()
-    assert opened == [3]
-    assert told and "fallback output restored" in told[0]
+    dog._reopen_dead_stream()
+    assert opened == [], "every 2 s, not every poll"
+    dog._next_reopen = 0.0
+    dog._reopen_dead_stream()
+    assert opened == [3] and engine.running
+    assert "reopened on device 3" in told[-1]
 
 
 def test_running_is_false_for_a_closed_stream():
@@ -821,3 +824,49 @@ def test_a_render_that_throws_is_kept_for_the_monitor_to_log(engine_with_audio):
     engine.callback(out, BLOCK, None, None)
     assert isinstance(engine.render_error, TypeError)
     assert level(out) == 0.0
+
+
+# --- 2026-12-22: the stream dies mid-song, and the mix comes back --------------
+
+
+def test_the_mix_comes_back_after_its_stream_dies(engine_with_audio, monkeypatch):
+    """The fallback opened a stream of its own, the engine was never called
+    again, and one looped song played until the set ended."""
+    engine = engine_with_audio
+    drive(engine, 40, BLOCK)
+    engine.device = 3
+    engine._stream = _DeadStream()
+    callbacks = []
+
+    class FakeStream:
+        def __init__(self, **kwargs):
+            self.channels, self.active = kwargs["channels"], False
+            callbacks.append(kwargs["callback"])
+
+        def start(self):
+            self.active = True
+
+        def stop(self):
+            self.active = False
+
+        def close(self):
+            self.active = False
+
+    monkeypatch.setattr("sounddevice.OutputStream", FakeStream)
+    p, at = player(freq=300.0), engine.deck_a.position
+    dog = Watchdog(engine, p, stall_ms=500.0, recover_after_s=0.2, poll_hz=50.0)
+    out = np.zeros((BLOCK, CHANNELS), dtype=np.float32)
+    dog.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not (callbacks and not dog.tripped):
+            if callbacks:
+                callbacks[-1](out, BLOCK, None, None)
+                assert level(out) > 0.1, "the room hears something throughout"
+            time.sleep(0.005)
+    finally:
+        dog.stop()
+    assert len(callbacks) == 1, "one stream, opened once"
+    assert not dog.tripped and engine.fallback is None, "the mix has the output again"
+    assert p.frames_played > 0, "the fallback covered the wait"
+    assert engine.deck_a.position == pytest.approx(at + p.frames_played, abs=BLOCK * 2)

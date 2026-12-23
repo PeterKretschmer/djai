@@ -1188,7 +1188,9 @@ class Session:
         if self.set_plan is None and reason != "planned":
             return None
         persona = planner.PERSONAS.get(self.persona, planner.PERSONAS["default"])
-        current = self._keyed(self.live_deck) if self.history else None
+        # The opener is not on its deck until the next callback; planned from
+        # an empty deck, the next slot ignored its tempo and key.
+        current = (self._keyed(self.live_deck) or self.history[-1]) if self.history else None
         elapsed = self.engine.frames_played / SAMPLE_RATE / 60.0
         plan = planner.plan_set(
             self.crate, current, list(self.history), list(self.cue_queue), persona,
@@ -10201,9 +10203,10 @@ def cmd_play(args: argparse.Namespace) -> int:
                     f"[model] [!] {detail}\n"
                     "[model] Continuing in fallback-only mode: typed commands are "
                     "matched by keyword instead.\n"
-                    f"[model] Start Ollama and re-run to enable the model "
+                    f"[model] Start Ollama at any time and it is picked up "
                     f"(expected at {intent_engine.base_url})."
                 )
+                intent_engine.reload(down=True)
 
         threading.Thread(target=warm, name="djai-model-warmup", daemon=True).start()
 
@@ -10229,6 +10232,12 @@ def cmd_play(args: argparse.Namespace) -> int:
                               action="; ".join(memory.warnings) or memory.detail)
     # Used only to design transitions during the pre-roll, on its own thread.
     session.intent_engine = intent_engine
+
+    def on_model(detail: str) -> None:
+        session.notify(f"[model] {detail}")
+        session.session_log.write("model", trigger="no answer mid-set", action=detail)
+
+    intent_engine.on_model = on_model
     # Crash-safe set state (Phase 3.2/3.3): a killed set resumes here.
     print(session.attach_set_state(Path(args.logs) / "set_state.json"))
     if args.gig:

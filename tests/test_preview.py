@@ -19,7 +19,7 @@ import time
 import numpy as np
 import pytest
 
-from djai import analysis, config, phrase, preview, render as render_mod, revise
+from djai import analysis, config, critic, phrase, preview, render as render_mod, revise
 from djai import transition as tr
 from djai.commands import StartTransition
 from djai.deck import SAMPLE_RATE, load_track
@@ -611,7 +611,64 @@ def test_preview_disabled_skips_without_touching_anything(
     assert outcome.params is original
 
 
+# --- the search and the singers ------------------------------------------------
+
+
+def test_the_search_never_picks_a_longer_vocal_clash(pair, loaded):
+    """The check refuses one whatever it scores, so picking it wastes the pass."""
+    a, b = (dataclasses.replace(t, vocal_bars=[[0, 56]]) for t in pair)
+    la, lb = (dataclasses.replace(x, analysis=t) for x, t in zip(loaded, (a, b)))
+    state = preview.DeckAState(
+        analysis=a, loaded=la, transition_at_frame=phrase.frame_at_bar(a, 12.0))
+    box = {}
+    measured = preview.preview_transition(
+        state, b, SANE, lb, entry(b), context_bars=critic.CONTEXT_BARS,
+        on_render=lambda r: box.__setitem__("render", r))
+    surrogate = critic.Surrogate(box["render"], la, lb, SANE)
+    now = surrogate.predict(SANE)["vocal_overlap_bars"]
+    assert now > 0
+    assert now == pytest.approx(measured["vocal_overlap_bars"], abs=1.0)
+
+    # A reference that only wants length: 24 bars or more.
+    profile = {"measures": {"length_bars": {"iqr": [24.0, 32.0], "median": 28.0}}}
+    free = critic.search(SANE, profile, lambda p: {
+        k: v for k, v in surrogate.predict(p).items() if k != "vocal_overlap_bars"})
+    assert surrogate.predict(free.params)["vocal_overlap_bars"] > now, "no temptation"
+    found = critic.search(SANE, profile, surrogate.predict)
+    assert surrogate.predict(found.params)["vocal_overlap_bars"] <= now
+
+
+def test_a_longer_blend_is_judged_by_its_own_ending(state, pair, loaded):
+    """Not by what plays after the shorter blend that was rendered (D51)."""
+    _a, b = pair
+    la, lb = loaded
+    audio = lb.audio.copy()
+    audio[int(phrase.frame_at_bar(b, 16.0)):] *= 0.1
+    lb = dataclasses.replace(lb, audio=audio)
+    late = dataclasses.replace(
+        state, transition_at_frame=phrase.frame_at_bar(state.analysis, 12.0))
+
+    def render(params):
+        box = {}
+        preview.preview_transition(
+            late, b, params, lb, entry(b), context_bars=critic.CONTEXT_BARS,
+            on_render=lambda r: box.__setitem__("render", r))
+        return box["render"]
+
+    longer = dataclasses.replace(SANE, length_bars=16)
+    real = critic.measures_from_render(render(longer))["level_change_db"]
+    guess = critic.Surrogate(render(SANE), la, lb, SANE).predict(longer)
+    assert real < -10.0, "the ending is meant to be quiet"
+    assert guess["level_change_db"] == pytest.approx(real, abs=3.0)
+
+
 # --- the model pass -------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _model_pass_on(monkeypatch):
+    """Off by default (D49); these tests cover it for whoever turns it on."""
+    monkeypatch.setattr(config, "PREVIEW_LLM_REVISION", True)
 
 
 class _Ollama:
@@ -755,6 +812,23 @@ def test_the_model_is_not_asked_when_nothing_is_wrong(
     )
     assert engine.calls == 0
     assert outcome.status == "committed"
+
+
+def test_the_model_is_not_asked_when_its_pass_is_off(
+    state, pair, loaded, monkeypatch
+):
+    _a, b = pair
+    _la, lb = loaded
+    monkeypatch.setattr(config, "PREVIEW_LLM_REVISION", False)
+    monkeypatch.setattr(preview, "preview_transition",
+                        lambda *a, **k: _bad_measurements())
+    engine = _Ollama({"curve": "linear"})
+    outcome = revise.run_preview(
+        state, b, lb, entry(b), tr.TransitionParams(curve="linear", name="o"),
+        intent_engine=engine, supervisor=_Supervisor(None), budget_ms=10_000,
+    )
+    assert engine.calls == 0
+    assert outcome.params.curve == "equal_power", "the rules still revised it"
 
 
 def test_no_model_at_all_still_revises(state, pair, loaded, monkeypatch):

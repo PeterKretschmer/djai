@@ -171,7 +171,9 @@ def _env_float(name: str, default: float) -> float:
 
 
 #: Where the local Ollama server is listening. Override with OLLAMA_BASE_URL.
-OLLAMA_BASE_URL: str = _env_str("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+#: Not "localhost": Windows tries IPv6 first, where Ollama does not listen, and
+#: every new connection then takes 2 s (D48).
+OLLAMA_BASE_URL: str = _env_str("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 
 #: The local model used for intent parsing. Override with OLLAMA_MODEL.
 OLLAMA_MODEL: str = _env_str("OLLAMA_MODEL", "llama3.1:8b")
@@ -712,8 +714,9 @@ PREVIEW_MAX_ROUNDS: int = min(2, _env_int("PREVIEW_MAX_ROUNDS", 2))
 PREVIEW_CONTEXT_BARS: float = _env_float("PREVIEW_CONTEXT_BARS", 4.0)
 
 #: Whether the optional single LLM revision pass runs. The rule-based pass is
-#: always authoritative and runs first; this only ever proposes.
-PREVIEW_LLM_REVISION: bool = _env_bool("PREVIEW_LLM_REVISION", True)
+#: always authoritative and runs first; this only ever proposes. Off: in 215
+#: asks it never answered in time, and given the time it did not help (D49).
+PREVIEW_LLM_REVISION: bool = _env_bool("PREVIEW_LLM_REVISION", False)
 
 #: How long the LLM revision pass may take. It is given whatever is left of the
 #: budget, capped here, and a timeout simply means the rules' answer stands.

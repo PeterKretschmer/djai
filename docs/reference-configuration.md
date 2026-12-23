@@ -23,7 +23,7 @@ Related: [commands reference](reference-commands.md), [how-to guides](how-to.md)
 
 | Variable | Default | What it does |
 |---|---|---|
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Where the local Ollama server is listening. Override with OLLAMA_BASE_URL. |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Where the local Ollama server is listening. Override with OLLAMA_BASE_URL. |
 | `OLLAMA_MODEL` | `llama3.1:8b` | The local model used for intent parsing. Override with OLLAMA_MODEL. |
 | `OLLAMA_TIMEOUT_S` | `8.0` | Hard ceiling on one inference request. Past this the fallback chain takes over -- a slow answer is worth less than a responsive prompt. |
 | `OLLAMA_WARMUP_TIMEOUT_S` | `300.0` | How long the startup warmup waits for the model to load. It runs in the background. Giving up cancels the load, so it sits far above the 49-148 s a cold 8B model takes. Until it finishes, commands are matched by keyword and transitions use the presets. |
@@ -142,7 +142,7 @@ Related: [commands reference](reference-commands.md), [how-to guides](how-to.md)
 | `PREVIEW_PRE_ROLL_S` | `30.0` | How far ahead of a transition's hand-off the preview is started, in seconds. The autopilot usually arms well before this, so in practice the preview starts as soon as the transition is armed; the horizon only matters for a transition armed with less lead than this. |
 | `PREVIEW_COMMIT_MARGIN_S` | `1.0` | The preview's parameters are only swapped in while the hand-off is at least this far away. Closer than that, the armed transition stands untouched: a late change is a race with the scheduler, and losing it is worse than not making the change. |
 | `PREVIEW_CONTEXT_BARS` | `4.0` | Bars rendered either side of the transition window, so the preview can see what the blend left behind as well as what it did. |
-| `PREVIEW_LLM_REVISION` | `1` | Whether the optional single LLM revision pass runs. The rule-based pass is always authoritative and runs first; this only ever proposes. |
+| `PREVIEW_LLM_REVISION` | `0` | Whether the optional single LLM revision pass runs. The rule-based pass is always authoritative and runs first; this only ever proposes. Off: in 215 asks it never answered in time, and given the time it did not help (D49). |
 | `PREVIEW_LLM_TIMEOUT_S` | `2.0` | How long the LLM revision pass may take. It is given whatever is left of the budget, capped here, and a timeout simply means the rules' answer stands. |
 | `PREVIEW_MAX_LOUDNESS_DIP_DB` | `3.0` | Short-term loudness may sag this far below the two sources' average before the crossfade curve is judged wrong. 3 dB is the point a dip stops reading as dynamics and starts reading as a mistake. |
 | `PREVIEW_MAX_LOW_OVERLAP_BARS` | `2.0` | Bars in which both decks carry significant sub-200 Hz energy. Above this the bass swap is not doing its job. |

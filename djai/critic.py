@@ -50,7 +50,7 @@ from typing import Any, Callable, Iterable
 
 import numpy as np
 
-from djai import config, transition as tr
+from djai import config, phrase, transition as tr
 
 log = logging.getLogger(__name__)
 
@@ -94,14 +94,15 @@ MEASURE_KEYS: tuple[str, ...] = (
 #: this program is judged against -- so until then the configured limit stands
 #: in for the distribution, and says so in every log line it produces.
 #: What the search itself optimises: the measures the surrogate predicts well.
-#: Validated against real renders on 20 candidates -- these five agree at
-#: r +0.74 to +1.00 and the surrogate's best pick is the real best pick. The
-#: preview's own dip and overlap are NOT here: K-weighted or not, they predict
-#: at r +0.24 and +0.11, and searching on a number that cannot be predicted is
-#: how a search ends up confidently wrong. They are scored, and they decide
-#: whether the result is accepted; they just do not steer it.
+#: Checked against real renders of 51 picks once longer blends were judged by
+#: their own ending (D51): the dip agrees at r +0.64, up from the +0.24 that had
+#: kept it out, and steering by it kept more picks. The low-end overlap is still
+#: NOT here: it reads bars out, and searching on a number that cannot be
+#: predicted is how a search ends up confidently wrong. It is scored, and helps
+#: decide whether the result is accepted; it just does not steer.
 SEARCH_KEYS: tuple[str, ...] = (
     "length_bars", "level_change_db", "level_peak_db", "low_dip_db", "low_bump_db",
+    "loudness_dip_db",
 )
 
 
@@ -325,10 +326,22 @@ class Surrogate:
         self.bars = float(render.bars)
         self.bpm_a = float(render.bpm_a)
         self.rate_b = float(render.rate_b) or 1.0
+        self._render = render
+        self._tracks = (getattr(loaded_a, "analysis", None),
+                        getattr(loaded_b, "analysis", None))
+        #: Bar of the blend -> do both tracks sing there. It depends on where
+        #: the blend starts, never on the candidate, so it is looked up once.
+        self._both_sing: dict[int, bool] = {}
         mono = _mono(np.asarray(render.mix, dtype=np.float64))
         self.n_blocks = max(1, mono.size // self.block)
 
-        starts = np.arange(self.n_blocks) * self.block
+        # Energies run past the render, as far as the longest blend would: a
+        # longer candidate ends later and is judged by what plays after ITS end.
+        longest = max(self.bars, float(tr.LENGTH_BARS_RANGE[1]))
+        bar_blocks = (tr.BEATS_PER_BAR_T * 60.0 / max(self.bpm_a, 1e-6)
+                      * sample_rate / self.block)
+        starts = np.arange(
+            self.n_blocks + math.ceil((longest - self.bars) * bar_blocks)) * self.block
         a_frames = float(render.a_start_deck_frame) + starts
         b_frames = (float(render.b_anchor_deck_frame)
                     + (starts - int(render.b_anchor_output_frame)) * self.rate_b)
@@ -339,7 +352,8 @@ class Surrogate:
         first = max(0, self.t0 // self.block - pad_blocks)
         last = min(self.n_blocks, (self.t0 + self.frames) // self.block + pad_blocks)
         self.before = slice(0, first)
-        self.after = slice(last, self.n_blocks)
+        self._pad_blocks = pad_blocks
+        self._context_blocks = self.n_blocks - (self.t0 + self.frames) // self.block
         self.inside = slice(self.t0 // self.block,
                             (self.t0 + self.frames) // self.block)
         # The reference reads the low band in 2 s frames, so this must too: a
@@ -347,16 +361,27 @@ class Surrogate:
         # window never sees, which pinned the predicted dip at -33 dB while
         # real renders measured -9.
         self.smooth_blocks = max(1, int(round(LOW_SMOOTH_S * sample_rate / self.block)))
-        steady_low = np.concatenate([
-            _smooth_rms(self.a_low[self.before], self.smooth_blocks),
-            _smooth_rms(self.b_low[self.after], self.smooth_blocks),
-        ])
-        self.steady_low_ref = float(np.median(steady_low)) if steady_low.size else 0.0
+        self._steady: dict[int, tuple[float, float]] = {}
         self.usable = bool(
             first > 4 and last < self.n_blocks - 4
-            and self.a_full[self.before].size and self.b_full[self.after].size
-            and self.steady_low_ref > 0
+            and self._after(self.frames)[1] > 0
         )
+
+    def _after(self, total_frames: int) -> tuple[float, float]:
+        """``(level after, steady low reference)`` for a blend of this length."""
+        if total_frames not in self._steady:
+            end = (self.t0 + total_frames) // self.block
+            after = slice(end + self._pad_blocks, end + self._context_blocks)
+            steady_low = np.concatenate([
+                _smooth_rms(self.a_low[self.before], self.smooth_blocks),
+                _smooth_rms(self.b_low[after], self.smooth_blocks),
+            ])
+            level = self.b_full[after]
+            self._steady[total_frames] = (
+                _rms(level) if level.size else 0.0,
+                float(np.median(steady_low)) if steady_low.size else 0.0,
+            )
+        return self._steady[total_frames]
 
     def _deck_energies(self, loaded: Any, frames: np.ndarray):
         """Per-block loudness and low-band RMS of one deck, at those frames.
@@ -398,7 +423,9 @@ class Surrogate:
                 np.maximum(cumulative[ends] - cumulative[starts], 0.0) / self.block
             )
 
-        return block_rms(weighted), block_rms(span_low)
+        # Past the end of the file the deck is silent, not holding its last block.
+        playing = frames < source.shape[0]
+        return block_rms(weighted) * playing, block_rms(span_low) * playing
 
     def calibrate(self, real: dict[str, float]) -> dict[str, float]:
         """Line the surrogate up with one real measurement of the same params.
@@ -418,6 +445,37 @@ class Surrogate:
                 self.offsets[key] = float(a) - float(b)
         return dict(self.offsets)
 
+    def _sings(self, bar: int) -> bool:
+        if bar not in self._both_sing:
+            a, b = self._tracks
+            r = self._render
+            at = (self.inside.start * self.block
+                  + bar * tr.BEATS_PER_BAR_T * 60.0 / self.bpm_a * self.sample_rate)
+            bar_a = phrase.bar_at_frame(a, float(r.a_start_deck_frame) + at)
+            bar_b = phrase.bar_at_frame(
+                b, float(r.b_anchor_deck_frame)
+                + (at - int(r.b_anchor_output_frame)) * self.rate_b)
+            self._both_sing[bar] = bool(
+                a.has_vocals_between(bar_a, bar_a + 1.0)
+                and b.has_vocals_between(bar_b, bar_b + 1.0))
+        return self._both_sing[bar]
+
+    def _vocal_overlap(self, env: np.ndarray, bars: float) -> float:
+        """Bars where both tracks sing and are heard, as the preview counts them."""
+        from djai.preview import VOCAL_AUDIBLE
+
+        if None in self._tracks or self.bpm_a <= 0 or self._tracks[1].bpm <= 0:
+            return 0.0
+        per_bar = tr.BEATS_PER_BAR_T * 60.0 / self.bpm_a * self.sample_rate / self.block
+        heard_a = env[:, tr.FROM_GAIN] * env[:, tr.FROM_MID]
+        heard_b = env[:, tr.TO_GAIN] * env[:, tr.TO_MID]
+        count = 0
+        for bar in range(int(bars)):
+            s = slice(int(bar * per_bar), int((bar + 1) * per_bar))
+            if heard_a[s].size and min(heard_a[s].mean(), heard_b[s].mean()) >= VOCAL_AUDIBLE:
+                count += self._sings(bar)
+        return float(count)
+
     def predict(self, params) -> dict[str, float]:
         """The measures a candidate would land on, as far as this can tell."""
         if not self.usable:
@@ -435,7 +493,7 @@ class Surrogate:
         # rendered; it starts where the rendered one did and is clipped to what
         # there is audio for.
         start = self.inside.start
-        n = min(len(env), self.n_blocks - start)
+        n = min(len(env), self.a_full.size - start)
         if n < 2:
             return {}
         idx = slice(start, start + n)
@@ -449,11 +507,11 @@ class Surrogate:
         blend_low = np.sqrt((a_low_eq * a_gain * self.a_low[idx]) ** 2
                             + (b_low_eq * b_gain * self.b_low[idx]) ** 2)
         before_rms = _rms(self.a_full[self.before])
-        after_rms = _rms(self.b_full[self.after])
-        if before_rms <= 0 or after_rms <= 0:
+        after_rms, steady_low_ref = self._after(total_frames)
+        if before_rms <= 0 or after_rms <= 0 or steady_low_ref <= 0:
             return {}
         smoothed = _smooth_rms(blend_low, self.smooth_blocks)
-        rel = 20.0 * np.log10(np.maximum(smoothed, 1e-12) / self.steady_low_ref)
+        rel = 20.0 * np.log10(np.maximum(smoothed, 1e-12) / steady_low_ref)
         # The preview's own two measures, predicted the way it measures them:
         # the dip is how far the mix falls below the average of what the two
         # decks are playing, and the overlap is bars where both decks put real
@@ -494,6 +552,7 @@ class Surrogate:
             "low_bump_db": round(float(rel.max()), 2),
             "loudness_dip_db": round(max(0.0, dip), 2),
             "low_end_overlap_bars": round(overlap_bars, 1),
+            "vocal_overlap_bars": self._vocal_overlap(env, params.length_bars),
         }
         for key, offset in self.offsets.items():
             if key in out and key != "length_bars":
@@ -579,6 +638,9 @@ def search(
     ``predict`` maps parameters to measures -- the surrogate in the live path,
     a real render in tests. Stops when a pass finds nothing better, which on a
     blend already inside the reference range is the first pass.
+
+    A candidate where the two singers overlap for longer than they already do
+    is passed over: the real render refuses it whatever it scores (D50).
     """
     best = params
     start_measures = predict(best)
@@ -607,6 +669,9 @@ def search(
             measures = predict(candidate)
             evaluations += 1
             if not measures:
+                continue
+            if measures.get("vocal_overlap_bars", 0.0) > start_measures.get(
+                    "vocal_overlap_bars", 0.0):
                 continue
             score, _ = distance(measures, profile, weights, keys=SEARCH_KEYS)
             if score < best_score - 1e-6:
